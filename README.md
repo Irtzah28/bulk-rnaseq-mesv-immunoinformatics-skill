@@ -1,4 +1,4 @@
-# `bulk-rnaseq-senolytic-mesv-skill`
+# `bulk-rnaseq-mesv-immunoinformatics-skill`
 
 A **100% pure-Python, zero-R** modular immunoinformatics agent skill and pipeline framework designed for:
 1. **Standalone Bulk RNA-Seq Transcriptomics** (Multi-species: Human, Mouse, Rat, and custom local counts)
@@ -61,7 +61,7 @@ results/<run_name>/
 No manual cloning required. Install this skill directly into your AI coding agent using the universal **Agent Skills CLI** (requires Node.js):
 
 ```bash
-npx skills add [https://github.com/](https://github.com/)<your-username>/bulk-rnaseq-senolytic-mesv-skill
+npx skills add Irtzah28/bulk-rnaseq-mesv-immunoinformatics-skill
 ```
 
 During installation, select your agent(s) (**Claude Code, Google Antigravity, Cursor, Codex CLI, Gemini CLI, VS Code / GitHub Copilot, Cline, Roo Code**) and choose **Global** (available in all projects) or **Project** scope.
@@ -92,8 +92,8 @@ Once installed, your agent automatically indexes `SKILL.md`. You can trigger it 
 
 ```bash
 # 1. Clone and bootstrap isolated Python 3.10-3.12 virtual environment
-git clone [https://github.com/](https://github.com/)<your-username>/bulk-rnaseq-senolytic-mesv-skill.git
-cd bulk-rnaseq-senolytic-mesv-skill
+git clone [https://github.com/Irtzah28/bulk-rnaseq-mesv-immunoinformatics-skill.git](https://github.com/Irtzah28/bulk-rnaseq-mesv-immunoinformatics-skill.git)
+cd bulk-rnaseq-mesv-immunoinformatics-skill
 python scripts/setup_env.py
 
 # 2. Run pipeline steps using the verified .venv interpreter
