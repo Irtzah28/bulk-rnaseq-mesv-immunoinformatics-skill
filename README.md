@@ -1,6 +1,6 @@
 # `bulk-rnaseq-mesv-immunoinformatics-skill`
 
-A **100% pure-Python, zero-R** modular immunoinformatics agent skill and pipeline framework designed for:
+A **100% pure-Python** modular immunoinformatics agent skill and pipeline framework designed for:
 1. **Standalone Bulk RNA-Seq Transcriptomics** (Multi-species: Human, Mouse, Rat, and custom local counts)
 2. **Surfaceome Target Discovery & Functional Pathway Enrichment** (UniProtKB Swiss-Prot + GO/KEGG/Reactome)
 3. **Human Host-Target / Senolytic Multi-Epitope Subunit Vaccine (MESV) Design** *(Stage 2 — Next Milestone)*
