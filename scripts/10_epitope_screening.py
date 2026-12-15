@@ -1,0 +1,1563 @@
+#!/usr/bin/env python3
+"""
+Step 2.2b: Sequential 4-Gate Epitope Screening, Off-Target Human Mimicry Audit,
+and Antigenicity-First Ranking.
+
+Sequential 4-Gate Attrition Waterfall (applied to all unique epitopes from Step 2.2a):
+1. Gate 1 — Allergenicity (Hard Safety Filter):
+   - Option 1 (Local): Deterministic FAO/WHO exact 6-mer allergen motif screening
+     against live-cached UniProtKB Reviewed Allergens (`keyword:KW-0020 AND reviewed:true`).
+   - Option 2 (External CSV): Researcher-supplied AllerTOP v2.0 / AlgPred 2.0 results.
+2. Gate 2 — Toxicity (Hard Safety Filter):
+   - Option 1 (Local): Exact 6-mer peptide match against live-cached
+     UniProtKB Reviewed Toxins (`keyword:KW-0800 AND reviewed:true`).
+   - Option 2 (External CSV): Researcher-supplied ToxinPred results.
+3. Gate 3 — Human Off-Target Proteome Mimicry (Hard Safety Filter, Parent-Excluded):
+   - Live-fetches and caches UniProtKB Reviewed Human Swiss-Prot Proteome
+     (`taxonomy_id:9606 AND reviewed:true`).
+   - Excludes each epitope's own parent accession(s) (`parent_ids`) and checks
+     for exact 9-mer contiguous matches across all non-target human proteins.
+   - Always runs deterministically (even when external server scores are ingested).
+4. Gate 4 — Antigenicity Measurement & Heuristic Composite Ranking (Gates 1-3 Passed Only):
+   - Option 1 (Local): Kolaskar & Tongaonkar (1990) antigenic propensity (`>= 1.0`).
+   - Option 2 (External CSV): Researcher-supplied VaxiJen v2.0 scores (`>= 0.4`).
+   - Ranks safe candidates using configurable weights (default: 0.50 Antigenicity +
+     0.25 Class Support [HLA Promiscuity / BepiPred] + 0.15 Binding Quality +
+     0.10 Parent Breadth), while preserving all raw individual scores in CSV.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import gzip
+import json
+import math
+import re
+import shutil
+import socket
+import sys
+import time
+from collections import defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote
+from urllib.request import Request, urlopen
+
+try:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+except Exception:  # pragma: no cover
+    plt = None
+
+
+UNIPROT_STREAM_URL = (
+    "https://rest.uniprot.org/uniprotkb/stream?format=fasta&compressed=true&query={query}"
+)
+UNIPROT_ALLERGEN_QUERY = "keyword:KW-0020 AND reviewed:true"
+UNIPROT_TOXIN_QUERY = "keyword:KW-0800 AND reviewed:true"
+UNIPROT_HUMAN_PROTEOME_QUERY = "taxonomy_id:9606 AND reviewed:true"
+
+# Kolaskar & Tongaonkar (1990) FEBS Letters 276(1-2):172-174 amino acid antigenic propensity scale
+KT_PROPENSITY: Dict[str, float] = {
+    "A": 1.064,
+    "C": 1.412,
+    "D": 0.866,
+    "E": 0.851,
+    "F": 1.091,
+    "G": 0.874,
+    "H": 1.105,
+    "I": 1.152,
+    "K": 0.930,
+    "L": 1.250,
+    "M": 0.826,
+    "N": 0.776,
+    "P": 1.064,
+    "Q": 1.015,
+    "R": 0.873,
+    "S": 1.012,
+    "T": 0.909,
+    "V": 1.383,
+    "W": 0.893,
+    "Y": 1.161,
+}
+
+# Splits semicolon-delimited parent headers safely even when ectodomain coordinates contain semicolons
+PARENT_ID_SPLIT_RE = re.compile(r";(?=[A-Z0-9]{6,10}\|)", re.IGNORECASE)
+
+
+@dataclass
+class UniqueEpitopeRow:
+    class_rank_2_2a: int
+    epitope_type: str  # MHC-I | MHC-II | Linear-B-cell
+    epitope: str
+    length: int
+    parent_count: int
+    parent_ids: List[str]
+    parent_accessions: List[str]
+    parent_genes: List[str]
+    parent_positions: str
+    bound_alleles_count: int
+    allele_panel_coverage_pct: float
+    bound_alleles: str
+    min_percentile_rank: Optional[float]
+    mean_percentile_rank: Optional[float]
+    mean_score: float
+    threshold_2_2a: Optional[float]
+    binding_priority_score: float
+    predictor: str
+
+
+@dataclass
+class ScreenedEpitope:
+    row: UniqueEpitopeRow
+    # Gate 1: Allergenicity
+    allergenicity_method: str
+    allergenicity_score: Optional[float]
+    allergenicity_match: str
+    allergenicity_status: str  # PASS | FAIL
+    # Gate 2: Toxicity
+    toxicity_method: str
+    toxicity_score: Optional[float]
+    toxicity_match: str
+    toxicity_status: str  # PASS | FAIL
+    # Gate 3: Human Off-Target Mimicry (Parent-Excluded)
+    mimicry_method: str
+    off_target_human_matches: List[str]
+    mimicry_status: str  # PASS | FAIL
+    # Gate 4: Antigenicity
+    antigenicity_method: str
+    antigenicity_score: Optional[float]
+    antigenicity_status: str  # PASS | FAIL
+    # Waterfall outcome
+    failed_gate: str  # NONE | GATE1_ALLERGEN | GATE2_TOXIN | GATE3_HUMAN_MIMICRY | GATE4_ANTIGENICITY
+    overall_status: str  # PASS | FAIL
+    # Ranking (populated for overall_status == PASS)
+    final_priority_score: float = 0.0
+    final_class_rank: int = 0
+    # Deterministic local sequence-scoring annotations
+    ifng_score: Optional[float] = None
+    ifng_verdict: str = ""
+    th1_bias_note: str = ""
+    proteasome_score: Optional[float] = None
+    tap_score: Optional[float] = None
+    processing_readiness: str = ""
+    overlaps_nglyc_motif: bool = False
+    conservancy_note: str = ""
+
+
+def _safe_float(val: Any) -> Optional[float]:
+    if val is None:
+        return None
+    s = str(val).strip()
+    if not s or s.lower() in {"na", "nan", "none", "null", "-"}:
+        return None
+    try:
+        v = float(s)
+        return None if math.isnan(v) or math.isinf(v) else v
+    except ValueError:
+        return None
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    try:
+        return int(float(str(val).strip()))
+    except (ValueError, TypeError):
+        return default
+
+
+def _split_parent_ids(raw_parent_ids: str) -> List[str]:
+    if not raw_parent_ids:
+        return []
+    parts = [p.strip() for p in PARENT_ID_SPLIT_RE.split(raw_parent_ids) if p.strip()]
+    if len(parts) == 1 and ";" in parts[0] and "|" not in parts[0]:
+        parts = [p.strip() for p in parts[0].split(";") if p.strip()]
+    return parts
+
+
+def _parse_parent_token(token: str) -> Tuple[str, str]:
+    parts = [p.strip() for p in token.split("|") if p.strip()]
+    if len(parts) >= 2:
+        return parts[0].upper(), parts[1]
+    clean = token.strip()
+    return clean.upper(), clean
+
+
+def load_unique_epitopes_csv(csv_path: Path, parent_filter: Optional[str] = None) -> List[UniqueEpitopeRow]:
+    if not csv_path.exists():
+        raise FileNotFoundError(
+            f"Step 2.2a unique epitopes file not found: {csv_path}. Run scripts/09_epitope_prediction.py first."
+        )
+
+    rows: List[UniqueEpitopeRow] = []
+    filter_upper = parent_filter.strip().upper() if parent_filter else None
+
+    with csv_path.open("r", newline="", encoding="utf-8-sig") as fh:
+        reader = csv.DictReader(fh)
+        for raw in reader:
+            epitope = str(raw.get("epitope") or "").strip().upper()
+            if not epitope:
+                continue
+            epitope_type = str(raw.get("epitope_type") or "").strip()
+            parent_ids_raw = str(raw.get("parent_ids") or "").strip()
+            parent_ids = _split_parent_ids(parent_ids_raw)
+
+            accs: List[str] = []
+            genes: List[str] = []
+            for pid in parent_ids:
+                acc, gene = _parse_parent_token(pid)
+                if acc not in accs:
+                    accs.append(acc)
+                if gene not in genes:
+                    genes.append(gene)
+
+            if filter_upper:
+                matched = any(
+                    filter_upper in pid.upper() or filter_upper == acc or filter_upper == gene.upper()
+                    for pid, acc, gene in zip(parent_ids, accs, genes)
+                )
+                if not matched:
+                    continue
+
+            rows.append(
+                UniqueEpitopeRow(
+                    class_rank_2_2a=_safe_int(raw.get("class_rank"), 0),
+                    epitope_type=epitope_type,
+                    epitope=epitope,
+                    length=_safe_int(raw.get("length"), len(epitope)),
+                    parent_count=_safe_int(raw.get("parent_count"), max(1, len(parent_ids))),
+                    parent_ids=parent_ids,
+                    parent_accessions=accs,
+                    parent_genes=genes,
+                    parent_positions=str(raw.get("parent_positions") or "").strip(),
+                    bound_alleles_count=_safe_int(raw.get("bound_alleles_count"), 1),
+                    allele_panel_coverage_pct=_safe_float(raw.get("allele_panel_coverage_pct")) or 0.0,
+                    bound_alleles=str(raw.get("bound_alleles") or "").strip(),
+                    min_percentile_rank=_safe_float(raw.get("min_percentile_rank")),
+                    mean_percentile_rank=_safe_float(raw.get("mean_percentile_rank")),
+                    mean_score=_safe_float(raw.get("mean_score")) or 0.0,
+                    threshold_2_2a=_safe_float(raw.get("threshold")),
+                    binding_priority_score=_safe_float(raw.get("binding_priority_score")) or 0.0,
+                    predictor=str(raw.get("predictor") or "").strip(),
+                )
+            )
+    return rows
+
+
+def _verify_gzip_fasta(path: Path) -> bool:
+    try:
+        with gzip.open(path, "rt", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.startswith(">"):
+                    return True
+        return False
+    except Exception:
+        return False
+
+
+def download_uniprot_fasta_gz(
+    query: str,
+    dest_gz: Path,
+    label: str,
+    timeout: int = 240,
+    max_retries: int = 6,
+    force_refresh: bool = False,
+) -> Path:
+    if dest_gz.exists() and dest_gz.stat().st_size > 100 and not force_refresh:
+        if _verify_gzip_fasta(dest_gz):
+            print(f"[Step 2.2b] Using cached {label}: {dest_gz}", flush=True)
+            return dest_gz
+        dest_gz.unlink(missing_ok=True)
+
+    dest_gz.parent.mkdir(parents=True, exist_ok=True)
+    url = UNIPROT_STREAM_URL.format(query=quote(query))
+    headers = {
+        "User-Agent": "MESV-Bio-Pipeline/2.2b (Immunoinformatics-Epitope-Screening)",
+        "Accept": "text/plain",
+    }
+
+    last_err: Optional[Exception] = None
+    for attempt in range(1, max_retries + 1):
+        tmp_file = dest_gz.with_suffix(".tmp.gz")
+        try:
+            tmp_file.unlink(missing_ok=True)
+            print(
+                f"[Step 2.2b] Fetching official UniProtKB {label} (attempt {attempt}/{max_retries})...",
+                flush=True,
+            )
+            req = Request(url=url, headers=headers, method="GET")
+            with urlopen(req, timeout=timeout) as resp, tmp_file.open("wb") as out_fh:
+                shutil.copyfileobj(resp, out_fh)
+            if tmp_file.stat().st_size < 50 or not _verify_gzip_fasta(tmp_file):
+                raise RuntimeError(f"Downloaded {label} file failed gzip/FASTA integrity check.")
+            tmp_file.replace(dest_gz)
+            print(f"[Step 2.2b] Cached {label} -> {dest_gz}", flush=True)
+            return dest_gz
+        except (HTTPError, URLError, TimeoutError, socket.timeout, OSError, RuntimeError) as exc:
+            tmp_file.unlink(missing_ok=True)
+            last_err = exc
+            if attempt < max_retries:
+                wait_s = min(45.0, 5.0 * attempt)
+                print(f"[Step 2.2b] Retry {label} in {wait_s:.0f}s ({exc})...", flush=True)
+                time.sleep(wait_s)
+                continue
+            raise RuntimeError(f"Failed to fetch UniProtKB {label}: {exc}") from exc
+
+    raise RuntimeError(f"Failed to fetch UniProtKB {label}: {last_err}")
+
+
+def _iter_fasta_gz(fasta_gz: Path) -> Iterable[Tuple[str, str]]:
+    cur_header: Optional[str] = None
+    cur_seq: List[str] = []
+    with gzip.open(fasta_gz, "rt", encoding="utf-8", errors="replace") as fh:
+        for raw_line in fh:
+            line = raw_line.strip()
+            if not line:
+                continue
+            if line.startswith(">"):
+                if cur_header is not None and cur_seq:
+                    yield cur_header, "".join(cur_seq).upper()
+                cur_header = line[1:]
+                cur_seq = []
+            else:
+                cur_seq.append(line)
+        if cur_header is not None and cur_seq:
+            yield cur_header, "".join(cur_seq).upper()
+
+
+def _parse_uniprot_fasta_header(header: str) -> Tuple[str, str]:
+    """Extract (accession, gene_or_entry) from >sp|P12345|NAME_HUMAN ... OS=... GN=XYZ."""
+    first_tok = header.split()[0]
+    parts = first_tok.split("|")
+    acc = parts[1].upper() if len(parts) >= 2 else first_tok.upper()
+    entry_name = parts[2] if len(parts) >= 3 else acc
+    gn_match = re.search(r"\bGN=([^\s]+)", header)
+    gene = gn_match.group(1) if gn_match else entry_name
+    return acc, f"{acc}|{gene}"
+
+
+def build_kmer_index_from_fasta_gz(
+    fasta_gz: Path,
+    k: int,
+    label: str,
+) -> Tuple[Dict[str, Set[str]], int]:
+    """Builds an exact k-mer -> set of 'ACC|GENE' lookup index from a gzipped UniProt FASTA."""
+    print(f"[Step 2.2b] Indexing {k}-mers for {label}...", flush=True)
+    index: Dict[str, Set[str]] = defaultdict(set)
+    prot_count = 0
+    for header, seq in _iter_fasta_gz(fasta_gz):
+        prot_count += 1
+        _, tag = _parse_uniprot_fasta_header(header)
+        seq_len = len(seq)
+        if seq_len < k:
+            continue
+        for i in range(0, seq_len - k + 1):
+            kmer = seq[i : i + k]
+            index[kmer].add(tag)
+    print(
+        f"[Step 2.2b] Indexed {prot_count:,} proteins ({len(index):,} unique {k}-mers) for {label}.",
+        flush=True,
+    )
+    return index, prot_count
+
+
+def _extract_kmers(seq: str, k: int) -> List[str]:
+    if len(seq) <= k:
+        return [seq]
+    return [seq[i : i + k] for i in range(0, len(seq) - k + 1)]
+
+
+def compute_kolaskar_tongaonkar_score(peptide: str) -> float:
+    """
+    Computes mean Kolaskar & Tongaonkar (1990) antigenic propensity across the peptide.
+    """
+    clean = re.sub(r"[^ACDEFGHIKLMNPQRSTVWY]", "", peptide.upper())
+    if not clean:
+        return 0.0
+    vals = [KT_PROPENSITY[aa] for aa in clean]
+    mean_val = sum(vals) / float(len(vals))
+    return round(mean_val, 4)
+
+
+# Published residue composition weights for IFN-gamma/Th1 propensity (Dhanda et al. 2013 IFNepitope trends)
+IFNG_AA_WEIGHTS: Dict[str, float] = {
+    "R": 0.35, "K": 0.28, "Y": 0.26, "W": 0.24, "F": 0.20,
+    "H": 0.18, "L": 0.16, "I": 0.14, "V": 0.10, "Q": 0.08,
+    "M": 0.06, "A": 0.04, "T": 0.00, "S": -0.02, "N": -0.05,
+    "G": -0.12, "P": -0.18, "C": -0.20, "D": -0.28, "E": -0.30,
+}
+IFNG_ENRICHED_DIPEPS: Set[str] = {
+    "KR", "RK", "RR", "KK", "YL", "LY", "FL", "LF", "YR", "RY",
+    "KL", "LK", "RL", "LR", "YV", "VY", "FY", "YF", "WL", "LW",
+}
+IFNG_DEPLETED_DIPEPS: Set[str] = {
+    "DD", "EE", "DE", "ED", "PP", "GG", "PG", "GP", "DP", "PD", "EP", "PE",
+}
+
+PROTEASOME_P1_WEIGHTS: Dict[str, float] = {
+    "L": 0.95, "Y": 0.92, "F": 0.90, "W": 0.88, "V": 0.84,
+    "I": 0.82, "M": 0.80, "R": 0.78, "K": 0.76, "A": 0.72,
+    "T": 0.58, "Q": 0.55, "S": 0.52, "H": 0.50, "N": 0.45,
+    "C": 0.44, "G": 0.30, "D": 0.22, "E": 0.20, "P": 0.10,
+}
+TAP_C_WEIGHTS: Dict[str, float] = {
+    "F": 0.95, "Y": 0.92, "W": 0.90, "L": 0.88, "R": 0.86,
+    "K": 0.82, "I": 0.80, "V": 0.78, "M": 0.76, "A": 0.65,
+    "Q": 0.55, "H": 0.52, "T": 0.50, "S": 0.48, "C": 0.45,
+    "N": 0.42, "G": 0.32, "P": 0.25, "D": 0.20, "E": 0.18,
+}
+TAP_N_WEIGHTS: Dict[str, float] = {
+    "A": 0.72, "R": 0.80, "N": 0.55, "D": 0.30, "C": 0.50,
+    "Q": 0.60, "E": 0.28, "G": 0.48, "H": 0.62, "I": 0.68,
+    "L": 0.72, "K": 0.75, "M": 0.68, "F": 0.84, "P": 0.12,
+    "S": 0.58, "T": 0.60, "W": 0.82, "Y": 0.84, "V": 0.70,
+}
+
+
+def score_ifng_th1_propensity(peptide: str) -> Tuple[float, str, str]:
+    """Deterministic Th1/IFN-gamma propensity score based on residue and dipeptide composition."""
+    clean = re.sub(r"[^ACDEFGHIKLMNPQRSTVWY]", "", peptide.upper())
+    if not clean:
+        return 0.0, "Non-Inducer", "Low Th1/IFN-g propensity"
+    mean_aa = sum(IFNG_AA_WEIGHTS.get(aa, 0.0) for aa in clean) / float(len(clean))
+    if len(clean) >= 2:
+        dipep_sum = 0.0
+        for i in range(len(clean) - 1):
+            dp = clean[i : i + 2]
+            if dp in IFNG_ENRICHED_DIPEPS:
+                dipep_sum += 0.08
+            elif dp in IFNG_DEPLETED_DIPEPS:
+                dipep_sum -= 0.08
+        mean_dipep = dipep_sum / float(len(clean) - 1)
+    else:
+        mean_dipep = 0.0
+    score = round(mean_aa + mean_dipep, 4)
+    verdict = "Inducer" if score >= 0.0 else "Non-Inducer"
+    if score >= 0.05:
+        note = "Favorable Th1/IFN-g composition"
+    elif score >= 0.0:
+        note = "Borderline Th1/IFN-g composition"
+    else:
+        note = "Low Th1/IFN-g propensity"
+    return score, verdict, note
+
+
+def score_mhc1_processing(peptide: str) -> Tuple[float, float, str]:
+    """Deterministic proteasomal cleavage (P1/P2) and TAP transport affinity (Peters et al. 2003) scores."""
+    clean = re.sub(r"[^ACDEFGHIKLMNPQRSTVWY]", "", peptide.upper())
+    if len(clean) < 3:
+        return 0.0, 0.0, "Low"
+    p1_c = PROTEASOME_P1_WEIGHTS.get(clean[-1], 0.50)
+    p2_c = 0.20 if clean[-2] == "P" else 0.70
+    proteasome_score = round((0.80 * p1_c) + (0.20 * p2_c), 4)
+
+    p_c = TAP_C_WEIGHTS.get(clean[-1], 0.50)
+    pos1 = TAP_N_WEIGHTS.get(clean[0], 0.50)
+    pos2 = 0.08 if clean[1] == "P" else TAP_N_WEIGHTS.get(clean[1], 0.50)
+    pos3 = 0.90 if clean[2] in {"F", "Y", "W"} else TAP_N_WEIGHTS.get(clean[2], 0.50)
+    tap_score = round((0.45 * p_c) + (0.20 * pos1) + (0.20 * pos2) + (0.15 * pos3), 4)
+
+    if proteasome_score >= 0.70 and tap_score >= 0.60:
+        readiness = "High"
+    elif proteasome_score >= 0.45 and tap_score >= 0.45:
+        readiness = "Moderate"
+    else:
+        readiness = "Low"
+    return proteasome_score, tap_score, readiness
+
+
+def compute_conservancy_and_glyc(
+    peptide: str,
+    parent_count: int,
+    off_target_human_matches: Sequence[str],
+) -> Tuple[bool, str]:
+    """Check N-glycosylation sequon overlap (N[^P][ST]) and emit deterministic conservancy/audit note."""
+    overlaps_nglyc = bool(re.search(r"N[^P][ST]", peptide.upper()))
+    if off_target_human_matches:
+        base_note = f"Exact human off-target 9-mer match ({len(off_target_human_matches)} hits)"
+    elif parent_count > 1:
+        base_note = f"Conserved across {parent_count} target antigens"
+    else:
+        base_note = "Target-specific (0 off-target human 9-mer matches)"
+
+    extras: List[str] = []
+    if overlaps_nglyc:
+        extras.append("N-glyc motif present")
+    if re.search(r"(.)\1{3,}", peptide.upper()):
+        extras.append("homopolymer run")
+    if extras:
+        return overlaps_nglyc, f"{base_note}; {'; '.join(extras)}"
+    return overlaps_nglyc, base_note
+
+
+def parse_external_scores_csv(
+    ext_csv: Path,
+) -> Dict[str, Dict[str, Any]]:
+    if not ext_csv.exists():
+        raise FileNotFoundError(f"External scores CSV not found: {ext_csv}")
+
+    records: Dict[str, Dict[str, Any]] = {}
+    with ext_csv.open("r", newline="", encoding="utf-8-sig") as fh:
+        reader = csv.DictReader(fh)
+        for row in reader:
+            pep = str(row.get("epitope") or row.get("peptide") or "").strip().upper()
+            if not pep:
+                continue
+            records[pep] = dict(row)
+    return records
+
+
+def _interpret_binary_status(
+    raw_status: Optional[str],
+    raw_score: Optional[float],
+    fail_if_ge: Optional[float] = None,
+    pass_if_ge: Optional[float] = None,
+) -> Optional[str]:
+    if raw_status:
+        st = raw_status.strip().lower()
+        if st in {"pass", "non-allergen", "non allergen", "non-toxin", "non toxin", "antigenic", "safe", "no"}:
+            return "PASS"
+        if st in {"fail", "allergen", "probable allergen", "toxin", "toxic", "non-antigenic", "non antigenic", "unsafe", "yes"}:
+            return "FAIL"
+    if raw_score is not None:
+        if fail_if_ge is not None:
+            return "FAIL" if raw_score >= fail_if_ge else "PASS"
+        if pass_if_ge is not None:
+            return "PASS" if raw_score >= pass_if_ge else "FAIL"
+    return None
+
+
+def screen_epitopes(
+    epitopes: Sequence[UniqueEpitopeRow],
+    allergen_6mers: Dict[str, Set[str]],
+    toxin_6mers: Dict[str, Set[str]],
+    human_9mers: Dict[str, Set[str]],
+    kt_threshold: float,
+    vaxijen_threshold: float,
+    algpred_threshold: float,
+    external_map: Optional[Dict[str, Dict[str, Any]]],
+    fill_missing_local: bool,
+    weights: Tuple[float, float, float, float],
+) -> Tuple[List[ScreenedEpitope], Set[str], Set[str], Set[str]]:
+    screened_list: List[ScreenedEpitope] = []
+    used_g1_methods: Set[str] = set()
+    used_g2_methods: Set[str] = set()
+    used_g4_methods: Set[str] = set()
+
+    for row in epitopes:
+        pep = row.epitope
+        ext = external_map.get(pep, {}) if external_map is not None else {}
+
+        # ------------------------------------------------------------------
+        # GATE 1: ALLERGENICITY (Hard Safety Filter)
+        # ------------------------------------------------------------------
+        allergen_method = "FAO/WHO UniProtKB KW-0020 (6-mer exact)"
+        allergen_score: Optional[float] = None
+        allergen_match = ""
+        allergen_status: Optional[str] = None
+
+        if external_map is not None:
+            ext_a_sc = _safe_float(ext.get("allergenicity_score") or ext.get("allertop_score") or ext.get("algpred_score"))
+            ext_a_st = str(ext.get("allergenicity_status") or ext.get("allertop_status") or "").strip()
+            allergen_status = _interpret_binary_status(ext_a_st, ext_a_sc, fail_if_ge=algpred_threshold)
+            if allergen_status is not None:
+                allergen_method = str(ext.get("allergenicity_method") or "External Server (AllerTOP/AlgPred)").strip()
+                allergen_score = ext_a_sc
+                allergen_match = str(ext.get("allergenicity_match") or "").strip()
+
+        if allergen_status is None:
+            if external_map is not None and not fill_missing_local:
+                raise ValueError(
+                    f"Missing allergenicity_status/score for epitope '{pep}' in external CSV. "
+                    f"Provide values or pass --fill-missing-local."
+                )
+            hits_a: Set[str] = set()
+            for km in _extract_kmers(pep, 6):
+                if km in allergen_6mers:
+                    hits_a.update(allergen_6mers[km])
+            allergen_score = float(len(hits_a))
+            if hits_a:
+                allergen_status = "FAIL"
+                sorted_a = sorted(hits_a)
+                allergen_match = ";".join(sorted_a[:5]) + (f"+{len(sorted_a)-5}" if len(sorted_a) > 5 else "")
+            else:
+                allergen_status = "PASS"
+
+        used_g1_methods.add(allergen_method)
+
+        # ------------------------------------------------------------------
+        # GATE 2: TOXICITY (Hard Safety Filter)
+        # ------------------------------------------------------------------
+        toxin_method = "UniProtKB Reviewed Toxins KW-0800 (6-mer exact)"
+        toxin_score: Optional[float] = None
+        toxin_match = ""
+        toxin_status: Optional[str] = None
+
+        if external_map is not None:
+            ext_t_sc = _safe_float(ext.get("toxicity_score") or ext.get("toxinpred_score"))
+            ext_t_st = str(ext.get("toxicity_status") or ext.get("toxinpred_status") or "").strip()
+            toxin_status = _interpret_binary_status(ext_t_st, ext_t_sc, fail_if_ge=0.0)
+            if toxin_status is not None:
+                toxin_method = str(ext.get("toxicity_method") or "External Server (ToxinPred)").strip()
+                toxin_score = ext_t_sc
+                toxin_match = str(ext.get("toxicity_match") or "").strip()
+
+        if toxin_status is None:
+            if external_map is not None and not fill_missing_local:
+                raise ValueError(
+                    f"Missing toxicity_status/score for epitope '{pep}' in external CSV. "
+                    f"Provide values or pass --fill-missing-local."
+                )
+            hits_t: Set[str] = set()
+            for km in _extract_kmers(pep, 6):
+                if km in toxin_6mers:
+                    hits_t.update(toxin_6mers[km])
+            toxin_score = float(len(hits_t))
+            if hits_t:
+                toxin_status = "FAIL"
+                sorted_t = sorted(hits_t)
+                toxin_match = ";".join(sorted_t[:5]) + (f"+{len(sorted_t)-5}" if len(sorted_t) > 5 else "")
+            else:
+                toxin_status = "PASS"
+
+        used_g2_methods.add(toxin_method)
+
+        # ------------------------------------------------------------------
+        # GATE 3: HUMAN OFF-TARGET PROTEOME MIMICRY (Parent-Excluded, Always Run)
+        # ------------------------------------------------------------------
+        parent_acc_set = set(row.parent_accessions)
+        off_target_hits: Set[str] = set()
+        for km in _extract_kmers(pep, 9):
+            if km in human_9mers:
+                for match_tag in human_9mers[km]:
+                    match_acc = match_tag.split("|")[0].upper()
+                    if match_acc not in parent_acc_set:
+                        off_target_hits.add(match_tag)
+
+        sorted_off_targets = sorted(off_target_hits)
+        mimicry_status = "FAIL" if sorted_off_targets else "PASS"
+        mimicry_method = "UniProtKB Human Swiss-Prot 9606 (9-mer exact, parent-excluded)"
+
+        # ------------------------------------------------------------------
+        # GATE 4: ANTIGENICITY MEASUREMENT & THRESHOLD FILTER
+        # ------------------------------------------------------------------
+        antigen_method = f"Kolaskar-Tongaonkar 1990 (cutoff>={kt_threshold})"
+        antigen_score: Optional[float] = None
+        antigen_status: Optional[str] = None
+
+        if external_map is not None:
+            ext_ag_sc = _safe_float(ext.get("antigenicity_score") or ext.get("vaxijen_score"))
+            ext_ag_st = str(ext.get("antigenicity_status") or ext.get("vaxijen_status") or "").strip()
+            antigen_status = _interpret_binary_status(ext_ag_st, ext_ag_sc, pass_if_ge=vaxijen_threshold)
+            if antigen_status is not None or ext_ag_sc is not None:
+                antigen_method = str(
+                    ext.get("antigenicity_method") or f"External Server (VaxiJen v2.0, cutoff>={vaxijen_threshold})"
+                ).strip()
+                antigen_score = ext_ag_sc
+                if antigen_status is None and antigen_score is not None:
+                    antigen_status = "PASS" if antigen_score >= vaxijen_threshold else "FAIL"
+
+        if antigen_status is None:
+            if external_map is not None and not fill_missing_local:
+                raise ValueError(
+                    f"Missing antigenicity_score/status for epitope '{pep}' in external CSV. "
+                    f"Provide values or pass --fill-missing-local."
+                )
+            antigen_score = compute_kolaskar_tongaonkar_score(pep)
+            antigen_status = "PASS" if antigen_score >= kt_threshold else "FAIL"
+
+        used_g4_methods.add(antigen_method)
+
+        # ------------------------------------------------------------------
+        # SEQUENTIAL WATERFALL GATE ATTRIBUTION (Gate 1 -> Gate 2 -> Gate 3 -> Gate 4)
+        # ------------------------------------------------------------------
+        if allergen_status == "FAIL":
+            failed_gate = "GATE1_ALLERGEN"
+        elif toxin_status == "FAIL":
+            failed_gate = "GATE2_TOXIN"
+        elif mimicry_status == "FAIL":
+            failed_gate = "GATE3_HUMAN_MIMICRY"
+        elif antigen_status == "FAIL":
+            failed_gate = "GATE4_ANTIGENICITY"
+        else:
+            failed_gate = "NONE"
+
+        overall_status = "PASS" if failed_gate == "NONE" else "FAIL"
+
+        ifng_score: Optional[float] = None
+        ifng_verdict = ""
+        th1_bias_note = ""
+        proteasome_score: Optional[float] = None
+        tap_score: Optional[float] = None
+        processing_readiness = ""
+        if row.epitope_type == "MHC-II":
+            ifng_score, ifng_verdict, th1_bias_note = score_ifng_th1_propensity(pep)
+        elif row.epitope_type == "MHC-I":
+            proteasome_score, tap_score, processing_readiness = score_mhc1_processing(pep)
+        overlaps_nglyc, conservancy_note = compute_conservancy_and_glyc(
+            pep, row.parent_count, sorted_off_targets
+        )
+
+        screened_list.append(
+            ScreenedEpitope(
+                row=row,
+                allergenicity_method=allergen_method,
+                allergenicity_score=allergen_score,
+                allergenicity_match=allergen_match,
+                allergenicity_status=allergen_status,
+                toxicity_method=toxin_method,
+                toxicity_score=toxin_score,
+                toxicity_match=toxin_match,
+                toxicity_status=toxin_status,
+                mimicry_method=mimicry_method,
+                off_target_human_matches=sorted_off_targets,
+                mimicry_status=mimicry_status,
+                antigenicity_method=antigen_method,
+                antigenicity_score=antigen_score,
+                antigenicity_status=antigen_status,
+                failed_gate=failed_gate,
+                overall_status=overall_status,
+                ifng_score=ifng_score,
+                ifng_verdict=ifng_verdict,
+                th1_bias_note=th1_bias_note,
+                proteasome_score=proteasome_score,
+                tap_score=tap_score,
+                processing_readiness=processing_readiness,
+                overlaps_nglyc_motif=overlaps_nglyc,
+                conservancy_note=conservancy_note,
+            )
+        )
+
+    # ----------------------------------------------------------------------
+    # RANKING OF PASSED CANDIDATES ONLY (Gates 1-4 Passed)
+    # ----------------------------------------------------------------------
+    passed_items = [s for s in screened_list if s.overall_status == "PASS"]
+    w_ag, w_sup, w_bq, w_pb = weights
+    w_sum = max(1e-9, w_ag + w_sup + w_bq + w_pb)
+    w_ag, w_sup, w_bq, w_pb = w_ag / w_sum, w_sup / w_sum, w_bq / w_sum, w_pb / w_sum
+
+    if passed_items:
+        ag_vals = [s.antigenicity_score for s in passed_items if s.antigenicity_score is not None]
+        ag_min = min(ag_vals) if ag_vals else 0.0
+        ag_max = max(ag_vals) if ag_vals else 1.0
+        ag_span = max(1e-6, ag_max - ag_min)
+
+        bcell_passed = [s for s in passed_items if s.row.epitope_type == "Linear-B-cell"]
+        bc_scores = [s.row.mean_score for s in bcell_passed]
+        bc_min = min(bc_scores) if bc_scores else 0.0
+        bc_max = max(bc_scores) if bc_scores else 1.0
+        bc_span = max(1e-6, bc_max - bc_min)
+
+        max_parents = max(1, max(s.row.parent_count for s in passed_items))
+
+        for s in passed_items:
+            raw_ag = s.antigenicity_score if s.antigenicity_score is not None else ag_min
+            norm_ag = 1.0 if ag_max == ag_min else max(0.0, min(1.0, (raw_ag - ag_min) / ag_span))
+
+            if s.row.epitope_type in {"MHC-I", "MHC-II"}:
+                norm_support = max(0.0, min(1.0, s.row.allele_panel_coverage_pct / 100.0))
+                cutoff = s.row.threshold_2_2a or (1.0 if s.row.epitope_type == "MHC-I" else 10.0)
+                min_r = s.row.min_percentile_rank if s.row.min_percentile_rank is not None else cutoff
+                norm_binding = max(0.0, min(1.0, 1.0 - (min_r / max(1e-6, cutoff))))
+            else:
+                norm_support = (
+                    1.0 if bc_max == bc_min else max(0.0, min(1.0, (s.row.mean_score - bc_min) / bc_span))
+                )
+                norm_binding = max(0.0, min(1.0, s.row.mean_score))
+
+            norm_breadth = (
+                1.0 if max_parents == 1 else max(0.0, min(1.0, (s.row.parent_count - 1) / float(max_parents - 1)))
+            )
+
+            score = (
+                (w_ag * norm_ag)
+                + (w_sup * norm_support)
+                + (w_bq * norm_binding)
+                + (w_pb * norm_breadth)
+            )
+            s.final_priority_score = round(score, 6)
+
+    type_order = {"MHC-I": 0, "MHC-II": 1, "Linear-B-cell": 2}
+    screened_list.sort(
+        key=lambda s: (
+            0 if s.overall_status == "PASS" else 1,
+            type_order.get(s.row.epitope_type, 9),
+            -s.final_priority_score,
+            -(s.antigenicity_score if s.antigenicity_score is not None else -999.0),
+            -s.row.bound_alleles_count,
+            s.row.epitope,
+        )
+    )
+
+    class_rank_counter: Dict[str, int] = defaultdict(int)
+    for s in screened_list:
+        if s.overall_status == "PASS":
+            class_rank_counter[s.row.epitope_type] += 1
+            s.final_class_rank = class_rank_counter[s.row.epitope_type]
+
+    return screened_list, used_g1_methods, used_g2_methods, used_g4_methods
+
+
+def compute_waterfall_summary(
+    screened: Sequence[ScreenedEpitope],
+) -> List[Dict[str, Any]]:
+    """
+    Builds per-protein x per-class sequential 4-gate attrition waterfall rows.
+    If an epitope maps to multiple parent proteins, it is counted under each parent protein.
+    """
+    classes = ["MHC-I", "MHC-II", "Linear-B-cell"]
+    protein_meta: Dict[str, Tuple[str, str]] = {}
+    counts: Dict[Tuple[str, str], Dict[str, int]] = defaultdict(lambda: defaultdict(int))
+
+    for s in screened:
+        etype = s.row.epitope_type
+        for pid, acc, gene in zip(s.row.parent_ids, s.row.parent_accessions, s.row.parent_genes):
+            protein_meta[pid] = (acc, gene)
+            c = counts[(pid, etype)]
+            c["input_unique"] += 1
+            if s.failed_gate == "GATE1_ALLERGEN":
+                c["gate1_allergen_fail"] += 1
+            elif s.failed_gate == "GATE2_TOXIN":
+                c["gate2_toxin_fail"] += 1
+            elif s.failed_gate == "GATE3_HUMAN_MIMICRY":
+                c["gate3_mimicry_fail"] += 1
+            elif s.failed_gate == "GATE4_ANTIGENICITY":
+                c["gate4_antigenicity_fail"] += 1
+            else:
+                c["final_passed"] += 1
+
+    waterfall_rows: List[Dict[str, Any]] = []
+    for pid in sorted(protein_meta.keys()):
+        acc, gene = protein_meta[pid]
+        for etype in classes:
+            c = counts[(pid, etype)]
+            inp = c["input_unique"]
+            g1_fail = c["gate1_allergen_fail"]
+            after_g1 = inp - g1_fail
+            g2_fail = c["gate2_toxin_fail"]
+            after_g2 = after_g1 - g2_fail
+            g3_fail = c["gate3_mimicry_fail"]
+            after_g3 = after_g2 - g3_fail
+            g4_fail = c["gate4_antigenicity_fail"]
+            passed = c["final_passed"]
+            pass_rate = round((passed / inp) * 100.0, 2) if inp > 0 else 0.0
+
+            waterfall_rows.append(
+                {
+                    "parent_id": pid,
+                    "uniprot_accession": acc,
+                    "gene_symbol": gene,
+                    "epitope_type": etype,
+                    "input_unique_epitopes": inp,
+                    "gate1_allergen_fail": g1_fail,
+                    "after_gate1_non_allergen": after_g1,
+                    "gate2_toxin_fail": g2_fail,
+                    "after_gate2_non_toxin": after_g2,
+                    "gate3_human_mimicry_fail": g3_fail,
+                    "after_gate3_no_human_mimicry": after_g3,
+                    "gate4_low_antigenicity_fail": g4_fail,
+                    "final_safe_antigenic_passed": passed,
+                    "pass_rate_pct": pass_rate,
+                }
+            )
+    return waterfall_rows
+
+
+def write_screening_csv(
+    path: Path,
+    items: Sequence[ScreenedEpitope],
+    passed_only: bool = False,
+) -> None:
+    fieldnames = [
+        "final_class_rank",
+        "overall_status",
+        "failed_gate",
+        "epitope_type",
+        "epitope",
+        "length",
+        "parent_count",
+        "parent_ids",
+        "gene_symbols",
+        "parent_positions",
+        "bound_alleles_count",
+        "allele_panel_coverage_pct",
+        "bound_alleles",
+        "min_percentile_rank",
+        "mean_percentile_rank",
+        "mean_binding_or_bepipred_score",
+        "allergenicity_status",
+        "allergenicity_score",
+        "allergenicity_match",
+        "allergenicity_method",
+        "toxicity_status",
+        "toxicity_score",
+        "toxicity_match",
+        "toxicity_method",
+        "mimicry_status",
+        "off_target_human_matches_count",
+        "off_target_human_matches",
+        "mimicry_method",
+        "antigenicity_status",
+        "antigenicity_score",
+        "antigenicity_method",
+        "final_priority_score",
+        "step2_2a_class_rank",
+        "predictor",
+        "ifng_score",
+        "ifng_verdict",
+        "th1_bias_note",
+        "proteasome_score",
+        "tap_score",
+        "processing_readiness",
+        "overlaps_nglyc_motif",
+        "conservancy_note",
+    ]
+    with path.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=fieldnames)
+        writer.writeheader()
+        for s in items:
+            if passed_only and s.overall_status != "PASS":
+                continue
+            r = s.row
+            writer.writerow(
+                {
+                    "final_class_rank": s.final_class_rank if s.overall_status == "PASS" else "",
+                    "overall_status": s.overall_status,
+                    "failed_gate": s.failed_gate,
+                    "epitope_type": r.epitope_type,
+                    "epitope": r.epitope,
+                    "length": r.length,
+                    "parent_count": r.parent_count,
+                    "parent_ids": ";".join(r.parent_ids),
+                    "gene_symbols": ";".join(r.parent_genes),
+                    "parent_positions": r.parent_positions,
+                    "bound_alleles_count": r.bound_alleles_count,
+                    "allele_panel_coverage_pct": r.allele_panel_coverage_pct,
+                    "bound_alleles": r.bound_alleles,
+                    "min_percentile_rank": r.min_percentile_rank if r.min_percentile_rank is not None else "",
+                    "mean_percentile_rank": r.mean_percentile_rank if r.mean_percentile_rank is not None else "",
+                    "mean_binding_or_bepipred_score": r.mean_score,
+                    "allergenicity_status": s.allergenicity_status,
+                    "allergenicity_score": s.allergenicity_score if s.allergenicity_score is not None else "",
+                    "allergenicity_match": s.allergenicity_match,
+                    "allergenicity_method": s.allergenicity_method,
+                    "toxicity_status": s.toxicity_status,
+                    "toxicity_score": s.toxicity_score if s.toxicity_score is not None else "",
+                    "toxicity_match": s.toxicity_match,
+                    "toxicity_method": s.toxicity_method,
+                    "mimicry_status": s.mimicry_status,
+                    "off_target_human_matches_count": len(s.off_target_human_matches),
+                    "off_target_human_matches": ";".join(s.off_target_human_matches[:10]),
+                    "mimicry_method": s.mimicry_method,
+                    "antigenicity_status": s.antigenicity_status,
+                    "antigenicity_score": s.antigenicity_score if s.antigenicity_score is not None else "",
+                    "antigenicity_method": s.antigenicity_method,
+                    "final_priority_score": s.final_priority_score if s.overall_status == "PASS" else "",
+                    "step2_2a_class_rank": r.class_rank_2_2a,
+                    "predictor": r.predictor,
+                    "ifng_score": s.ifng_score if s.ifng_score is not None else "",
+                    "ifng_verdict": s.ifng_verdict,
+                    "th1_bias_note": s.th1_bias_note,
+                    "proteasome_score": s.proteasome_score if s.proteasome_score is not None else "",
+                    "tap_score": s.tap_score if s.tap_score is not None else "",
+                    "processing_readiness": s.processing_readiness,
+                    "overlaps_nglyc_motif": s.overlaps_nglyc_motif,
+                    "conservancy_note": s.conservancy_note,
+                }
+            )
+
+
+def write_waterfall_csv(path: Path, waterfall_rows: Sequence[Dict[str, Any]]) -> None:
+    if not waterfall_rows:
+        return
+    fieldnames = list(waterfall_rows[0].keys())
+    with path.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=fieldnames)
+        writer.writeheader()
+        for row in waterfall_rows:
+            writer.writerow(row)
+
+
+def write_passed_fasta(path: Path, items: Sequence[ScreenedEpitope]) -> None:
+    with path.open("w", encoding="utf-8") as fh:
+        for s in items:
+            if s.overall_status != "PASS":
+                continue
+            r = s.row
+            genes_tag = ",".join(r.parent_genes[:3])
+            if len(r.parent_genes) > 3:
+                genes_tag += f"+{len(r.parent_genes) - 3}"
+            ag_str = f"{s.antigenicity_score:.4f}" if s.antigenicity_score is not None else "NA"
+            header = (
+                f">{r.epitope_type}_rank{s.final_class_rank}|{r.epitope}"
+                f"|genes={genes_tag}|alleles={r.bound_alleles_count}"
+                f"|antigenicity={ag_str}|priority={s.final_priority_score:.4f}"
+            )
+            fh.write(f"{header}\n{r.epitope}\n")
+
+
+def export_external_template(
+    tables_dir: Path,
+    seqs_dir: Path,
+    epitopes: Sequence[UniqueEpitopeRow],
+    top_n: int,
+) -> Tuple[Path, Path]:
+    if top_n and top_n > 0:
+        selected = [e for e in epitopes if e.class_rank_2_2a <= top_n]
+    else:
+        selected = list(epitopes)
+
+    template_csv = tables_dir / "step2_2b_external_template.csv"
+    export_fasta = seqs_dir / "step2_2b_for_external_servers.fasta"
+
+    fieldnames = [
+        "epitope_type",
+        "epitope",
+        "length",
+        "parent_ids",
+        "gene_symbols",
+        "allergenicity_score",
+        "allergenicity_status",
+        "toxicity_score",
+        "toxicity_status",
+        "antigenicity_score",
+        "antigenicity_status",
+    ]
+    with template_csv.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=fieldnames)
+        writer.writeheader()
+        for e in selected:
+            writer.writerow(
+                {
+                    "epitope_type": e.epitope_type,
+                    "epitope": e.epitope,
+                    "length": e.length,
+                    "parent_ids": ";".join(e.parent_ids),
+                    "gene_symbols": ";".join(e.parent_genes),
+                    "allergenicity_score": "",
+                    "allergenicity_status": "",
+                    "toxicity_score": "",
+                    "toxicity_status": "",
+                    "antigenicity_score": "",
+                    "antigenicity_status": "",
+                }
+            )
+
+    with export_fasta.open("w", encoding="utf-8") as fh:
+        for e in selected:
+            fh.write(f">{e.epitope_type}_rank{e.class_rank_2_2a}|{e.epitope}\n{e.epitope}\n")
+
+    return template_csv, export_fasta
+
+
+def generate_screening_figure(
+    fig_path: Path,
+    screened: Sequence[ScreenedEpitope],
+) -> None:
+    if plt is None:
+        return
+
+    classes = ["MHC-I", "MHC-II", "Linear-B-cell"]
+    labels = ["MHC-I\n(CD8+)", "MHC-II\n(CD4+)", "Linear B-Cell\n(Humoral)"]
+
+    inp_counts = [sum(1 for s in screened if s.row.epitope_type == c) for c in classes]
+    g1_pass = [sum(1 for s in screened if s.row.epitope_type == c and s.failed_gate != "GATE1_ALLERGEN") for c in classes]
+    g2_pass = [
+        sum(
+            1
+            for s in screened
+            if s.row.epitope_type == c and s.failed_gate not in {"GATE1_ALLERGEN", "GATE2_TOXIN"}
+        )
+        for c in classes
+    ]
+    g3_pass = [
+        sum(
+            1
+            for s in screened
+            if s.row.epitope_type == c
+            and s.failed_gate not in {"GATE1_ALLERGEN", "GATE2_TOXIN", "GATE3_HUMAN_MIMICRY"}
+        )
+        for c in classes
+    ]
+    g4_pass = [sum(1 for s in screened if s.row.epitope_type == c and s.overall_status == "PASS") for c in classes]
+
+    fig, axes = plt.subplots(1, 2, figsize=(13.0, 5.2), dpi=160)
+
+    x = [0, 1, 2]
+    w = 0.16
+    axes[0].bar([i - 2 * w for i in x], inp_counts, width=w, label="Input Unique (2.2a)", color="#94a3b8")
+    axes[0].bar([i - w for i in x], g1_pass, width=w, label="Gate 1: Non-Allergen", color="#60a5fa")
+    axes[0].bar([i for i in x], g2_pass, width=w, label="Gate 2: Non-Toxin", color="#34d399")
+    axes[0].bar([i + w for i in x], g3_pass, width=w, label="Gate 3: No Human Mimicry", color="#fbbf24")
+    axes[0].bar([i + 2 * w for i in x], g4_pass, width=w, label="Gate 4: Antigenic PASS", color="#0f766e")
+    axes[0].set_xticks(x)
+    axes[0].set_xticklabels(labels)
+    axes[0].set_ylabel("Unique Epitope Count")
+    axes[0].set_title("A. Sequential 4-Gate Screening Attrition Waterfall")
+    axes[0].legend(frameon=False, fontsize=8.0)
+    axes[0].grid(axis="y", linestyle="--", alpha=0.35)
+
+    # Panel B: Top 4 MHC-I + Top 4 MHC-II + Top 2 Linear B-cell passed epitopes by Final Priority Score
+    top_i = [s for s in screened if s.overall_status == "PASS" and s.row.epitope_type == "MHC-I"][:4]
+    top_ii = [s for s in screened if s.overall_status == "PASS" and s.row.epitope_type == "MHC-II"][:4]
+    top_b = [s for s in screened if s.overall_status == "PASS" and s.row.epitope_type == "Linear-B-cell"][:2]
+    top_all = [*top_i, *top_ii, *top_b]
+
+    if top_all:
+        top_rev = list(reversed(top_all))
+        y_labels = [f"{s.row.epitope} ({s.row.epitope_type})" for s in top_rev]
+        scores = [s.final_priority_score for s in top_rev]
+        color_map = {"MHC-I": "#0f766e", "MHC-II": "#b45309", "Linear-B-cell": "#1d4ed8"}
+        bar_colors = [color_map.get(s.row.epitope_type, "#334155") for s in top_rev]
+        axes[1].barh(y_labels, scores, color=bar_colors)
+        axes[1].set_xlabel("Final Composite Priority Score (Antigenicity-First)")
+        axes[1].set_title("B. Top Safe & Antigenic Candidates Across Classes")
+        axes[1].grid(axis="x", linestyle="--", alpha=0.35)
+    else:
+        axes[1].text(0.5, 0.5, "No candidates passed all 4 screening gates", ha="center", va="center")
+        axes[1].set_axis_off()
+
+    plt.tight_layout()
+    fig_path.parent.mkdir(parents=True, exist_ok=True)
+    plt.savefig(fig_path, bbox_inches="tight")
+    plt.close(fig)
+
+
+def write_step_summary_markdown(
+    summary_path: Path,
+    metrics_payload: Dict[str, Any],
+    screened: Sequence[ScreenedEpitope],
+) -> None:
+    c = metrics_payload["counts"]
+    p = metrics_payload["parameters"]
+    w = metrics_payload["ranking_weights"]
+
+    def _top_passed(kind: str, n: int = 3) -> str:
+        subset = [s for s in screened if s.overall_status == "PASS" and s.row.epitope_type == kind][:n]
+        if not subset:
+            return "  - No candidates passed all 4 gates."
+        lines: List[str] = []
+        for s in subset:
+            r = s.row
+            genes = ",".join(r.parent_genes)
+            ag_s = f"{s.antigenicity_score:.4f}" if s.antigenicity_score is not None else "NA"
+            if kind == "Linear-B-cell":
+                detail = f"antigenicity {ag_s}, BepiPred {r.mean_score:.4f}, priority {s.final_priority_score:.4f}"
+            else:
+                detail = (
+                    f"antigenicity {ag_s}, {r.bound_alleles_count} alleles, "
+                    f"min rank {r.min_percentile_rank}, priority {s.final_priority_score:.4f}"
+                )
+            lines.append(f"  - Rank {s.final_class_rank}: `{r.epitope}` ({genes}; {detail}).")
+        return "\n".join(lines)
+
+    sc = metrics_payload.get("sequence_scoring_summary", {})
+    md_text = f"""# Step 2.2b: Sequential 4-Gate Epitope Screening & Antigenicity-First Ranking
+
+- **Status:** `{metrics_payload['status']}` (`qc_status`: `{metrics_payload['qc_status']}`); evaluated **{c['input_unique_epitopes']:,}** unique epitopes from Step 2.2a.
+- **Screening Mode:** `{p['screening_mode']}`.
+- **Sequential 4-Gate Attrition Waterfall:**
+  1. **Gate 1 — Allergenicity (`{p['gate1_engine']}`):** Failed **{c['gate1_allergen_failed']:,}** → Remaining Non-Allergen: **{c['after_gate1_non_allergen']:,}**.
+  2. **Gate 2 — Toxicity (`{p['gate2_engine']}`):** Failed **{c['gate2_toxin_failed']:,}** → Remaining Non-Toxin: **{c['after_gate2_non_toxin']:,}**.
+  3. **Gate 3 — Human Off-Target Proteome Mimicry (`{p['gate3_engine']}`):** Failed **{c['gate3_human_mimicry_failed']:,}** → Remaining Off-Target-Safe: **{c['after_gate3_no_human_mimicry']:,}**.
+  4. **Gate 4 — Antigenicity (`{p['gate4_engine']}`):** Failed **{c['gate4_low_antigenicity_failed']:,}** → **Final Safe & Antigenic Passed: {c['final_passed_total']:,}** (**MHC-I: {c['final_passed_mhc_i']:,}**, **MHC-II: {c['final_passed_mhc_ii']:,}**, **Linear B-Cell: {c['final_passed_bcell']:,}**).
+- **Local Sequence Quality Annotations (Passed Candidates):** MHC-II IFN-γ Inducers **{sc.get('passed_mhc_ii_ifng_inducers', 0):,}** ({sc.get('passed_mhc_ii_ifng_inducer_pct', 0.0)}%); MHC-I High Processing Readiness **{sc.get('passed_mhc_i_high_processing', 0):,}** ({sc.get('passed_mhc_i_high_processing_pct', 0.0)}%); N-glycosylation (`N[^P][ST]`) motif overlap **{sc.get('passed_nglyc_overlap_count', 0):,}** ({sc.get('passed_nglyc_overlap_pct', 0.0)}%).
+- **Heuristic Ranking Weights (Applied Only to Passed Candidates):** Antigenicity **{w['w_antigenicity']}**, Class Support **{w['w_class_support']}**, Binding Quality **{w['w_binding_quality']}**, Parent Breadth **{w['w_parent_breadth']}**.
+
+## Top Safe & Antigenic Candidates
+
+### MHC-I / CTL
+{_top_passed('MHC-I')}
+
+### MHC-II / HTL
+{_top_passed('MHC-II')}
+
+### Linear B-Cell
+{_top_passed('Linear-B-cell')}
+
+## Output Files (Handoff to Step 2.2c)
+
+- Per-protein × per-class attrition waterfall: `tables/step2_2b_screening_waterfall.csv`
+- Passed safe & antigenic epitopes (ranked): `tables/step2_2b_epitope_screening_passed.csv`
+- Full screening audit table (all {c['input_unique_epitopes']:,} epitopes): `tables/step2_2b_epitope_screening_raw.csv`
+- Passed epitopes FASTA: `sequences/step2_2b_screened_epitopes.fasta`
+- Summary figure: `figures/step2_2b_epitope_screening.png`
+"""
+    summary_path.write_text(md_text, encoding="utf-8")
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Step 2.2b: Sequential 4-gate epitope screening (Allergenicity -> Toxicity -> Human Off-Target Mimicry -> Antigenicity) & ranking."
+    )
+    parser.add_argument(
+        "--run-dir",
+        required=True,
+        help="Active run directory (e.g. results/GSE52778_run).",
+    )
+    parser.add_argument(
+        "--unique-csv",
+        default=None,
+        help="Optional path to step2_2a_unique_epitopes.csv (default: <run-dir>/tables/step2_2a_unique_epitopes.csv).",
+    )
+    parser.add_argument(
+        "--parent-id",
+        default=None,
+        help="Optional UniProt accession or gene symbol to screen epitopes from a single parent protein.",
+    )
+    parser.add_argument(
+        "--export-template",
+        action="store_true",
+        help="Option 2a: Export step2_2b_external_template.csv and FASTA for external web servers (VaxiJen, AllerTOP, ToxinPred) and exit.",
+    )
+    parser.add_argument(
+        "--top-for-external",
+        type=int,
+        default=0,
+        help="Optional top-N per class cap when exporting external server template (default: 0 = export all unique epitopes).",
+    )
+    parser.add_argument(
+        "--external-scores",
+        "--external-scores-csv",
+        dest="external_scores",
+        default=None,
+        help="Option 2b: Path to researcher-filled external scores CSV (Allergenicity, Toxicity, Antigenicity); Gate 3 Human Mimicry runs automatically.",
+    )
+    parser.add_argument(
+        "--fill-missing-local",
+        action="store_true",
+        help="When using --external-scores, automatically fill any blank gate columns using local deterministic engines.",
+    )
+    parser.add_argument(
+        "--kt-threshold",
+        type=float,
+        default=1.0,
+        help="Minimum Kolaskar & Tongaonkar (1990) antigenic propensity cutoff for local Gate 4 (default: 1.0).",
+    )
+    parser.add_argument(
+        "--vaxijen-threshold",
+        type=float,
+        default=0.4,
+        help="Minimum VaxiJen v2.0 antigenicity score cutoff when ingesting external scores (default: 0.4).",
+    )
+    parser.add_argument(
+        "--algpred-threshold",
+        type=float,
+        default=0.3,
+        help="AlgPred 2.0 ML score cutoff if external AlgPred scores are provided in CSV (default: 0.3).",
+    )
+    parser.add_argument(
+        "--w-antigenicity",
+        type=float,
+        default=0.50,
+        help="Ranking weight for normalized antigenicity score (default: 0.50).",
+    )
+    parser.add_argument(
+        "--w-class-support",
+        type=float,
+        default=0.25,
+        help="Ranking weight for normalized HLA allele promiscuity or BepiPred-3.0 score (default: 0.25).",
+    )
+    parser.add_argument(
+        "--w-binding-quality",
+        type=float,
+        default=0.15,
+        help="Ranking weight for percentile rank / binding quality (default: 0.15).",
+    )
+    parser.add_argument(
+        "--w-parent-breadth",
+        type=float,
+        default=0.10,
+        help="Ranking weight for cross-protein parent breadth (default: 0.10).",
+    )
+    parser.add_argument(
+        "--refresh-databases",
+        action="store_true",
+        help="Force re-download of UniProtKB Allergen, Toxin, and Human Reviewed Proteome caches.",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=240,
+        help="HTTP timeout in seconds for UniProtKB database downloads (default: 240).",
+    )
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    run_dir = Path(args.run_dir)
+    data_dir = run_dir / "data"
+    tables_dir = run_dir / "tables"
+    seqs_dir = run_dir / "sequences"
+    metrics_dir = run_dir / "metrics"
+    figs_dir = run_dir / "figures"
+
+    for d in (data_dir, tables_dir, seqs_dir, metrics_dir, figs_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    unique_csv = Path(args.unique_csv) if args.unique_csv else (tables_dir / "step2_2a_unique_epitopes.csv")
+    epitopes = load_unique_epitopes_csv(unique_csv, parent_filter=args.parent_id)
+    if not epitopes:
+        raise RuntimeError(f"No epitopes loaded from {unique_csv} (filter={args.parent_id}).")
+
+    print(
+        f"[Step 2.2b] Loaded {len(epitopes):,} unique epitopes from {unique_csv}"
+        + (f" (filtered by parent={args.parent_id})" if args.parent_id else ""),
+        flush=True,
+    )
+
+    # Option 2a: Export template for external web servers
+    if args.export_template:
+        tpl_csv, exp_fa = export_external_template(
+            tables_dir=tables_dir,
+            seqs_dir=seqs_dir,
+            epitopes=epitopes,
+            top_n=args.top_for_external,
+        )
+        print(f"[Step 2.2b] Exported external server template CSV -> {tpl_csv}", flush=True)
+        print(f"[Step 2.2b] Exported FASTA for external servers -> {exp_fa}", flush=True)
+        print(
+            "[Step 2.2b] Official External Servers:\n"
+            "  - Antigenicity: VaxiJen v2.0 (https://www.ddg-pharmfac.net/vaxijen/VaxiJen/VaxiJen.html)\n"
+            "  - Allergenicity: AllerTOP v2.0 (https://www.ddg-pharmfac.net/AllerTOP/) or AlgPred 2.0 (https://webs.iiitd.edu.in/raghava/algpred2/)\n"
+            "  - Toxicity: ToxinPred (https://webs.iiitd.edu.in/raghava/toxinpred/)\n"
+            "  Fill the CSV and re-run with: --external-scores <filled_csv> [--fill-missing-local]",
+            flush=True,
+        )
+        return 0
+
+    external_map = parse_external_scores_csv(Path(args.external_scores)) if args.external_scores else None
+
+    # Cache official UniProtKB reference databases in <run_dir>/data/
+    allergen_gz = download_uniprot_fasta_gz(
+        UNIPROT_ALLERGEN_QUERY,
+        data_dir / "uniprot_reviewed_allergens_kw0020.fasta.gz",
+        label="Reviewed Allergens (KW-0020)",
+        timeout=args.timeout,
+        force_refresh=args.refresh_databases,
+    )
+    toxin_gz = download_uniprot_fasta_gz(
+        UNIPROT_TOXIN_QUERY,
+        data_dir / "uniprot_reviewed_toxins_kw0800.fasta.gz",
+        label="Reviewed Toxins (KW-0800)",
+        timeout=args.timeout,
+        force_refresh=args.refresh_databases,
+    )
+    human_gz = download_uniprot_fasta_gz(
+        UNIPROT_HUMAN_PROTEOME_QUERY,
+        data_dir / "uniprot_human_reviewed_9606.fasta.gz",
+        label="Human Reviewed Swiss-Prot Proteome (9606)",
+        timeout=args.timeout,
+        force_refresh=args.refresh_databases,
+    )
+
+    allergen_6mers, n_allergen_prots = build_kmer_index_from_fasta_gz(
+        allergen_gz, k=6, label="UniProtKB Allergens (KW-0020)"
+    )
+    toxin_6mers, n_toxin_prots = build_kmer_index_from_fasta_gz(
+        toxin_gz, k=6, label="UniProtKB Toxins (KW-0800)"
+    )
+    human_9mers, n_human_prots = build_kmer_index_from_fasta_gz(
+        human_gz, k=9, label="Human Reviewed Proteome (9606)"
+    )
+
+    raw_weights = (
+        max(0.0, args.w_antigenicity),
+        max(0.0, args.w_class_support),
+        max(0.0, args.w_binding_quality),
+        max(0.0, args.w_parent_breadth),
+    )
+    w_total = sum(raw_weights)
+    if w_total <= 0:
+        raise ValueError("At least one ranking weight must be > 0.")
+    norm_weights = tuple(round(x / w_total, 4) for x in raw_weights)
+
+    screened, used_g1, used_g2, used_g4 = screen_epitopes(
+        epitopes=epitopes,
+        allergen_6mers=allergen_6mers,
+        toxin_6mers=toxin_6mers,
+        human_9mers=human_9mers,
+        kt_threshold=args.kt_threshold,
+        vaxijen_threshold=args.vaxijen_threshold,
+        algpred_threshold=args.algpred_threshold,
+        external_map=external_map,
+        fill_missing_local=args.fill_missing_local,
+        weights=norm_weights,  # type: ignore[arg-type]
+    )
+
+    waterfall_rows = compute_waterfall_summary(screened)
+
+    waterfall_csv = tables_dir / "step2_2b_screening_waterfall.csv"
+    raw_csv = tables_dir / "step2_2b_epitope_screening_raw.csv"
+    passed_csv = tables_dir / "step2_2b_epitope_screening_passed.csv"
+    passed_fasta = seqs_dir / "step2_2b_screened_epitopes.fasta"
+    fig_path = figs_dir / "step2_2b_epitope_screening.png"
+    metrics_path = metrics_dir / "step2_2b_metrics.json"
+    summary_md_path = metrics_dir / "step2_2b_summary.md"
+
+    write_waterfall_csv(waterfall_csv, waterfall_rows)
+    write_screening_csv(raw_csv, screened, passed_only=False)
+    write_screening_csv(passed_csv, screened, passed_only=True)
+    write_passed_fasta(passed_fasta, screened)
+    generate_screening_figure(fig_path, screened)
+
+    total_in = len(screened)
+    g1_fail = sum(1 for s in screened if s.failed_gate == "GATE1_ALLERGEN")
+    after_g1 = total_in - g1_fail
+    g2_fail = sum(1 for s in screened if s.failed_gate == "GATE2_TOXIN")
+    after_g2 = after_g1 - g2_fail
+    g3_fail = sum(1 for s in screened if s.failed_gate == "GATE3_HUMAN_MIMICRY")
+    after_g3 = after_g2 - g3_fail
+    g4_fail = sum(1 for s in screened if s.failed_gate == "GATE4_ANTIGENICITY")
+    passed_all = [s for s in screened if s.overall_status == "PASS"]
+
+    passed_by_class = {
+        "MHC-I": sum(1 for s in passed_all if s.row.epitope_type == "MHC-I"),
+        "MHC-II": sum(1 for s in passed_all if s.row.epitope_type == "MHC-II"),
+        "Linear-B-cell": sum(1 for s in passed_all if s.row.epitope_type == "Linear-B-cell"),
+    }
+
+    run_status = "PASS" if len(passed_all) > 0 else "WARN"
+    warnings_list: List[str] = []
+    if len(passed_all) == 0:
+        warnings_list.append("0 unique epitopes passed all 4 Step 2.2b screening gates.")
+
+    passed_mhc_i = [s for s in passed_all if s.row.epitope_type == "MHC-I"]
+    passed_mhc_ii = [s for s in passed_all if s.row.epitope_type == "MHC-II"]
+    n_ifng_ind = sum(1 for s in passed_mhc_ii if s.ifng_verdict == "Inducer")
+    n_high_proc = sum(1 for s in passed_mhc_i if s.processing_readiness == "High")
+    n_mod_proc = sum(1 for s in passed_mhc_i if s.processing_readiness == "Moderate")
+    n_passed_nglyc = sum(1 for s in passed_all if s.overlaps_nglyc_motif)
+    n_all_nglyc = sum(1 for s in screened if s.overlaps_nglyc_motif)
+
+    sequence_scoring_summary = {
+        "passed_mhc_ii_ifng_inducers": n_ifng_ind,
+        "passed_mhc_ii_ifng_inducer_pct": round((n_ifng_ind / len(passed_mhc_ii)) * 100.0, 2) if passed_mhc_ii else 0.0,
+        "passed_mhc_i_high_processing": n_high_proc,
+        "passed_mhc_i_high_processing_pct": round((n_high_proc / len(passed_mhc_i)) * 100.0, 2) if passed_mhc_i else 0.0,
+        "passed_mhc_i_moderate_processing": n_mod_proc,
+        "passed_nglyc_overlap_count": n_passed_nglyc,
+        "passed_nglyc_overlap_pct": round((n_passed_nglyc / len(passed_all)) * 100.0, 2) if passed_all else 0.0,
+        "all_nglyc_overlap_count": n_all_nglyc,
+        "all_nglyc_overlap_pct": round((n_all_nglyc / total_in) * 100.0, 2) if total_in else 0.0,
+    }
+
+    mode_label = (
+        "Option 2b: Researcher External Scores + Deterministic Local Human Off-Target Check"
+        if external_map is not None
+        else "Option 1: Automated Deterministic 4-Gate Local Pipeline"
+    )
+
+    g1_desc = (
+        " + ".join(sorted(used_g1))
+        if external_map is not None
+        else f"FAO/WHO UniProtKB Reviewed Allergens KW-0020 ({n_allergen_prots:,} allergens, 6-mer exact)"
+    )
+    g2_desc = (
+        " + ".join(sorted(used_g2))
+        if external_map is not None
+        else f"UniProtKB Reviewed Toxins KW-0800 ({n_toxin_prots:,} toxins, 6-mer exact)"
+    )
+    g4_desc = (
+        " + ".join(sorted(used_g4))
+        if external_map is not None
+        else f"Kolaskar & Tongaonkar 1990 (>= {args.kt_threshold})"
+    )
+
+    fig_caption = (
+        f"Step 2.2b Sequential 4-Gate Epitope Screening & Antigenicity-First Ranking ({mode_label}). "
+        f"Screened {total_in:,} unique epitopes from Step 2.2a through Gate 1 Allergenicity ({g1_desc}; failed {g1_fail:,}), "
+        f"Gate 2 Toxicity ({g2_desc}; failed {g2_fail:,}), Gate 3 Parent-Excluded Human Proteome Mimicry "
+        f"(UniProtKB 9606 9-mer scan; failed {g3_fail:,}), and Gate 4 Antigenicity ({g4_desc}; failed {g4_fail:,}), "
+        f"retaining {len(passed_all):,} safe & antigenic candidates "
+        f"({passed_by_class['MHC-I']:,} MHC-I, {passed_by_class['MHC-II']:,} MHC-II, "
+        f"{passed_by_class['Linear-B-cell']:,} Linear B-Cell). "
+        f"Panel A shows the sequential 4-gate attrition waterfall across immune classes; "
+        f"Panel B plots the top ranked safe & antigenic candidates by Final Composite Priority Score."
+    )
+
+    cap_file = figs_dir / "captions.json"
+    captions: Dict[str, str] = {}
+    if cap_file.exists():
+        try:
+            captions = json.loads(cap_file.read_text(encoding="utf-8"))
+        except Exception:
+            captions = {}
+    captions[fig_path.name] = fig_caption
+    cap_file.write_text(json.dumps(captions, indent=2), encoding="utf-8")
+
+    metrics_payload = {
+        "step": "2.2b_epitope_screening",
+        "step_name": "Sequential 4-Gate Epitope Screening & Antigenicity-First Ranking",
+        "status": run_status,
+        "qc_status": run_status,
+        "input_unique_csv": str(unique_csv),
+        "parameters": {
+            "screening_mode": mode_label,
+            "parent_filter": args.parent_id or "ALL",
+            "gate1_engine": g1_desc,
+            "gate2_engine": g2_desc,
+            "gate3_engine": f"UniProtKB Human Swiss-Prot 9606 ({n_human_prots:,} proteins, 9-mer parent-excluded)",
+            "gate4_engine": g4_desc,
+            "kt_threshold": args.kt_threshold,
+            "vaxijen_threshold": args.vaxijen_threshold,
+            "algpred_threshold": args.algpred_threshold,
+        },
+        "ranking_weights": {
+            "w_antigenicity": norm_weights[0],
+            "w_class_support": norm_weights[1],
+            "w_binding_quality": norm_weights[2],
+            "w_parent_breadth": norm_weights[3],
+            "note": "Heuristic composite weights applied strictly to candidates passing Gates 1-4; raw individual metrics preserved in CSV.",
+        },
+        "counts": {
+            "input_unique_epitopes": total_in,
+            "gate1_allergen_failed": g1_fail,
+            "after_gate1_non_allergen": after_g1,
+            "gate2_toxin_failed": g2_fail,
+            "after_gate2_non_toxin": after_g2,
+            "gate3_human_mimicry_failed": g3_fail,
+            "after_gate3_no_human_mimicry": after_g3,
+            "gate4_low_antigenicity_failed": g4_fail,
+            "final_passed_mhc_i": passed_by_class["MHC-I"],
+            "final_passed_mhc_ii": passed_by_class["MHC-II"],
+            "final_passed_bcell": passed_by_class["Linear-B-cell"],
+            "final_passed_total": len(passed_all),
+        },
+        "sequence_scoring_summary": sequence_scoring_summary,
+        "outputs": {
+            "tables": [
+                str(waterfall_csv),
+                str(passed_csv),
+                str(raw_csv),
+            ],
+            "figures": [str(fig_path)],
+            "screening_waterfall_csv": str(waterfall_csv),
+            "passed_epitopes_csv": str(passed_csv),
+            "raw_screening_csv": str(raw_csv),
+            "screened_epitopes_fasta": str(passed_fasta),
+            "summary_figure": str(fig_path),
+            "summary_markdown": str(summary_md_path),
+            "figure_captions": {fig_path.name: fig_caption},
+        },
+        "warnings": warnings_list,
+    }
+
+    metrics_path.write_text(json.dumps(metrics_payload, indent=2), encoding="utf-8")
+    write_step_summary_markdown(summary_md_path, metrics_payload, screened)
+    print(
+        f"[Step 2.2b] Completed. Passed all 4 gates: {len(passed_all):,}/{total_in:,} "
+        f"(MHC-I={passed_by_class['MHC-I']:,}, MHC-II={passed_by_class['MHC-II']:,}, B-cell={passed_by_class['Linear-B-cell']:,}) | "
+        f"Outputs saved to {tables_dir}",
+        flush=True,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,8 @@
+Yeh 3 best real datasets hain jin par aap mesv-bio-skill ko dynamically test kar sakte hain:
+Dataset                   GEO ID                   Domain (Project 1 se Different)                                  Kyun Best Hai?
+
+1.Airway Smooth Muscle    GSE52778             Asthma / Drug Response (Dexamethasone Treated vs. Untreated)        DESeq2 aur PyDESeq2 ka official gold-standard benchmark hai. 8 samples, clean integer counts, aur fast run hota hai.
+2.SARS-CoV-2 Lung         GSE147507            Infectious Disease (Infected vs. Mock human lung cells)             Real viral infection dataset; surfaceome aur immune-response targets test karne ke liye zabardast hai.
+   Infection
+3. Breast Cancer          GSE183947            Oncology / Cancer Vaccine                                           Real cancer surfaceome discovery aur Stage 2 (MESV cancer vaccine) ke liye sab se realistic test case hai.
+   (Tumor vs. Normal)

@@ -1,0 +1,623 @@
+#!/usr/bin/env python3
+"""
+Step 2.1d: UniProtKB & Europe PMC Literature Evidence Curation for Screened Surface Targets.
+
+Bridges Step 2.1c (45+ screened antigens) and Step 2.2a (IEDB epitope prediction) by
+fetching real-time curated UniProtKB annotations (Function, Subcellular location, Disease,
+Tissue specificity, therapeutic/antibody-target cross-references) and Europe PMC / PubMed
+peer-reviewed literature matching each gene + disease context.
+
+Outputs:
+  - `tables/step2_1d_target_evidence_curation.csv`
+  - `sequences/step2_1d_curated_priority_targets.fasta`
+  - `metrics/step2_1d_metrics.json`
+  - `metrics/step2_1d_summary.md`
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import json
+import re
+import sys
+import time
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+
+UNIPROT_API_TMPL = "https://rest.uniprot.org/uniprotkb/{accession}.json"
+EUROPEPMC_SEARCH_URL = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
+
+SURFACE_LOCATION_KEYWORDS = (
+    "cell membrane",
+    "plasma membrane",
+    "cell surface",
+    "apical",
+    "basolateral",
+    "extracellular",
+    "secreted",
+    "cell junction",
+    "tight junction",
+    "gap junction",
+    "synapse",
+    "synaptic",
+    "postsynaptic",
+    "membrane",
+)
+
+THERAPEUTIC_DB_NAMES = {"DrugBank", "ChEMBL", "OpenTargets", "DrugCentral", "Antibodypedia"}
+
+
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Step 2.1d: UniProtKB & Europe PMC Literature Evidence Curation."
+    )
+    parser.add_argument("--run-dir", required=True, help="Active run directory (e.g. results/GSE50760_run).")
+    parser.add_argument(
+        "--input-csv",
+        default=None,
+        help="Path to Step 2.1c CSV (default: <run-dir>/tables/step2_1c_antigen_screening.csv).",
+    )
+    parser.add_argument(
+        "--input-fasta",
+        default=None,
+        help="Path to Step 2.1c FASTA (default: <run-dir>/tables/step2_1c_screened_antigens.fasta).",
+    )
+    parser.add_argument(
+        "--disease-context",
+        default='"colorectal cancer" OR "senescence"',
+        help='Disease/biology query clause for Europe PMC (default: \'"colorectal cancer" OR "senescence"\').',
+    )
+    parser.add_argument(
+        "--top-n",
+        type=int,
+        default=15,
+        help="Number of top-ranked priority targets to export to FASTA (default: 15).",
+    )
+    parser.add_argument(
+        "--keep-all",
+        action="store_true",
+        default=False,
+        help="Export all passing targets to FASTA without truncating to --top-n.",
+    )
+    parser.add_argument(
+        "--max-papers",
+        type=int,
+        default=5,
+        help="Maximum top peer-reviewed papers to retrieve per target from Europe PMC (default: 5).",
+    )
+    parser.add_argument("--workers", type=int, default=4, help="Concurrent API workers (default: 4).")
+    parser.add_argument("--timeout", type=int, default=30, help="HTTP timeout in seconds (default: 30).")
+    return parser.parse_args(argv)
+
+
+def _http_get_json(url: str, timeout: int, retries: int = 2) -> Dict[str, Any]:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/json",
+            "User-Agent": "mesv-bio-skill/2.1d (bioinformatics-evidence-curation)",
+        },
+    )
+    last_exc: Optional[Exception] = None
+    for attempt in range(retries + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except Exception as exc:
+            last_exc = exc
+            if attempt < retries:
+                time.sleep(1.5 * (attempt + 1))
+    assert last_exc is not None
+    raise last_exc
+
+
+def load_fasta_records(fasta_path: Path) -> Dict[str, Tuple[str, str]]:
+    """Loads FASTA keyed by primary UniProt accession (first pipe-delimited token)."""
+    records: Dict[str, Tuple[str, str]] = {}
+    if not fasta_path.exists():
+        return records
+    cur_h: Optional[str] = None
+    cur_s: List[str] = []
+
+    def _flush() -> None:
+        if cur_h is None:
+            return
+        seq = re.sub(r"\s+", "", "".join(cur_s)).upper()
+        if not seq:
+            return
+        acc = cur_h.split("|")[0].strip()
+        records[acc] = (cur_h, seq)
+
+    for line in fasta_path.read_text(encoding="utf-8-sig").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if s.startswith(">"):
+            _flush()
+            cur_h = s[1:]
+            cur_s = []
+        else:
+            cur_s.append(s)
+    _flush()
+    return records
+
+
+def fetch_uniprot_evidence(
+    accession: str,
+    cache_dir: Path,
+    timeout: int,
+) -> Tuple[Dict[str, Any], Optional[str]]:
+    """Fetches and caches UniProtKB curated annotations for a protein accession."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_file = cache_dir / f"{accession}.json"
+    raw_json: Optional[Dict[str, Any]] = None
+    warn: Optional[str] = None
+
+    if cache_file.exists():
+        try:
+            raw_json = json.loads(cache_file.read_text(encoding="utf-8"))
+        except Exception:
+            raw_json = None
+
+    if raw_json is None:
+        url = UNIPROT_API_TMPL.format(accession=urllib.parse.quote(accession))
+        try:
+            raw_json = _http_get_json(url, timeout=timeout)
+            cache_file.write_text(json.dumps(raw_json, indent=2), encoding="utf-8")
+        except Exception as exc:
+            warn = f"UniProtKB query failed for {accession}: {exc}"
+            return {
+                "function": "",
+                "subcellular_location": "",
+                "verified_surface_location": False,
+                "disease": "",
+                "tissue_specificity": "",
+                "therapeutic_annotations": "",
+                "therapeutic_count": 0,
+            }, warn
+
+    funcs: List[str] = []
+    sublocs: List[str] = []
+    diseases: List[str] = []
+    tissues: List[str] = []
+    pharma_notes: List[str] = []
+
+    for cmt in raw_json.get("comments", []) or []:
+        ctype = str(cmt.get("commentType", "")).upper()
+        if ctype == "FUNCTION":
+            for t in cmt.get("texts", []) or []:
+                if t.get("value"):
+                    funcs.append(str(t["value"]).strip())
+        elif ctype == "SUBCELLULAR LOCATION":
+            for sl in cmt.get("subcellularLocations", []) or []:
+                loc_val = (sl.get("location") or {}).get("value")
+                if loc_val:
+                    sublocs.append(str(loc_val).strip())
+            note = cmt.get("note") or {}
+            for t in note.get("texts", []) or []:
+                if t.get("value"):
+                    sublocs.append(str(t["value"]).strip())
+        elif ctype == "DISEASE":
+            d_obj = cmt.get("disease") or {}
+            d_id = d_obj.get("diseaseId") or ""
+            d_desc = d_obj.get("description") or ""
+            if d_id or d_desc:
+                diseases.append(f"{d_id}: {d_desc}".strip(": "))
+            note = cmt.get("note") or {}
+            for t in note.get("texts", []) or []:
+                if t.get("value"):
+                    diseases.append(str(t["value"]).strip())
+        elif ctype == "TISSUE SPECIFICITY":
+            for t in cmt.get("texts", []) or []:
+                if t.get("value"):
+                    tissues.append(str(t["value"]).strip())
+        elif ctype == "PHARMACEUTICAL":
+            for t in cmt.get("texts", []) or []:
+                if t.get("value"):
+                    pharma_notes.append(str(t["value"]).strip())
+
+    # Deduplicate while preserving order
+    sublocs_uniq = list(dict.fromkeys(sublocs))
+    subloc_str = "; ".join(sublocs_uniq)
+    subloc_low = subloc_str.lower()
+    verified_surface = any(kw in subloc_low for kw in SURFACE_LOCATION_KEYWORDS)
+
+    xref_hits: Dict[str, int] = {}
+    for xref in raw_json.get("uniProtKBCrossReferences", []) or []:
+        db = str(xref.get("database", ""))
+        if db in THERAPEUTIC_DB_NAMES:
+            xref_hits[db] = xref_hits.get(db, 0) + 1
+
+    therap_parts: List[str] = []
+    if pharma_notes:
+        therap_parts.append("Pharmaceutical: " + "; ".join(pharma_notes))
+    if xref_hits:
+        therap_parts.append(
+            "DB xrefs: " + ", ".join(f"{db}({cnt})" for db, cnt in sorted(xref_hits.items()))
+        )
+
+    return {
+        "function": " ".join(funcs)[:500],
+        "subcellular_location": subloc_str[:400],
+        "verified_surface_location": verified_surface,
+        "disease": "; ".join(list(dict.fromkeys(diseases)))[:400],
+        "tissue_specificity": " ".join(tissues)[:350],
+        "therapeutic_annotations": " | ".join(therap_parts),
+        "therapeutic_count": sum(xref_hits.values()) + len(pharma_notes),
+    }, warn
+
+
+def fetch_europepmc_literature(
+    gene: str,
+    accession: str,
+    disease_context: str,
+    max_papers: int,
+    cache_dir: Path,
+    timeout: int,
+) -> Tuple[Dict[str, Any], Optional[str]]:
+    """Queries Europe PMC REST API for peer-reviewed literature matching gene + disease context."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    ctx_hash = hashlib.md5(f"{disease_context}|{max_papers}".encode("utf-8")).hexdigest()[:10]
+    safe_gene = re.sub(r"[^A-Za-z0-9_.-]", "_", gene or accession)
+    cache_file = cache_dir / f"{safe_gene}_{accession}_{ctx_hash}.json"
+
+    raw_json: Optional[Dict[str, Any]] = None
+    warn: Optional[str] = None
+    if cache_file.exists():
+        try:
+            raw_json = json.loads(cache_file.read_text(encoding="utf-8"))
+        except Exception:
+            raw_json = None
+
+    term = f'("{gene}" OR "{accession}")' if (gene and gene != accession) else f'"{accession}"'
+    query_str = f"{term} AND ({disease_context}) AND (SRC:MED OR SRC:PMC)"
+
+    if raw_json is None:
+        params = urllib.parse.urlencode(
+            {
+                "query": query_str,
+                "format": "json",
+                "resultType": "lite",
+                "pageSize": str(max_papers),
+                "sort": "CITED desc",
+            }
+        )
+        url = f"{EUROPEPMC_SEARCH_URL}?{params}"
+        try:
+            raw_json = _http_get_json(url, timeout=timeout)
+            cache_file.write_text(json.dumps(raw_json, indent=2), encoding="utf-8")
+        except Exception as exc:
+            warn = f"Europe PMC query failed for {gene} ({accession}): {exc}"
+            return {"hit_count": 0, "papers": [], "query": query_str}, warn
+
+    hit_count = int(raw_json.get("hitCount", 0) or 0)
+    results = (raw_json.get("resultList") or {}).get("result", []) or []
+    papers: List[Dict[str, str]] = []
+    for item in results[:max_papers]:
+        pmid = str(item.get("pmid") or item.get("pmcid") or item.get("id") or "").strip()
+        title = re.sub(r"\s+", " ", str(item.get("title", "")).strip()).rstrip(".")
+        journal = str(
+            item.get("journalTitle")
+            or ((item.get("journalInfo") or {}).get("journal") or {}).get("title")
+            or ""
+        ).strip()
+        year = str(item.get("pubYear") or "").strip()
+        papers.append(
+            {
+                "pmid": pmid,
+                "title": title,
+                "journal": journal,
+                "year": year,
+            }
+        )
+
+    return {"hit_count": hit_count, "papers": papers, "query": query_str}, warn
+
+
+def classify_evidence_tier(
+    verified_surface: bool,
+    lit_hits: int,
+    glyc_shield: bool,
+) -> Tuple[str, int]:
+    """3-tier evidence classification for surface target prioritization."""
+    if verified_surface and lit_hits >= 5 and not glyc_shield:
+        return "Tier_1_High_Confidence", 1
+    if lit_hits >= 1 and (verified_surface or lit_hits >= 1):
+        return "Tier_2_Moderate_Emerging", 2
+    return "Tier_3_Limited_Evidence", 3
+
+
+def write_csv(path: Path, rows: Sequence[Dict[str, Any]]) -> None:
+    if not rows:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
+        writer.writeheader()
+        for r in rows:
+            writer.writerow(r)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = parse_args(argv)
+    run_dir = Path(args.run_dir)
+    tables_dir = run_dir / "tables"
+    seqs_dir = run_dir / "sequences"
+    metrics_dir = run_dir / "metrics"
+    cache_uniprot = run_dir / "cache" / "uniprot_evidence"
+    cache_epmc = run_dir / "cache" / "europepmc"
+    for d in (tables_dir, seqs_dir, metrics_dir, cache_uniprot, cache_epmc):
+        d.mkdir(parents=True, exist_ok=True)
+
+    in_csv = Path(args.input_csv) if args.input_csv else (tables_dir / "step2_1c_antigen_screening.csv")
+    in_fasta = Path(args.input_fasta) if args.input_fasta else (tables_dir / "step2_1c_screened_antigens.fasta")
+    if not in_csv.exists():
+        raise FileNotFoundError(f"Step 2.1c screening CSV not found: {in_csv}")
+    if not in_fasta.exists():
+        raise FileNotFoundError(f"Step 2.1c screened FASTA not found: {in_fasta}")
+
+    fasta_map = load_fasta_records(in_fasta)
+    passing_rows: List[Dict[str, str]] = []
+    with in_csv.open("r", encoding="utf-8-sig", newline="") as fh:
+        for row in csv.DictReader(fh):
+            if str(row.get("status", "")).strip().upper() == "PASS":
+                passing_rows.append(row)
+
+    if not passing_rows:
+        raise RuntimeError(f"No passing targets (status=PASS) found in {in_csv}.")
+
+    warnings: List[str] = []
+
+    def _process_target(row: Dict[str, str]) -> Tuple[Dict[str, Any], List[Dict[str, str]], List[str]]:
+        acc = str(row["uniprot_id"]).strip()
+        gene = str(row.get("gene", "")).strip() or acc
+        ensg = str(row.get("ensembl_gene_id", "")).strip()
+        ecto_len = int(float(row.get("ectodomain_len", 0) or 0))
+        ag_score = float(row.get("antigenicity_score", 0.0) or 0.0)
+        glyc_flag = str(row.get("glyc_shield_flag", "False")).strip().lower() == "true"
+
+        local_warns: List[str] = []
+        up_data, w_up = fetch_uniprot_evidence(acc, cache_uniprot, args.timeout)
+        if w_up:
+            local_warns.append(w_up)
+
+        ep_data, w_ep = fetch_europepmc_literature(
+            gene=gene,
+            accession=acc,
+            disease_context=args.disease_context,
+            max_papers=args.max_papers,
+            cache_dir=cache_epmc,
+            timeout=args.timeout,
+        )
+        if w_ep:
+            local_warns.append(w_ep)
+
+        lit_hits = int(ep_data["hit_count"])
+        papers = ep_data["papers"]
+        tier, tier_rank = classify_evidence_tier(
+            verified_surface=bool(up_data["verified_surface_location"]),
+            lit_hits=lit_hits,
+            glyc_shield=glyc_flag,
+        )
+
+        pmids_str = "; ".join(p["pmid"] for p in papers if p["pmid"])
+        titles_str = " | ".join(
+            f"[{p['pmid']}, {p['year']}] {p['title']} ({p['journal']})"
+            for p in papers
+        )
+
+        curated = {
+            "uniprot_id": acc,
+            "gene": gene,
+            "ensembl_gene_id": ensg,
+            "ectodomain_len": ecto_len,
+            "antigenicity_score": round(ag_score, 4),
+            "glyc_shield_flag": glyc_flag,
+            "verified_surface_location": bool(up_data["verified_surface_location"]),
+            "uniprot_subcellular_location": up_data["subcellular_location"],
+            "uniprot_function": up_data["function"],
+            "uniprot_disease": up_data["disease"],
+            "uniprot_tissue_specificity": up_data["tissue_specificity"],
+            "therapeutic_annotations": up_data["therapeutic_annotations"],
+            "therapeutic_xref_count": int(up_data["therapeutic_count"]),
+            "literature_hit_count": lit_hits,
+            "top_pmids": pmids_str,
+            "top_paper_summaries": titles_str,
+            "evidence_tier": tier,
+            "_tier_rank": tier_rank,
+        }
+        return curated, papers, local_warns
+
+    curated_results: List[Tuple[Dict[str, Any], List[Dict[str, str]]]] = []
+    with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+        futs = [pool.submit(_process_target, r) for r in passing_rows]
+        for fut in as_completed(futs):
+            curated, papers, lwarns = fut.result()
+            curated_results.append((curated, papers))
+            warnings.extend(lwarns)
+
+    curated_results.sort(
+        key=lambda item: (
+            item[0]["_tier_rank"],
+            -item[0]["literature_hit_count"],
+            -item[0]["antigenicity_score"],
+            item[0]["gene"],
+            item[0]["uniprot_id"],
+        )
+    )
+
+    n_total = len(curated_results)
+    n_keep = n_total if args.keep_all else min(n_total, max(1, args.top_n))
+
+    csv_rows: List[Dict[str, Any]] = []
+    fasta_blocks: List[str] = []
+    dossier_items: List[Tuple[Dict[str, Any], List[Dict[str, str]]]] = []
+
+    for rank_idx, (rec, papers) in enumerate(curated_results, start=1):
+        is_selected = rank_idx <= n_keep
+        out_row = {
+            "rank": rank_idx,
+            **{k: v for k, v in rec.items() if k != "_tier_rank"},
+            "priority_selected": is_selected,
+        }
+        csv_rows.append(out_row)
+        if is_selected:
+            dossier_items.append((out_row, papers))
+            acc = rec["uniprot_id"]
+            if acc in fasta_map:
+                orig_h, seq = fasta_map[acc]
+                wrapped = "\n".join(seq[i : i + 80] for i in range(0, len(seq), 80))
+                fasta_blocks.append(
+                    f">{orig_h}|tier={rec['evidence_tier']}|lit_hits={rec['literature_hit_count']}\n{wrapped}"
+                )
+            else:
+                warnings.append(f"Sequence for {acc} ({rec['gene']}) missing from {in_fasta.name}.")
+
+    out_csv = tables_dir / "step2_1d_target_evidence_curation.csv"
+    out_fasta = seqs_dir / "step2_1d_curated_priority_targets.fasta"
+    out_json = metrics_dir / "step2_1d_metrics.json"
+    out_md = metrics_dir / "step2_1d_summary.md"
+
+    write_csv(out_csv, csv_rows)
+    out_fasta.write_text("\n".join(fasta_blocks) + ("\n" if fasta_blocks else ""), encoding="utf-8")
+
+    tier_counts = {
+        "Tier_1_High_Confidence": sum(1 for r in csv_rows if r["evidence_tier"] == "Tier_1_High_Confidence"),
+        "Tier_2_Moderate_Emerging": sum(1 for r in csv_rows if r["evidence_tier"] == "Tier_2_Moderate_Emerging"),
+        "Tier_3_Limited_Evidence": sum(1 for r in csv_rows if r["evidence_tier"] == "Tier_3_Limited_Evidence"),
+    }
+
+    if n_keep == 0:
+        warnings.append("Zero curated priority targets exported to FASTA.")
+    if tier_counts["Tier_1_High_Confidence"] == 0:
+        warnings.append("No Tier_1_High_Confidence targets met >= 5 disease-context papers + verified surface location.")
+
+    run_status = "PASS" if fasta_blocks else "WARN"
+    top_preview = [
+        {
+            "rank": r["rank"],
+            "uniprot_id": r["uniprot_id"],
+            "gene": r["gene"],
+            "evidence_tier": r["evidence_tier"],
+            "literature_hit_count": r["literature_hit_count"],
+            "antigenicity_score": r["antigenicity_score"],
+            "top_pmids": r["top_pmids"],
+        }
+        for r in csv_rows[:n_keep]
+    ]
+
+    metrics_payload = {
+        "step": "2.1d_target_evidence_curation",
+        "step_name": "UniProt & Literature Evidence Curation",
+        "status": run_status,
+        "qc_status": run_status,
+        "parameters": {
+            "disease_context": args.disease_context,
+            "top_n": args.top_n,
+            "keep_all": bool(args.keep_all),
+            "max_papers_per_target": args.max_papers,
+            "uniprot_api": "https://rest.uniprot.org/uniprotkb/{accession}.json",
+            "europepmc_api": EUROPEPMC_SEARCH_URL,
+        },
+        "counts": {
+            "input_screened_antigens": n_total,
+            "curated_priority_exported": len(fasta_blocks),
+            "targets_with_literature_hits": sum(1 for r in csv_rows if r["literature_hit_count"] > 0),
+            "targets_verified_surface": sum(1 for r in csv_rows if r["verified_surface_location"]),
+            "targets_with_therapeutic_xrefs": sum(1 for r in csv_rows if r["therapeutic_xref_count"] > 0),
+        },
+        "tier_breakdown": tier_counts,
+        "top_priority_targets": top_preview,
+        "warnings": sorted(set(warnings)),
+        "outputs": {
+            "tables": [str(out_csv)],
+            "figures": [],
+            "figure_captions": {},
+            "target_evidence_csv": str(out_csv),
+            "curated_priority_fasta": str(out_fasta),
+            "summary_markdown": str(out_md),
+        },
+    }
+    out_json.write_text(json.dumps(metrics_payload, indent=2), encoding="utf-8")
+
+    # Build 3-section summary + per-target PMID dossier
+    table_rows_md = [
+        f"| {r['rank']} | **{r['gene']}** (`{r['uniprot_id']}`) | `{r['evidence_tier']}` | "
+        f"{r['literature_hit_count']:,} | {r['antigenicity_score']:.4f} | `{r['top_pmids'] or '—'}` |"
+        for r, _ in dossier_items
+    ]
+    dossier_lines: List[str] = []
+    for r, papers in dossier_items:
+        dossier_lines.append(
+            f"- **{r['rank']}. {r['gene']} (`{r['uniprot_id']}`)** — `{r['evidence_tier']}` | "
+            f"Surface: `{r['uniprot_subcellular_location'][:120] or 'N/A'}` | "
+            f"Literature hits: `{r['literature_hit_count']:,}`"
+        )
+        if r["uniprot_disease"]:
+            dossier_lines.append(f"  - *UniProt Disease:* {r['uniprot_disease'][:180]}")
+        if r["therapeutic_annotations"]:
+            dossier_lines.append(f"  - *Therapeutic / Target Xrefs:* {r['therapeutic_annotations'][:180]}")
+        for p in papers:
+            dossier_lines.append(
+                f"  - `PMID:{p['pmid']}` ({p['year']}, *{p['journal']}*): {p['title']}"
+            )
+
+    warn_md = (
+        "No API fetch or curation warnings triggered."
+        if not metrics_payload["warnings"]
+        else "\n".join(f"  - {w}" for w in metrics_payload["warnings"])
+    )
+
+    md_text = f"""# Step 2.1d: UniProtKB & Literature Evidence Curation
+
+## 1. Scientific Rationale & Method
+
+- **Purpose:** Prioritizes the `{n_total}` antigens passing Step 2.1c (`tables/step2_1c_antigen_screening.csv`) using orthogonal functional, subcellular localization, therapeutic cross-reference, and peer-reviewed disease-literature evidence before committing computational budget to Step 2.2a epitope prediction.
+- **UniProtKB REST API (`rest.uniprot.org`):** Queried live (cached under `cache/uniprot_evidence/`) for `Function`, `Subcellular location`, `Disease`, `Tissue specificity`, and therapeutic/antibody-target cross-references (`DrugBank`, `ChEMBL`, `OpenTargets`, `DrugCentral`, `Antibodypedia`).
+- **Europe PMC REST API (`ebi.ac.uk/europepmc`):** Queried live (cached under `cache/europepmc/`) using disease context `{args.disease_context}` (`--max-papers {args.max_papers}`, sorted by citation count).
+- **3-Tier Classification:** `Tier_1_High_Confidence` (verified surface location + `>= 5` papers + low glycosylation shielding), `Tier_2_Moderate_Emerging` (`1–4` papers or emerging surface evidence), `Tier_3_Limited_Evidence` (`0` direct disease-context papers).
+
+## 2. Key Deterministic Findings
+
+- **Tier Breakdown (`{n_total}` screened antigens):** `Tier_1_High_Confidence` = **`{tier_counts['Tier_1_High_Confidence']}`**, `Tier_2_Moderate_Emerging` = **`{tier_counts['Tier_2_Moderate_Emerging']}`**, `Tier_3_Limited_Evidence` = **`{tier_counts['Tier_3_Limited_Evidence']}`**.
+- **Priority Selection Exported:** **`{len(fasta_blocks)}`** targets (`{'all passing' if args.keep_all else f'top-{n_keep}'}`) written to `sequences/step2_1d_curated_priority_targets.fasta`.
+
+| Rank | Target | Evidence Tier | Literature Hits | Antigenicity (KT) | Top PMIDs |
+| :---: | :--- | :--- | :---: | :---: | :--- |
+{chr(10).join(table_rows_md)}
+
+### Priority Target Evidence & PMID Dossier
+
+{chr(10).join(dossier_lines)}
+
+## 3. QC Assessment & Transparency Notes
+
+- **Status:** `{run_status}` (`qc_status`: `{run_status}`).
+- **Warnings:**
+{warn_md}
+- **User Approval Gate:** Present this curated dossier (`Tier_1` / `Tier_2` recommendations) to the researcher for confirmation before running Step 2.2a (`09_epitope_prediction.py`).
+
+### Output Files
+
+- Ranked curation table: `tables/step2_1d_target_evidence_curation.csv`
+- Priority targets FASTA: `sequences/step2_1d_curated_priority_targets.fasta`
+- Metrics JSON: `metrics/step2_1d_metrics.json`
+"""
+    out_md.write_text(md_text, encoding="utf-8")
+    print(
+        f"[Step 2.1d] Completed ({run_status}). Curated {n_total} targets "
+        f"(T1={tier_counts['Tier_1_High_Confidence']}, T2={tier_counts['Tier_2_Moderate_Emerging']}, "
+        f"T3={tier_counts['Tier_3_Limited_Evidence']}) -> exported {len(fasta_blocks)} to {out_fasta}",
+        flush=True,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

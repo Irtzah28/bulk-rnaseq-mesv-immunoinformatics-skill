@@ -1,29 +1,35 @@
 #!/usr/bin/env python3
 """
-Stage 1, Step 1.3: Differential Expression Analysis (PyDESeq2)
+Stage 1, Step 1.3: Differential Expression Analysis (PyDESeq2) & Official Gene Symbol Mapping
 Peer-reviewed RNA-seq differential expression workflow:
   - Median-of-ratios normalization, NB-GLM, Empirical Bayes dispersion shrinkage,
     Wald test & Benjamini-Hochberg FDR (Love et al., 2014; Muzellec et al., 2023)
-  - Supports single-factor (~ condition) and multi-factor batch-adjusted (~ batch + condition) designs
-  - Generates 300 DPI Volcano Plot (with label repulsion) & MA Plot + merged captions.json
+  - Supports single-factor (~ condition) and multi-factor paired/batch (~ batch + condition)
+    designs with collision-safe formula sanitization for spaces/hyphens/special characters
+  - Auto-detects Entrez GeneID / Ensembl IDs (stripping .version) and deterministically maps
+    to official species Gene Symbols via MyGene.info v3 batched POST API (zero fabrication)
+  - Generates 300 DPI PNG + editable vector SVG Volcano & MA Plots labeled strictly with
+    human-readable Gene Symbols (never raw numeric Entrez IDs) + manuscript-ready step1_3_summary.md
 
 Routes outputs to the 5-folder standard:
-  - <run_dir>/tables/step1_3_deseq2_all_genes.csv
-  - <run_dir>/tables/step1_3_significant_degs.csv
-  - <run_dir>/figures/step1_3_volcano_plot.png & step1_3_ma_plot.png + merged captions.json
-  - <run_dir>/metrics/step1_3_metrics.json
+  - <run_dir>/tables/step1_3_deseq2_all_genes.csv & step1_3_significant_degs.csv
+  - <run_dir>/figures/step1_3_volcano_plot.png (+.svg) & step1_3_ma_plot.png (+.svg) + captions.json
+  - <run_dir>/metrics/step1_3_metrics.json & step1_3_summary.md
 """
 
 import argparse
 import inspect
 import json
+import re
 import sys
+import time
 from pathlib import Path
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+import requests
 
 try:
     from pydeseq2.dds import DeseqDataSet
@@ -33,6 +39,169 @@ except ImportError:
         "ERROR: 'pydeseq2' is not installed in this Python environment.\n"
         "Install it with: pip install pydeseq2"
     )
+
+MYGENE_QUERY_URL = "https://mygene.info/v3/query"
+
+ENSEMBL_PREFIX_TAXON = {
+    "ENSG": 9606,
+    "ENSMUSG": 10090,
+    "ENSRNOG": 10116,
+    "ENSDARG": 7955,
+    "ENSGALG": 9031,
+    "ENSBTAG": 9913,
+    "ENSSSCG": 9823,
+    "ENSMMUG": 9544,
+    "ENSCAFG": 9615,
+}
+
+
+def detect_gene_id_format(gene_ids: list[str]) -> str:
+    """Classify gene identifier namespace as entrez_id, ensembl_id, gene_symbol, or mixed."""
+    cleaned = [str(x).strip() for x in gene_ids if str(x).strip()]
+    if not cleaned:
+        return "unknown"
+    n = len(cleaned)
+    n_entrez = sum(1 for x in cleaned if re.fullmatch(r"\d+", x))
+    n_ensembl = sum(
+        1 for x in cleaned if re.fullmatch(r"ENS[A-Z0-9]*\d+(?:\.\d+)?", x, flags=re.IGNORECASE)
+    )
+    if n_entrez / n >= 0.90:
+        return "entrez_id"
+    if n_ensembl / n >= 0.90:
+        return "ensembl_id"
+    if (n_entrez / n < 0.10) and (n_ensembl / n < 0.10):
+        return "gene_symbol"
+    return "mixed"
+
+
+def strip_ensembl_version(gid: str) -> str:
+    s = str(gid).strip()
+    if re.match(r"^ENS[A-Z0-9]*\d+\.\d+$", s, flags=re.IGNORECASE):
+        return re.sub(r"\.\d+$", "", s)
+    return s
+
+
+def resolve_taxon_id(run_dir: Path, cli_taxon: int | None, sample_ids: list[str]) -> int | None:
+    """Resolve species NCBI Taxonomy ID from CLI flag, Step 0.0 metrics, or Ensembl ID prefix."""
+    if cli_taxon is not None:
+        return int(cli_taxon)
+    m0_path = run_dir / "metrics" / "step0_0_metrics.json"
+    if m0_path.exists():
+        try:
+            m0 = json.loads(m0_path.read_text(encoding="utf-8"))
+            if m0.get("suggested_taxon_id"):
+                return int(m0["suggested_taxon_id"])
+        except Exception:
+            pass
+    for gid in sample_ids[:50]:
+        u = str(gid).strip().upper()
+        for pref, tax in ENSEMBL_PREFIX_TAXON.items():
+            if u.startswith(pref):
+                return tax
+    return None
+
+
+def map_ids_to_gene_symbols(
+    gene_ids: list[str],
+    id_format: str,
+    taxon_id: int | None,
+    cache_dir: Path,
+    warnings_list: list[str],
+) -> tuple[dict[str, str], int, float, str]:
+    """
+    Deterministically map Entrez/Ensembl IDs to official species Gene Symbols via MyGene.info v3 POST API.
+    Zero Fabrication: IDs without an official symbol retain their original ID cleanly.
+    Returns (id_to_symbol_dict, mapped_official_count, mapping_rate_pct, source_description).
+    """
+    total = len(gene_ids)
+    if total == 0:
+        return {}, 0, 0.0, "Empty gene list"
+
+    if id_format == "gene_symbol":
+        direct = {g: g for g in gene_ids}
+        return direct, total, 100.0, "Native input Gene Symbols (no ID conversion required)"
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_file = cache_dir / "step1_3_mygene_symbols.json"
+    cache_data: dict[str, str | None] = {}
+    if cache_file.exists():
+        try:
+            cache_data = json.loads(cache_file.read_text(encoding="utf-8"))
+        except Exception:
+            cache_data = {}
+
+    tax_key = str(taxon_id) if taxon_id is not None else "all"
+    clean_map = {g: strip_ensembl_version(g) for g in gene_ids}
+    unique_clean = list(dict.fromkeys(clean_map.values()))
+    to_query = [cid for cid in unique_clean if f"{tax_key}:{cid}" not in cache_data]
+
+    if to_query:
+        print(
+            f"[Step 1.3] Mapping {len(to_query):,} {id_format} identifiers to official Gene Symbols "
+            f"via MyGene.info REST API (species={tax_key})..."
+        )
+        batch_size = 1000
+        api_ok = True
+        for i in range(0, len(to_query), batch_size):
+            chunk = to_query[i : i + batch_size]
+            payload = {
+                "q": chunk,
+                "scopes": "entrezgene,ensembl.gene",
+                "fields": "symbol,taxid",
+                "species": tax_key,
+            }
+            resp_json = None
+            for attempt in range(3):
+                try:
+                    resp = requests.post(MYGENE_QUERY_URL, json=payload, timeout=45)
+                    resp.raise_for_status()
+                    resp_json = resp.json()
+                    break
+                except Exception as exc:
+                    if attempt == 2:
+                        warnings_list.append(
+                            f"MyGene.info symbol lookup failed on batch {i // batch_size + 1} ({exc}); "
+                            "retaining original gene IDs for unmapped batch."
+                        )
+                        api_ok = False
+                    else:
+                        time.sleep(1.5 * (attempt + 1))
+
+            if isinstance(resp_json, list):
+                best_for_q: dict[str, tuple[float, str]] = {}
+                for hit in resp_json:
+                    if not isinstance(hit, dict) or hit.get("notfound"):
+                        continue
+                    q_str = str(hit.get("query", "")).strip()
+                    sym = str(hit.get("symbol", "")).strip()
+                    sc = float(hit.get("_score", 0.0) or 0.0)
+                    if q_str and sym:
+                        if q_str not in best_for_q or sc > best_for_q[q_str][0]:
+                            best_for_q[q_str] = (sc, sym)
+                for cid in chunk:
+                    cache_data[f"{tax_key}:{cid}"] = best_for_q[cid][1] if cid in best_for_q else None
+            elif not api_ok:
+                break
+
+        try:
+            cache_file.write_text(json.dumps(cache_data, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    id_to_symbol: dict[str, str] = {}
+    mapped_count = 0
+    for orig_id in gene_ids:
+        cid = clean_map[orig_id]
+        sym = cache_data.get(f"{tax_key}:{cid}")
+        if sym and str(sym).strip():
+            id_to_symbol[orig_id] = str(sym).strip()
+            mapped_count += 1
+        else:
+            id_to_symbol[orig_id] = orig_id
+
+    rate_pct = round((mapped_count / total) * 100.0, 2) if total else 0.0
+    src_desc = f"MyGene.info v3 Official Gene Annotation API (species={tax_key})"
+    return id_to_symbol, mapped_count, rate_pct, src_desc
 
 
 def auto_detect_condition_col(meta_df: pd.DataFrame, sample_col: str, user_col: str | None) -> str:
@@ -70,11 +239,11 @@ def auto_detect_condition_col(meta_df: pd.DataFrame, sample_col: str, user_col: 
 
 def auto_detect_contrast(series: pd.Series, user_case: str | None, user_control: str | None) -> tuple[str, str]:
     """Select (case, control) levels, preferring standard control keywords as reference."""
-    levels = [str(x) for x in pd.unique(series.dropna())]
+    levels = [str(x).strip() for x in pd.unique(series.dropna())]
     if len(levels) < 2:
         sys.exit(f"ERROR: Condition column needs at least 2 unique groups (found: {levels}).")
 
-    control = user_control
+    control = user_control.strip() if user_control else None
     if not control:
         control_keywords = ["untreated", "control", "ctrl", "normal", "healthy", "wt", "wildtype", "vehicle", "dmso", "mock"]
         for lvl in levels:
@@ -87,7 +256,7 @@ def auto_detect_contrast(series: pd.Series, user_case: str | None, user_control:
     if control not in levels:
         sys.exit(f"ERROR: Control level '{control}' not found in condition levels: {levels}")
 
-    case = user_case
+    case = user_case.strip() if user_case else None
     if not case:
         other_levels = [lvl for lvl in levels if lvl != control]
         case = other_levels[0]
@@ -100,22 +269,54 @@ def auto_detect_contrast(series: pd.Series, user_case: str | None, user_control:
     return case, control
 
 
-def sanitize_factor_values(df: pd.DataFrame, cols: list[str]) -> tuple[pd.DataFrame, dict]:
-    """Sanitize factor level strings (spaces/hyphens -> underscores) for formula safety."""
-    df = df.copy()
-    mapping = {}
+def sanitize_design_matrix(df: pd.DataFrame, cols: list[str]) -> tuple[pd.DataFrame, dict[str, str], dict[str, dict[str, str]]]:
+    """
+    Collision-safe sanitization of both column names and factor level values so spaces,
+    hyphens, punctuation, or leading digits never break formulaic / PyDESeq2.
+    Returns (clean_df, col_name_map, factor_value_map_by_orig_col).
+    """
+    clean_df = pd.DataFrame(index=df.index)
+    col_map: dict[str, str] = {}
+    used_col_names: set[str] = set()
+    val_map: dict[str, dict[str, str]] = {}
+
     for col in cols:
-        orig_vals = df[col].astype(str).str.strip()
-        clean_vals = orig_vals.str.replace(r"[^A-Za-z0-9_]+", "_", regex=True).str.strip("_")
-        mapping[col] = dict(zip(orig_vals, clean_vals))
-        df[col] = clean_vals
-    return df, mapping
+        safe_col = re.sub(r"[^A-Za-z0-9_]+", "_", str(col).strip()).strip("_")
+        if not safe_col or not re.match(r"^[A-Za-z]", safe_col):
+            safe_col = f"f_{safe_col or 'factor'}"
+        base_col = safe_col
+        k = 2
+        while safe_col in used_col_names:
+            safe_col = f"{base_col}_{k}"
+            k += 1
+        used_col_names.add(safe_col)
+        col_map[col] = safe_col
+
+        orig_series = df[col].astype(str).str.strip()
+        uniq_orig = list(dict.fromkeys(orig_series.tolist()))
+        this_map: dict[str, str] = {}
+        used_vals: set[str] = set()
+        for u in uniq_orig:
+            sv = re.sub(r"[^A-Za-z0-9_]+", "_", u).strip("_")
+            if not sv or not re.match(r"^[A-Za-z]", sv):
+                sv = f"lvl_{sv or '0'}"
+            base_v = sv
+            idx_v = 2
+            while sv in used_vals:
+                sv = f"{base_v}_{idx_v}"
+                idx_v += 1
+            used_vals.add(sv)
+            this_map[u] = sv
+
+        val_map[col] = this_map
+        clean_df[safe_col] = orig_series.map(this_map)
+
+    return clean_df, col_map, val_map
 
 
 def check_batch_confounding(meta_df: pd.DataFrame, condition_col: str, batch_col: str) -> bool:
-    """Return True if batch and condition are confounded (rank-deficient)."""
-    ct = pd.crosstab(meta_df[batch_col], meta_df[condition_col])
-    # If every batch appears in only 1 condition, batch is completely confounded with condition
+    """Return True if batch and condition are completely confounded (rank-deficient)."""
+    ct = pd.crosstab(meta_df[batch_col].astype(str).str.strip(), meta_df[condition_col].astype(str).str.strip())
     batches_spanning_multiple = (ct > 0).sum(axis=1) >= 2
     return not bool(batches_spanning_multiple.any())
 
@@ -133,17 +334,79 @@ def merge_captions(fig_dir: Path, new_captions: dict) -> None:
     cap_path.write_text(json.dumps(existing, indent=2), encoding="utf-8")
 
 
+def is_readable_symbol(sym: str) -> bool:
+    """Return True if sym is a human-readable gene symbol (not a bare numeric Entrez ID)."""
+    s = str(sym).strip()
+    return bool(s) and not bool(re.fullmatch(r"\d+", s))
+
+
+def select_balanced_plot_labels(df: pd.DataFrame, up_mask: pd.Series, down_mask: pd.Series, per_side: int = 6) -> pd.DataFrame:
+    """Select top upregulated and downregulated DEGs with human-readable gene_symbols for plot labeling."""
+    up_df = df.loc[up_mask].sort_values("padj")
+    down_df = df.loc[down_mask].sort_values("padj")
+
+    up_sym = up_df.loc[up_df["gene_symbol"].apply(is_readable_symbol)].head(per_side)
+    down_sym = down_df.loc[down_df["gene_symbol"].apply(is_readable_symbol)].head(per_side)
+    return pd.concat([up_sym, down_sym], axis=0)
+
+
+def repel_plot_labels(
+    sx: np.ndarray,
+    sy: np.ndarray,
+    x_min: float,
+    x_span: float,
+    y_min: float,
+    y_span: float,
+    box_w: float = 0.145,
+    box_h: float = 0.058,
+    iters: int = 200,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Deterministic 2D bounding-box label repulsion in normalized plot coordinates."""
+    nx = (sx - x_min) / x_span
+    ny = (sy - y_min) / y_span
+    lx = nx.copy()
+    ly = ny.copy() + np.where(ny >= 0.5, 0.04, -0.04)
+
+    n_pts = len(nx)
+    for _ in range(iters):
+        for i in range(n_pts):
+            for j in range(i + 1, n_pts):
+                dx, dy = lx[i] - lx[j], ly[i] - ly[j]
+                if abs(dx) < box_w and abs(dy) < box_h:
+                    push_y = (box_h - abs(dy)) * 0.56
+                    push_x = (box_w - abs(dx)) * 0.18
+                    sign_y = 1.0 if dy >= 0 else -1.0
+                    sign_x = 1.0 if dx >= 0 else -1.0
+                    if abs(dy) < 1e-6:
+                        sign_y = 1.0 if (i % 2 == 0) else -1.0
+                    ly[i] += sign_y * push_y
+                    ly[j] -= sign_y * push_y
+                    lx[i] += sign_x * push_x
+                    lx[j] -= sign_x * push_x
+        for i in range(n_pts):
+            lx[i] += (nx[i] - lx[i]) * 0.045
+            ly[i] += (ny[i] - ly[i]) * 0.045
+            if abs(lx[i] - nx[i]) < 0.035 and abs(ly[i] - ny[i]) < 0.03:
+                ly[i] += 0.028 if ly[i] >= ny[i] else -0.028
+
+    lx = np.clip(lx, -0.05, 1.05)
+    ly = np.clip(ly, 0.04, 1.05)
+    return x_min + lx * x_span, y_min + ly * y_span
+
+
 def plot_volcano(
     res_df: pd.DataFrame,
     case: str,
     control: str,
     padj_thresh: float,
     lfc_thresh: float,
-    out_path: Path,
+    out_png: Path,
+    out_svg: Path,
     n_up: int,
     n_down: int,
 ) -> str:
-    """Generate 300 DPI Volcano Plot with deterministic non-overlapping top-gene labels."""
+    """Generate 300 DPI PNG + editable SVG Volcano Plot labeled with human-readable Gene Symbols."""
+    plt.rcParams["svg.fonttype"] = "none"
     df = res_df.dropna(subset=["log2FoldChange", "padj"]).copy()
     nonzero_padj = df.loc[df["padj"] > 0, "padj"]
     min_pos = float(nonzero_padj.min()) if not nonzero_padj.empty else 1e-300
@@ -154,10 +417,10 @@ def plot_volcano(
     down_mask = (df["padj"] < padj_thresh) & (df["log2FoldChange"] <= -lfc_thresh)
     ns_mask = ~(up_mask | down_mask)
 
-    fig, ax = plt.subplots(figsize=(8.0, 5.8), dpi=300)
+    fig, ax = plt.subplots(figsize=(8.4, 6.0), dpi=300)
     ax.scatter(
         df.loc[ns_mask, "log2FoldChange"], df.loc[ns_mask, "neg_log10_padj"],
-        c="#94a3b8", s=14, alpha=0.45, edgecolors="none", label=f"Not Sig ({int(ns_mask.sum()):,})", zorder=1
+        c="#94a3b8", s=13, alpha=0.42, edgecolors="none", label=f"Not Significant ({int(ns_mask.sum()):,})", zorder=1
     )
     ax.scatter(
         df.loc[down_mask, "log2FoldChange"], df.loc[down_mask, "neg_log10_padj"],
@@ -172,61 +435,36 @@ def plot_volcano(
     ax.axvline(-lfc_thresh, color="#475569", linestyle="--", linewidth=0.9, zorder=3)
     ax.axhline(-np.log10(padj_thresh), color="#475569", linestyle="--", linewidth=0.9, zorder=3)
 
-    # Annotate top 10 most significant DEGs with label repulsion
-    sig_df = df.loc[up_mask | down_mask].sort_values("padj").head(10)
-    if not sig_df.empty:
-        x_min, x_max = float(df["log2FoldChange"].min()), float(df["log2FoldChange"].max())
-        y_min, y_max = 0.0, float(df["neg_log10_padj"].max())
-        x_span = max(x_max - x_min, 1e-6)
-        y_span = max(y_max - y_min, 1e-6)
-        ax.set_xlim(x_min - 0.12 * x_span, x_max + 0.12 * x_span)
-        ax.set_ylim(-0.04 * y_span, y_max * 1.14)
+    x_min, x_max = float(df["log2FoldChange"].min()), float(df["log2FoldChange"].max())
+    y_min, y_max = 0.0, float(df["neg_log10_padj"].max())
+    x_span = max(x_max - x_min, 1e-6)
+    y_span = max(y_max - y_min, 1e-6)
+    ax.set_xlim(x_min - 0.13 * x_span, x_max + 0.13 * x_span)
+    ax.set_ylim(-0.04 * y_span, y_max * 1.22)
 
-        sx = sig_df["log2FoldChange"].values.astype(float)
-        sy = sig_df["neg_log10_padj"].values.astype(float)
-        nx = (sx - x_min) / x_span
-        ny = (sy - y_min) / y_span
-        lx = nx.copy()
-        ly = ny.copy() + 0.035
-
-        box_w, box_h = 0.14, 0.055
-        n_pts = len(nx)
-        for _ in range(150):
-            for i in range(n_pts):
-                for j in range(i + 1, n_pts):
-                    dx, dy = lx[i] - lx[j], ly[i] - ly[j]
-                    if abs(dx) < box_w and abs(dy) < box_h:
-                        push_y = (box_h - abs(dy)) * 0.55
-                        push_x = (box_w - abs(dx)) * 0.15
-                        sign_y = 1.0 if dy >= 0 else -1.0
-                        sign_x = 1.0 if dx >= 0 else -1.0
-                        if abs(dy) < 1e-6:
-                            sign_y = 1.0 if (i % 2 == 0) else -1.0
-                        ly[i] += sign_y * push_y
-                        ly[j] -= sign_y * push_y
-                        lx[i] += sign_x * push_x
-                        lx[j] -= sign_x * push_x
-            for i in range(n_pts):
-                lx[i] += (nx[i] - lx[i]) * 0.05
-                ly[i] += (ny[i] - ly[i]) * 0.05
-
-        lx = np.clip(lx, -0.06, 1.06)
-        ly = np.clip(ly, 0.03, 1.09)
-
-        for idx_pt, (gene_id, row) in enumerate(sig_df.iterrows()):
-            tx = x_min + lx[idx_pt] * x_span
-            ty = y_min + ly[idx_pt] * y_span
+    lbl_df = select_balanced_plot_labels(df, up_mask, down_mask, per_side=6)
+    if not lbl_df.empty:
+        tx_arr, ty_arr = repel_plot_labels(
+            lbl_df["log2FoldChange"].values.astype(float),
+            lbl_df["neg_log10_padj"].values.astype(float),
+            x_min,
+            x_span,
+            y_min,
+            y_span,
+        )
+        for idx_pt, (_, row) in enumerate(lbl_df.iterrows()):
+            is_up = float(row["log2FoldChange"]) > 0
             ax.annotate(
-                str(gene_id),
+                str(row["gene_symbol"]),
                 xy=(row["log2FoldChange"], row["neg_log10_padj"]),
-                xytext=(tx, ty),
-                fontsize=7.5,
+                xytext=(tx_arr[idx_pt], ty_arr[idx_pt]),
+                fontsize=7.8,
                 fontweight="bold",
-                color="#0f172a",
+                color="#991b1b" if is_up else "#1e3a8a",
                 ha="center",
                 va="center",
-                bbox=dict(boxstyle="round,pad=0.15", facecolor="white", edgecolor="none", alpha=0.75),
-                arrowprops=dict(arrowstyle="-", color="#64748b", lw=0.7, shrinkA=0, shrinkB=4),
+                bbox=dict(boxstyle="round,pad=0.18", facecolor="white", edgecolor="#cbd5e1", lw=0.6, alpha=0.88),
+                arrowprops=dict(arrowstyle="-", color="#64748b", lw=0.75, shrinkA=0, shrinkB=4),
                 zorder=5,
             )
 
@@ -241,15 +479,17 @@ def plot_volcano(
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
     ax.grid(True, linestyle=":", alpha=0.35)
-    ax.legend(frameon=True, fontsize=8.5, loc="upper left")
+    ax.legend(frameon=True, fontsize=8.3, loc="upper center", ncol=3)
     plt.tight_layout()
-    plt.savefig(out_path, dpi=300, bbox_inches="tight")
+    fig.savefig(out_png, dpi=300, bbox_inches="tight")
+    fig.savefig(out_svg, bbox_inches="tight")
     plt.close(fig)
 
     return (
         f"Figure 1.3A: Volcano plot of differential gene expression ({case} vs {control}) computed via PyDESeq2. "
         f"Significant thresholds: Benjamini-Hochberg adjusted p < {padj_thresh} and |log2FoldChange| >= {lfc_thresh}. "
-        f"Red points denote upregulated genes (n = {n_up:,}); blue points denote downregulated genes (n = {n_down:,})."
+        f"Red points denote upregulated genes (n = {n_up:,}); blue points denote downregulated genes (n = {n_down:,}), "
+        f"annotated with top official Gene Symbols."
     )
 
 
@@ -259,47 +499,156 @@ def plot_ma(
     control: str,
     padj_thresh: float,
     lfc_thresh: float,
-    out_path: Path,
+    out_png: Path,
+    out_svg: Path,
+    n_up: int,
+    n_down: int,
 ) -> str:
-    """Generate 300 DPI MA Plot (log10(baseMean + 1) vs log2FoldChange)."""
+    """Generate 300 DPI PNG + editable SVG MA Plot labeled with human-readable Gene Symbols."""
+    plt.rcParams["svg.fonttype"] = "none"
     df = res_df.dropna(subset=["baseMean", "log2FoldChange", "padj"]).copy()
     df["log10_mean"] = np.log10(df["baseMean"].clip(lower=0) + 1.0)
 
-    sig_mask = (df["padj"] < padj_thresh) & (df["log2FoldChange"].abs() >= lfc_thresh)
-    fig, ax = plt.subplots(figsize=(7.5, 5.0), dpi=300)
-    ax.scatter(
-        df.loc[~sig_mask, "log10_mean"], df.loc[~sig_mask, "log2FoldChange"],
-        c="#94a3b8", s=12, alpha=0.40, edgecolors="none", label=f"Not Sig ({int((~sig_mask).sum()):,})"
-    )
-    ax.scatter(
-        df.loc[sig_mask, "log10_mean"], df.loc[sig_mask, "log2FoldChange"],
-        c="#0f766e", s=18, alpha=0.80, edgecolors="none", label=f"Significant DEGs ({int(sig_mask.sum()):,})"
-    )
-    ax.axhline(0, color="#0f172a", linestyle="-", linewidth=1.0)
-    ax.axhline(lfc_thresh, color="#dc2626", linestyle="--", linewidth=0.8)
-    ax.axhline(-lfc_thresh, color="#dc2626", linestyle="--", linewidth=0.8)
+    up_mask = (df["padj"] < padj_thresh) & (df["log2FoldChange"] >= lfc_thresh)
+    down_mask = (df["padj"] < padj_thresh) & (df["log2FoldChange"] <= -lfc_thresh)
+    ns_mask = ~(up_mask | down_mask)
 
+    fig, ax = plt.subplots(figsize=(8.2, 5.5), dpi=300)
+    ax.scatter(
+        df.loc[ns_mask, "log10_mean"], df.loc[ns_mask, "log2FoldChange"],
+        c="#94a3b8", s=12, alpha=0.40, edgecolors="none", label=f"Not Significant ({int(ns_mask.sum()):,})", zorder=1
+    )
+    ax.scatter(
+        df.loc[down_mask, "log10_mean"], df.loc[down_mask, "log2FoldChange"],
+        c="#2563eb", s=18, alpha=0.80, edgecolors="none", label=f"Downregulated ({n_down:,})", zorder=2
+    )
+    ax.scatter(
+        df.loc[up_mask, "log10_mean"], df.loc[up_mask, "log2FoldChange"],
+        c="#dc2626", s=18, alpha=0.80, edgecolors="none", label=f"Upregulated ({n_up:,})", zorder=2
+    )
+    ax.axhline(0, color="#0f172a", linestyle="-", linewidth=1.0, zorder=3)
+    ax.axhline(lfc_thresh, color="#475569", linestyle="--", linewidth=0.85, zorder=3)
+    ax.axhline(-lfc_thresh, color="#475569", linestyle="--", linewidth=0.85, zorder=3)
+
+    x_min, x_max = float(df["log10_mean"].min()), float(df["log10_mean"].max())
+    y_min, y_max = float(df["log2FoldChange"].min()), float(df["log2FoldChange"].max())
+    x_span = max(x_max - x_min, 1e-6)
+    y_span = max(y_max - y_min, 1e-6)
+    ax.set_xlim(max(0.0, x_min - 0.08 * x_span), x_max + 0.14 * x_span)
+    ax.set_ylim(y_min - 0.14 * y_span, y_max + 0.14 * y_span)
+
+    lbl_df = select_balanced_plot_labels(df, up_mask, down_mask, per_side=5)
+    if not lbl_df.empty:
+        tx_arr, ty_arr = repel_plot_labels(
+            lbl_df["log10_mean"].values.astype(float),
+            lbl_df["log2FoldChange"].values.astype(float),
+            x_min,
+            x_span,
+            y_min,
+            y_span,
+            box_w=0.15,
+            box_h=0.06,
+        )
+        for idx_pt, (_, row) in enumerate(lbl_df.iterrows()):
+            is_up = float(row["log2FoldChange"]) > 0
+            ax.annotate(
+                str(row["gene_symbol"]),
+                xy=(row["log10_mean"], row["log2FoldChange"]),
+                xytext=(tx_arr[idx_pt], ty_arr[idx_pt]),
+                fontsize=7.6,
+                fontweight="bold",
+                color="#991b1b" if is_up else "#1e3a8a",
+                ha="center",
+                va="center",
+                bbox=dict(boxstyle="round,pad=0.18", facecolor="white", edgecolor="#cbd5e1", lw=0.6, alpha=0.88),
+                arrowprops=dict(arrowstyle="-", color="#64748b", lw=0.75, shrinkA=0, shrinkB=4),
+                zorder=5,
+            )
+
+    contrast_lbl = f"{case} vs {control}"
+    if len(contrast_lbl) > 42:
+        ylabel_txt = r"$\log_2$ Fold Change" + f"\n({contrast_lbl})"
+    else:
+        ylabel_txt = r"$\log_2$ Fold Change (" + f"{contrast_lbl})"
     ax.set_xlabel(r"$\log_{10}(\mathrm{baseMean} + 1)$", fontsize=10.5, fontweight="bold")
-    ax.set_ylabel(r"$\log_2$ Fold Change (" + f"{case} vs {control})", fontsize=10.5, fontweight="bold")
+    ax.set_ylabel(ylabel_txt, fontsize=10.0, fontweight="bold")
     ax.set_title(f"MA Plot: {case} vs {control}", fontsize=11.5, fontweight="bold", pad=12)
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
     ax.grid(True, linestyle=":", alpha=0.35)
-    ax.legend(frameon=True, fontsize=8.5)
+    ax.legend(frameon=True, fontsize=8.5, loc="upper right")
     plt.tight_layout()
-    plt.savefig(out_path, dpi=300, bbox_inches="tight")
+    fig.savefig(out_png, dpi=300, bbox_inches="tight")
+    fig.savefig(out_svg, bbox_inches="tight")
     plt.close(fig)
 
     return (
         f"Figure 1.3B: MA plot showing log2 fold change versus log10(baseMean + 1) across "
-        f"{len(df):,} tested genes ({case} vs {control}). Teal points indicate statistically "
-        f"significant DEGs (padj < {padj_thresh}, |log2FC| >= {lfc_thresh})."
+        f"{len(df):,} tested genes ({case} vs {control}). Red = upregulated DEGs (n = {n_up:,}), "
+        f"blue = downregulated DEGs (n = {n_down:,}) at padj < {padj_thresh} and |log2FC| >= {lfc_thresh}, "
+        f"annotated with top official Gene Symbols."
     )
+
+
+def format_top_deg_records(sub_df: pd.DataFrame, k: int = 5) -> list[dict]:
+    records = []
+    for gid, row in sub_df.head(k).iterrows():
+        records.append({
+            "gene_id": str(gid),
+            "gene_symbol": str(row["gene_symbol"]),
+            "log2FoldChange": round(float(row["log2FoldChange"]), 4),
+            "padj": float(f"{float(row['padj']):.4e}"),
+            "baseMean": round(float(row["baseMean"]), 2),
+        })
+    return records
+
+
+def write_step1_3_summary(metrics: dict, out_path: Path) -> None:
+    """Write manuscript-ready Methods & Results summary grounded strictly in step1_3_metrics.json."""
+    des = metrics["design"]
+    thr = metrics["thresholds"]
+    ds = metrics["deg_stats"]
+
+    batch_clause = (
+        f" while controlling for paired/batch variation across `{des['batch_levels_count']}` `{des['batch_column']}` levels"
+        if des["batch_column"]
+        else " under a single-factor generalized linear model"
+    )
+
+    up_bullets = "\n".join(
+        f"  - **`{r['gene_symbol']}`** (GeneID `{r['gene_id']}`): `log2FC = +{r['log2FoldChange']}`, `padj = {r['padj']:.2e}`, `baseMean = {r['baseMean']}`"
+        for r in ds["top_5_upregulated"]
+    ) or "  - None met significance threshold."
+
+    down_bullets = "\n".join(
+        f"  - **`{r['gene_symbol']}`** (GeneID `{r['gene_id']}`): `log2FC = {r['log2FoldChange']}`, `padj = {r['padj']:.2e}`, `baseMean = {r['baseMean']}`"
+        for r in ds["top_5_downregulated"]
+    ) or "  - None met significance threshold."
+
+    warn_txt = "None (`0` warnings)." if not metrics["warnings"] else "; ".join(metrics["warnings"])
+
+    md = f"""# Step 1.3: Differential Gene Expression Analysis (`PyDESeq2`)
+
+## Scientific Rationale & Method
+Differential gene expression for **`{des['contrast']}`** (`n = {des['case_samples']}` case vs. `n = {des['control_samples']}` reference samples; `{des['total_samples_in_model']}` total modeled samples) was estimated using **`PyDESeq2`** Negative Binomial Generalized Linear Modeling (`{des['formula']}`){batch_clause} with median-of-ratios size-factor normalization, Empirical Bayes dispersion shrinkage, Cook's distance outlier refitting/filtering, independent expression filtering, and two-sided Wald hypothesis testing with Benjamini-Hochberg False Discovery Rate (BH-FDR) control (`padj < {thr['padj_cutoff']}`, `|log2FoldChange| >= {thr['abs_log2fc_cutoff']}`; Love et al., *Genome Biology*, 2014; Muzellec et al., *Bioinformatics*, 2023). Input **`{ds['detected_gene_id_format']}`** identifiers were deterministically mapped to official species Gene Symbols via `{ds['symbol_mapping_source']}` without synthetic fallback names.
+
+## Key Deterministic Findings
+- **Global Differential Expression Burden:** Out of **`{ds['total_genes_tested']:,}`** tested genes (`{ds['genes_with_valid_padj']:,}` passing independent/Cook's filtering; `{ds['genes_na_padj_filtered']:,}` filtered as `NA` `padj`), **`{ds['total_significant_degs']:,}`** genes reached statistical and biological significance: **`{ds['upregulated_genes']:,}`** upregulated and **`{ds['downregulated_genes']:,}`** downregulated (median significant `|log2FC| = {ds['median_abs_log2fc_significant']}`; range `{ds['min_down_log2fc']}` to `+{ds['max_up_log2fc']}`).
+- **Top 5 Upregulated Genes (`{des['case_level']}` vs. `{des['control_level']}`):**
+{up_bullets}
+- **Top 5 Downregulated Genes (`{des['case_level']}` vs. `{des['control_level']}`):**
+{down_bullets}
+
+## QC Assessment & Transparency Notes
+- **QC Status:** `{metrics['qc_status']}` | Warnings: {warn_txt}
+- **Gene Symbol Annotation Transparency:** **`{ds['genes_mapped_to_official_symbol']:,}`** of `{ds['total_genes_tested']:,}` genes (**`{ds['symbol_mapping_rate_percent']}%`**) mapped to official HGNC/species Gene Symbols (Taxonomy ID: `{ds['taxon_id_used']}`); the remaining `{ds['genes_unmapped_retained_original_id']:,}` uncharacterized/non-coding loci retained their exact original identifiers with zero fabrication.
+"""
+    out_path.write_text(md, encoding="utf-8")
 
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Stage 1.3: Peer-Reviewed Differential Expression Analysis (PyDESeq2)"
+        description="Stage 1.3: Peer-Reviewed Differential Expression Analysis (PyDESeq2) with Official Symbol Mapping"
     )
     parser.add_argument("--run-dir", required=True, help="Root run directory (5-folder standard)")
     parser.add_argument("--counts", default=None, help="Cleaned counts CSV (default: <run_dir>/tables/step1_1_cleaned_counts.csv)")
@@ -307,7 +656,8 @@ def main():
     parser.add_argument("--condition-col", default=None, help="Primary biological condition column (auto-detected if omitted)")
     parser.add_argument("--case", default=None, help="Case/treatment level (auto-detected if omitted)")
     parser.add_argument("--control", default=None, help="Reference/control level (auto-detected if omitted)")
-    parser.add_argument("--batch-col", default=None, help="Optional batch/donor covariate column (e.g., cell_line)")
+    parser.add_argument("--batch-col", default=None, help="Optional paired donor/batch covariate column (e.g., patient_id, cell_line)")
+    parser.add_argument("--taxon-id", type=int, default=None, help="Optional NCBI Taxonomy ID for Gene Symbol lookup (auto-detected if omitted)")
     parser.add_argument("--padj", type=float, default=0.05, help="BH-adjusted p-value threshold (default: 0.05)")
     parser.add_argument("--lfc", type=float, default=1.0, help="Absolute log2FoldChange threshold (default: 1.0)")
     parser.add_argument("--n-cpus", type=int, default=1, help="CPU cores for PyDESeq2 (default: 1 for Windows stability)")
@@ -317,7 +667,8 @@ def main():
     tables_dir = run_dir / "tables"
     figures_dir = run_dir / "figures"
     metrics_dir = run_dir / "metrics"
-    for d in (tables_dir, figures_dir, metrics_dir):
+    cache_dir = run_dir / "cache"
+    for d in (tables_dir, figures_dir, metrics_dir, cache_dir):
         d.mkdir(parents=True, exist_ok=True)
 
     counts_path = Path(args.counts) if args.counts else (tables_dir / "step1_1_cleaned_counts.csv")
@@ -331,6 +682,7 @@ def main():
 
     # 1. Load & align counts (samples x genes) and metadata
     counts_raw = pd.read_csv(counts_path, index_col=0)
+    counts_raw.index = counts_raw.index.astype(str).str.strip()
     meta_raw = pd.read_csv(meta_path)
     sample_col = meta_raw.columns[0]
     meta_raw[sample_col] = meta_raw[sample_col].astype(str).str.strip()
@@ -340,7 +692,7 @@ def main():
     if len(common_samples) < 4:
         warnings_list.append(f"Small total sample size ({len(common_samples)} samples); dispersion estimates may have higher variance.")
 
-    counts_mat = counts_raw[common_samples].T.round().astype(int)  # samples x genes
+    counts_mat = counts_raw[common_samples].T.round().astype(int)
     meta_df = meta_raw.set_index(sample_col).loc[common_samples].copy()
 
     # 2. Resolve condition, contrast, and optional batch factor
@@ -349,6 +701,7 @@ def main():
 
     design_cols = [cond_col]
     used_batch_col = None
+    batch_levels_count = 0
     if args.batch_col:
         if args.batch_col not in meta_df.columns:
             warnings_list.append(f"Requested --batch-col '{args.batch_col}' not found in metadata; running single-factor design.")
@@ -361,34 +714,38 @@ def main():
         else:
             design_cols = [args.batch_col, cond_col]
             used_batch_col = args.batch_col
+            batch_levels_count = int(meta_df[args.batch_col].nunique(dropna=True))
 
-    meta_clean, factor_map = sanitize_factor_values(meta_df, design_cols)
+    meta_clean, col_map, factor_map = sanitize_design_matrix(meta_df, design_cols)
+    cond_col_safe = col_map[cond_col]
+    safe_design_cols = [col_map[c] for c in design_cols]
     case_clean = factor_map[cond_col][case_orig]
     ctrl_clean = factor_map[cond_col][ctrl_orig]
 
-    n_case = int((meta_clean[cond_col] == case_clean).sum())
-    n_ctrl = int((meta_clean[cond_col] == ctrl_clean).sum())
+    n_case = int((meta_clean[cond_col_safe] == case_clean).sum())
+    n_ctrl = int((meta_clean[cond_col_safe] == ctrl_clean).sum())
     if n_case < 2 or n_ctrl < 2:
         sys.exit(
             f"ERROR: DESeq2 requires >= 2 biological replicates per group "
             f"(found {case_orig}: {n_case}, {ctrl_orig}: {n_ctrl})."
         )
 
-    # 3. Fit PyDESeq2 model (compatible with both v0.4.x design_factors and v0.5+ design formula)
-    design_formula = "~ " + " + ".join(design_cols)
+    # 3. Fit PyDESeq2 model
+    display_formula = "~ " + " + ".join(design_cols)
+    internal_formula = "~ " + " + ".join(safe_design_cols)
     dds_sig = inspect.signature(DeseqDataSet.__init__).parameters
     dds_kwargs = {
         "counts": counts_mat,
-        "metadata": meta_clean[design_cols],
+        "metadata": meta_clean[safe_design_cols],
         "refit_cooks": True,
         "n_cpus": args.n_cpus,
     }
     if "design" in dds_sig:
-        dds_kwargs["design"] = design_formula
+        dds_kwargs["design"] = internal_formula
     else:
-        dds_kwargs["design_factors"] = design_cols
+        dds_kwargs["design_factors"] = safe_design_cols
 
-    print(f"[Step 1.3] Fitting PyDESeq2 model ({design_formula}) on {len(common_samples)} samples x {counts_mat.shape[1]:,} genes...")
+    print(f"[Step 1.3] Fitting PyDESeq2 model ({display_formula}) on {len(common_samples)} samples x {counts_mat.shape[1]:,} genes...")
     dds = DeseqDataSet(**dds_kwargs)
     dds.deseq2()
 
@@ -396,7 +753,7 @@ def main():
     print(f"[Step 1.3] Running Wald test: {case_orig} vs {ctrl_orig} (reference)...")
     stat_res = DeseqStats(
         dds,
-        contrast=[cond_col, case_clean, ctrl_clean],
+        contrast=[cond_col_safe, case_clean, ctrl_clean],
         alpha=args.padj,
         cooks_filter=True,
         independent_filter=True,
@@ -404,7 +761,17 @@ def main():
     )
     stat_res.summary()
     res_df = stat_res.results_df.copy()
+    res_df.index = res_df.index.astype(str).str.strip()
     res_df.index.name = "gene_id"
+
+    # 5. Deterministic Gene ID -> Official Gene Symbol Mapping
+    all_gene_ids = list(res_df.index)
+    id_format = detect_gene_id_format(all_gene_ids)
+    taxon_used = resolve_taxon_id(run_dir, args.taxon_id, all_gene_ids)
+    id_to_sym, mapped_sym_count, sym_rate_pct, sym_source = map_ids_to_gene_symbols(
+        all_gene_ids, id_format, taxon_used, cache_dir, warnings_list
+    )
+    res_df.insert(0, "gene_symbol", [id_to_sym.get(g, g) for g in all_gene_ids])
 
     # Sort by adjusted p-value ascending, then |log2FC| descending
     res_df["abs_lfc"] = res_df["log2FoldChange"].abs()
@@ -423,26 +790,39 @@ def main():
     sig_df = res_df.loc[up_mask | down_mask].copy()
     n_tested = int(len(res_df))
     n_na_padj = int(res_df["padj"].isna().sum())
+    n_valid_padj = n_tested - n_na_padj
     n_up = int(up_mask.sum())
     n_down = int(down_mask.sum())
     n_sig = int(len(sig_df))
 
-    # 5. Export tables to <run_dir>/tables/
+    # 6. Export tables to <run_dir>/tables/
     all_genes_path = tables_dir / "step1_3_deseq2_all_genes.csv"
     sig_degs_path = tables_dir / "step1_3_significant_degs.csv"
     res_df.to_csv(all_genes_path)
     sig_df.to_csv(sig_degs_path)
 
-    # 6. Generate 300 DPI Volcano & MA Plots in <run_dir>/figures/
+    # 7. Generate 300 DPI PNG + editable SVG Volcano & MA Plots in <run_dir>/figures/
     volcano_name = "step1_3_volcano_plot.png"
+    volcano_svg = "step1_3_volcano_plot.svg"
     ma_name = "step1_3_ma_plot.png"
-    cap_volcano = plot_volcano(res_df, case_orig, ctrl_orig, args.padj, args.lfc, figures_dir / volcano_name, n_up, n_down)
-    cap_ma = plot_ma(res_df, case_orig, ctrl_orig, args.padj, args.lfc, figures_dir / ma_name)
+    ma_svg = "step1_3_ma_plot.svg"
+    cap_volcano = plot_volcano(
+        res_df, case_orig, ctrl_orig, args.padj, args.lfc,
+        figures_dir / volcano_name, figures_dir / volcano_svg, n_up, n_down
+    )
+    cap_ma = plot_ma(
+        res_df, case_orig, ctrl_orig, args.padj, args.lfc,
+        figures_dir / ma_name, figures_dir / ma_svg, n_up, n_down
+    )
     merge_captions(figures_dir, {volcano_name: cap_volcano, ma_name: cap_ma})
 
-    # Top 5 up & down genes for authentic summary reporting
-    top_up = list(res_df.loc[up_mask].head(5).index.astype(str))
-    top_down = list(res_df.loc[down_mask].head(5).index.astype(str))
+    # Rich structured top-5 up & down DEGs
+    top_up = format_top_deg_records(res_df.loc[up_mask], k=5)
+    top_down = format_top_deg_records(res_df.loc[down_mask], k=5)
+
+    med_abs_lfc = round(float(sig_df["log2FoldChange"].abs().median()), 4) if n_sig > 0 else 0.0
+    max_up_lfc = round(float(res_df.loc[up_mask, "log2FoldChange"].max()), 4) if n_up > 0 else 0.0
+    min_down_lfc = round(float(res_df.loc[down_mask, "log2FoldChange"].min()), 4) if n_down > 0 else 0.0
 
     qc_status = "PASS" if n_sig > 0 else "WARN"
     if n_sig == 0:
@@ -450,22 +830,26 @@ def main():
             f"No significant DEGs found at padj < {args.padj} and |log2FC| >= {args.lfc}."
         )
 
-    # 7. Export deterministic metrics.json to <run_dir>/metrics/
+    # 8. Export deterministic metrics.json & manuscript-ready step1_3_summary.md
     metrics = {
         "step": "1.3_differential_expression_pydeseq2",
         "qc_status": qc_status,
         "authenticity_note": "Deterministically computed by 03_differential_expression.py. Do not manually edit.",
         "scientific_methods": {
             "statistical_model": "Negative Binomial GLM with Empirical Bayes dispersion shrinkage (PyDESeq2)",
-            "hypothesis_test": "Wald test with Benjamini-Hochberg FDR correction",
+            "hypothesis_test": "Two-sided Wald test with Benjamini-Hochberg FDR correction",
             "outlier_and_filtering": "Cook's distance outlier refitting/filtering + independent filtering enabled",
+            "gene_symbol_annotation": sym_source,
             "references": "Love et al., Genome Biology (2014); Muzellec et al., Bioinformatics (2023)",
         },
         "design": {
-            "formula": design_formula,
+            "formula": display_formula,
             "condition_column": cond_col,
             "batch_column": used_batch_col,
+            "batch_levels_count": batch_levels_count,
             "contrast": f"{case_orig} vs {ctrl_orig}",
+            "case_level": case_orig,
+            "control_level": ctrl_orig,
             "case_samples": n_case,
             "control_samples": n_ctrl,
             "total_samples_in_model": len(common_samples),
@@ -475,11 +859,23 @@ def main():
             "abs_log2fc_cutoff": args.lfc,
         },
         "deg_stats": {
+            "detected_gene_id_format": id_format,
+            "taxon_id_used": taxon_used,
+            "symbol_mapping_source": sym_source,
+            "genes_mapped_to_official_symbol": mapped_sym_count,
+            "genes_unmapped_retained_original_id": n_tested - mapped_sym_count,
+            "symbol_mapping_rate_percent": sym_rate_pct,
             "total_genes_tested": n_tested,
+            "genes_with_valid_padj": n_valid_padj,
             "genes_na_padj_filtered": n_na_padj,
+            "cooks_refit_enabled": True,
+            "independent_filtering_enabled": True,
             "total_significant_degs": n_sig,
             "upregulated_genes": n_up,
             "downregulated_genes": n_down,
+            "median_abs_log2fc_significant": med_abs_lfc,
+            "max_up_log2fc": max_up_lfc,
+            "min_down_log2fc": min_down_lfc,
             "top_5_upregulated": top_up,
             "top_5_downregulated": top_down,
         },
@@ -488,14 +884,33 @@ def main():
             "significant_degs_table": str(sig_degs_path),
             "tables": [str(sig_degs_path), str(all_genes_path)],
             "figures": [volcano_name, ma_name],
+            "figure_captions": {volcano_name: cap_volcano, ma_name: cap_ma},
+            "svg_figures": [volcano_svg, ma_svg],
         },
         "warnings": warnings_list,
     }
+    try:
+        from literature_grounding import attach_step_grounding
+
+        attach_step_grounding("1.3", metrics, run_dir, figure_captions={volcano_name: cap_volcano, ma_name: cap_ma})
+    except Exception as exc:
+        metrics["warnings"].append(f"Literature grounding skipped: {exc}")
 
     metrics_path = metrics_dir / "step1_3_metrics.json"
+    summary_path = metrics_dir / "step1_3_summary.md"
     metrics_path.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+    write_step1_3_summary(metrics, summary_path)
+    try:
+        from literature_grounding import update_summary_with_literature
 
-    print(f"[Step 1.3] Status: {qc_status} | DEGs: {n_sig:,} (Up: {n_up:,}, Down: {n_down:,}) out of {n_tested:,} genes")
+        update_summary_with_literature(summary_path, metrics)
+    except Exception:
+        pass
+
+    print(
+        f"[Step 1.3] Status: {qc_status} | DEGs: {n_sig:,} (Up: {n_up:,}, Down: {n_down:,}) "
+        f"out of {n_tested:,} genes | Symbol Mapping: {sym_rate_pct}%"
+    )
     print(f"[Step 1.3] Tables  -> {tables_dir}")
     print(f"[Step 1.3] Figures -> {figures_dir}")
     print(f"[Step 1.3] Metrics -> {metrics_path}")

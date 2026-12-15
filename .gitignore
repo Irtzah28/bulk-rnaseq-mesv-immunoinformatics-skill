@@ -7,3 +7,6 @@ results/
 .env
 .DS_Store
 Thumbs.db
+master plan.txt
+Sequence_*
+*.aac

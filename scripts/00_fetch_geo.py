@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
 Stage 0 / Step 0.0: Authentic NCBI GEO RNA-Seq Dataset Downloader
-Fetches official NCBI-computed raw counts (GRCh38.p13) and parses
-official Series Matrix metadata into <run_dir>/data/ and <run_dir>/metrics/.
+Fetches official Series Matrix metadata, auto-detects species & genome build,
+downloads official NCBI-computed raw counts (GRCh38.p13 / GRCm39), and exports
+deterministic metrics and manuscript-ready summary into <run_dir>/metrics/.
 """
 
 import argparse
@@ -13,6 +14,23 @@ import sys
 from pathlib import Path
 import pandas as pd
 import requests
+
+
+ORGANISM_MAP = {
+    "Homo sapiens": (9606, "hsapiens"),
+    "Mus musculus": (10090, "mmusculus"),
+    "Rattus norvegicus": (10116, "rnorvegicus"),
+    "Danio rerio": (7955, "drerio"),
+    "Drosophila melanogaster": (7227, "dmelanogaster"),
+    "Caenorhabditis elegans": (6239, "celegans"),
+    "Saccharomyces cerevisiae": (559292, "scerevisiae"),
+    "Sus scrofa": (9823, "sscrofa"),
+    "Bos taurus": (9913, "btaurus"),
+    "Gallus gallus": (9031, "ggallus"),
+    "Macaca mulatta": (9544, "mmulatta"),
+    "Canis lupus familiaris": (9615, "cfamiliaris"),
+    "Arabidopsis thaliana": (3702, "athaliana"),
+}
 
 
 def validate_gse(gse_id: str) -> str:
@@ -33,17 +51,11 @@ def download_file(url: str, dest: Path) -> bool:
     return dest.exists() and dest.stat().st_size > 100
 
 
-ORGANISM_MAP = {
-    "Homo sapiens": (9606, "hsapiens"),
-    "Mus musculus": (10090, "mmusculus"),
-    "Rattus norvegicus": (10116, "rnorvegicus"),
-}
-
-
 def parse_series_matrix(matrix_gz: Path) -> tuple[pd.DataFrame, str | None]:
-    """Extract sample IDs, titles, organism, and characteristics from NCBI Series Matrix."""
+    """Extract sample IDs, titles, source names, organism, and characteristics from NCBI Series Matrix."""
     sample_ids = []
     titles = []
+    source_names = []
     organisms = []
     char_rows = []
 
@@ -53,6 +65,8 @@ def parse_series_matrix(matrix_gz: Path) -> tuple[pd.DataFrame, str | None]:
                 sample_ids = [x.strip().strip('"') for x in line.rstrip("\n").split("\t")[1:]]
             elif line.startswith("!Sample_title"):
                 titles = [x.strip().strip('"') for x in line.rstrip("\n").split("\t")[1:]]
+            elif line.startswith("!Sample_source_name_ch1"):
+                source_names = [x.strip().strip('"') for x in line.rstrip("\n").split("\t")[1:]]
             elif line.startswith("!Sample_organism_ch1"):
                 organisms = [x.strip().strip('"') for x in line.rstrip("\n").split("\t")[1:]]
             elif line.startswith("!Sample_characteristics_ch1"):
@@ -85,7 +99,56 @@ def parse_series_matrix(matrix_gz: Path) -> tuple[pd.DataFrame, str | None]:
             col_name = f"{col_name}_{idx + 1}"
         data[col_name] = cleaned_vals
 
+    if len(source_names) == len(sample_ids) and "source_name" not in data:
+        if len(set(source_names)) >= 1 and any(s for s in source_names):
+            data["source_name"] = source_names
+
     return pd.DataFrame(data), detected_organism
+
+
+def write_step0_summary(metrics: dict, meta_df: pd.DataFrame, out_path: Path) -> None:
+    """Write deterministic manuscript-ready Methods & Results summary grounded strictly in metrics.json."""
+    gse = metrics["gse_accession"]
+    org = metrics["detected_organism"] or "Unspecified organism"
+    build = metrics["genome_build"]
+    tax = metrics["suggested_taxon_id"]
+    gp_org = metrics["suggested_gprofiler_organism"]
+    n_samp = metrics["samples_found"]
+    cols = ", ".join(f"`{c}`" for c in metrics["metadata_columns"])
+
+    group_lines = []
+    for col in meta_df.columns:
+        if col in ("sample_id", "title"):
+            continue
+        nunique = meta_df[col].nunique(dropna=False)
+        if 1 <= nunique <= 12:
+            vc = meta_df[col].value_counts(dropna=False)
+            summary_str = "; ".join(f"`{k}` (n = {int(v)})" for k, v in vc.items())
+            group_lines.append(f"  - **`{col}`:** {summary_str}")
+
+    group_block = "\n".join(group_lines) if group_lines else "  - Metadata columns parsed cleanly with per-sample annotations."
+    warn_block = (
+        "None (`0` warnings recorded; raw integer count matrix and Series Matrix metadata downloaded cleanly)."
+        if not metrics["warnings"]
+        else "; ".join(metrics["warnings"])
+    )
+
+    md = f"""# Step 0.0: NCBI GEO Transcriptomic Data Acquisition (`{gse}`)
+
+## Scientific Rationale & Method
+To ensure complete data provenance and reproducibility without manual file curation artifacts, raw gene-level RNA-seq read counts and sample-level clinical/experimental annotations for accession **`{gse}`** were retrieved directly from official NCBI Gene Expression Omnibus (GEO) endpoints (`ftp.ncbi.nlm.nih.gov` Series Matrix and NCBI-recomputed RNA-seq count matrix aligned to **`{build}`**). Organism identity was automatically parsed from `!Sample_organism_ch1` to parameterize downstream taxonomic gene annotation and functional enrichment.
+
+## Key Deterministic Findings
+- **GEO Series & Reference Assembly:** `{gse}` | Organism: *{org}* (NCBI Taxonomy ID: `{tax}`, g:Profiler code: `{gp_org}`) | Genome build: `{build}`.
+- **Cohort Size & Metadata Schema:** **`{n_samp}`** samples extracted across `{len(metrics['metadata_columns'])}` metadata fields ({cols}).
+- **Cohort Stratification Breakdown:**
+{group_block}
+
+## QC Assessment & Transparency Notes
+- **QC Status:** `{metrics['qc_status']}`.
+- **Warnings & Provenance:** {warn_block}
+"""
+    out_path.write_text(md, encoding="utf-8")
 
 
 def main():
@@ -125,9 +188,15 @@ def main():
 
     # 2. Download official NCBI GEO RNA-seq raw counts (matching genome build first, then fallback)
     if detected_organism == "Mus musculus":
-        builds = [("GRCm39", f"{gse}_raw_counts_GRCm39_NCBI.tsv.gz"), ("GRCh38.p13", f"{gse}_raw_counts_GRCh38.p13_NCBI.tsv.gz")]
+        builds = [
+            ("GRCm39", f"{gse}_raw_counts_GRCm39_NCBI.tsv.gz"),
+            ("GRCh38.p13", f"{gse}_raw_counts_GRCh38.p13_NCBI.tsv.gz"),
+        ]
     else:
-        builds = [("GRCh38.p13", f"{gse}_raw_counts_GRCh38.p13_NCBI.tsv.gz"), ("GRCm39", f"{gse}_raw_counts_GRCm39_NCBI.tsv.gz")]
+        builds = [
+            ("GRCh38.p13", f"{gse}_raw_counts_GRCh38.p13_NCBI.tsv.gz"),
+            ("GRCm39", f"{gse}_raw_counts_GRCm39_NCBI.tsv.gz"),
+        ]
 
     counts_tsv_path = data_dir / f"{gse}_raw_counts.tsv"
     genome_build = None
@@ -157,7 +226,7 @@ def main():
     with gzip.open(counts_gz_path, "rb") as f_in, open(counts_tsv_path, "wb") as f_out:
         f_out.write(f_in.read())
 
-    # 3. Export authentic metrics.json into <run_dir>/metrics/
+    # 3. Export authentic metrics.json & manuscript-ready step0_0_summary.md into <run_dir>/metrics/
     metrics = {
         "step": "0.0_fetch_geo_dataset",
         "qc_status": "PASS",
@@ -175,16 +244,33 @@ def main():
             "metadata_csv": str(meta_csv_path),
             "tables": [str(meta_csv_path)],
             "figures": [],
+            "figure_captions": {},
         },
         "warnings": [],
     }
+    try:
+        from literature_grounding import attach_step_grounding, update_summary_with_literature
+
+        attach_step_grounding("0.0", metrics, run_dir)
+    except Exception as exc:
+        metrics["warnings"].append(f"Literature grounding skipped: {exc}")
+
     metrics_path = metrics_dir / "step0_0_metrics.json"
+    summary_path = metrics_dir / "step0_0_summary.md"
     with open(metrics_path, "w", encoding="utf-8") as f:
         json.dump(metrics, f, indent=2)
+    write_step0_summary(metrics, meta_df, summary_path)
+    try:
+        from literature_grounding import update_summary_with_literature
+
+        update_summary_with_literature(summary_path, metrics)
+    except Exception:
+        pass
 
     print(f"[Step 0.0] SUCCESS! {gse} downloaded ({len(meta_df)} samples).")
     print(f"  - Data:    {data_dir}")
     print(f"  - Metrics: {metrics_path}")
+    print(f"  - Summary: {summary_path}")
 
 
 if __name__ == "__main__":

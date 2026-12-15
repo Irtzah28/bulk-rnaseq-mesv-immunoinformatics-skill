@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 
 SUPPORTED_MINORS = (12, 11, 10)  # Preferred order for prebuilt bioinformatics wheels
-REQUIRED_IMPORTS = ["pandas", "numpy", "matplotlib", "requests", "pydeseq2"]
+REQUIRED_IMPORTS = ["pandas", "numpy", "matplotlib", "requests", "pydeseq2", "Bio"]
 
 
 def run_cmd(cmd: list[str], capture: bool = True) -> subprocess.CompletedProcess:

@@ -1,0 +1,58 @@
+# `mesv-bio-skill` — Granular End-to-End Pipeline Roadmap
+
+A complete, step-by-step breakdown of the pure-Python **Agent Skill + Parameterized CLI** architecture for automated surfaceome auditing, reverse vaccinology, structural validation, and *in silico* cloning.
+
+---
+
+## Stage 0: Pre-Flight & Environment Setup (Foundation)
+
+| Step | Sub-Step / Task | Exact Tools & Libraries | Tier |
+| :--- | :--- | :--- | :--- |
+| **0.1** | **Environment & Isolation Check:** Detect OS, Python, and `uv`; create an isolated `.venv` if missing | `sys`, `platform`, `shutil`, `uv` (Astral) | Local |
+| **0.2** | **Hardware & GPU Detection:** Check for local NVIDIA CUDA availability for MD and ColabFold | `torch.cuda`, `nvidia-smi`, `openmm.Platform` | Local |
+| **0.3** | **Input Schema Validation:** Validate raw counts CSV, metadata CSV, FASTA, and PDB inputs | `pandas`, `pydantic`, `Biopython` | Local |
+
+---
+
+## Stage 1: Transcriptomics, Surfaceome Discovery & Safety Audit
+
+| Step | Sub-Step / Task | Exact Tools & Libraries | Tier |
+| :--- | :--- | :--- | :--- |
+| **1.1** | **Data Ingestion & Cleaning:** Align raw counts matrix with sample metadata, handle missing/duplicate entries, and filter low-count genes | `pandas`, `numpy` | Tier 1 (Local) |
+| **1.2** | **Exploratory QC:** Generate library size distribution barplots, log/VST normalization, PCA plot, and sample-to-sample correlation heatmap (300 DPI) | `scikit-learn` (PCA), `scipy`, `matplotlib`, `seaborn` | Tier 1 (Local) |
+| **1.3** | **Differential Expression Analysis (DEA):** Run statistical DEA with dynamic design formulas, `log2FC`, and `padj` thresholds | **`PyDESeq2`**, `statsmodels` | Tier 1 (Local) |
+| **1.4** | **DEA Visualization:** Generate publication-grade Volcano plot (labeled top hits) and MA plot | `matplotlib`, `seaborn`, `adjustText` | Tier 1 (Local) |
+| **1.5** | **ID Mapping & Annotation:** Map Ensembl/Gene Symbols to canonical UniProt IDs and protein sequences | **UniProt REST API** / `mygene`, `requests` | Tier 2 (API) |
+| **1.6** | **Surfaceome & Localization Filtering:** Filter for Plasma Membrane / Extracellular / Cell Surface proteins (transmembrane topology & signal peptides) | **UniProt API** (Subcellular Location / GO), **Human Protein Atlas (HPA) API** | Tier 2 (API) |
+| **1.7** | **Normal Tissue Safety Audit (HPA):** Screen vital organs (heart, brain, liver, kidney, immune cells) to eliminate off-target toxicity risks | **Human Protein Atlas (HPA) API**, `pandas`, `seaborn` | Tier 2 (API) |
+| **1.8** | **Target Prioritization & Ranking:** Rank final target antigens by composite score (Fold Change + Surfaceome + Low Normal Expression) and export `stage1_metrics.json` | `pandas`, `json` | Tier 1 (Local) |
+
+---
+
+## Stage 2: Reverse Vaccinology, Structural Validation & *In Silico* Cloning
+
+| Step | Sub-Step / Task | Exact Tools & Libraries | Tier |
+| :--- | :--- | :--- | :--- |
+| **2.1** | **Epitope Prediction:** Predict CTL (MHC-I), HTL (MHC-II), and Linear B-cell epitopes from selected target proteins | **IEDB Tools REST API** (`requests`), `pandas` | Tier 2 (API) |
+| **2.2** | **Epitope Safety Screening:** Evaluate antigenicity, allergenicity, toxicity, and IFN-gamma induction | **Smart Handoff** (VaxiJen, AllerTOP, ToxinPred) + optional local ML fallback (`scikit-learn`) | Tier 3 (Handoff) |
+| **2.3** | **Human Homology & Autoimmunity Audit:** Run BLASTp against the human Swiss-Prot proteome; drop epitopes with >35% identity | **NCBI BLASTp API** (`Bio.Blast.NCBIWWW` / `requests`), `Biopython` | Tier 2 (API) |
+| **2.4** | **Global Population Coverage:** Calculate and plot global & regional HLA allele coverage for selected MHC-I and MHC-II epitopes | **IEDB Population Coverage API**, `matplotlib` | Tier 2 (API) |
+| **2.5** | **MESV Construct Assembly:** Assemble Adjuvant (e.g., TLR4 agonist) + Linkers (`EAAAK`, `AAY`, `GPGPG`, `KK`) + Epitopes + 6xHis tag and generate construct architecture diagram | `Biopython`, `matplotlib`, `dna_features_viewer` | Tier 1 (Local) |
+| **2.6** | **Physicochemical Profiling (ProtParam):** Compute molecular weight, theoretical pI, instability index, aliphatic index, GRAVY score, and estimated half-life | **`Bio.SeqUtils.ProtParam`** (`Biopython`) | Tier 1 (Local) |
+| **2.7** | **3D Structure Modeling:** Predict 3D `.pdb` structure of the MESV construct and extract pLDDT / PAE confidence metrics | **ColabFold / AlphaFold2** (Local GPU or Auto-generated Kaggle/Colab `.ipynb`) | Auto-GPU / Cloud |
+| **2.8** | **3D Structure Validation (Ramachandran Plot):** Calculate phi/psi dihedral angles, compute favored/allowed/outlier percentages, and plot Ramachandran diagram | **`MDTraj`** / **`Bio.PDB`**, `matplotlib` | Tier 1 (Local) |
+| **2.9** | **Receptor Preparation & Molecular Docking:** Fetch/clean receptor (e.g., Human TLR4 `3FXI`), perform protein-protein docking, and analyze interface interactions (H-bonds, salt bridges, buried surface area) | **RCSB PDB API**, `PDBFixer`, **Smart Handoff** (ClusPro / HADDOCK) + local docking parser (`Biopython` / `MDTraj`) | Tier 1 + Tier 3 |
+| **2.10** | **Molecular Dynamics (MD) Simulation:** Explicit solvent (TIP3P), Amber14 forcefield, energy minimization, NVT/NPT equilibration, and 50 ns production run | **`OpenMM`**, **`PDBFixer`** (Local GPU or Auto-generated Kaggle/Colab `.ipynb` + optional `kaggle kernels push`) | Auto-GPU / Cloud |
+| **2.11** | **MD Trajectory Analysis:** Compute Backbone RMSD (full & equilibrated window), C-alpha RMSF, Radius of Gyration (Rg), Protein H-bonds, 4-panel 300 DPI plot, and `md_metrics.json` | **`MDTraj`** (primary) / **`MDAnalysis`** (secondary), `numpy`, `pandas`, `matplotlib` | Tier 1 (Local) |
+| **2.12** | **Immune Simulation:** Simulate *in silico* host immune response (IgM/IgG titers, B-cells, T-cells, Cytokines) | **Smart Handoff** (C-ImmSim web server) + automated output parser | Tier 3 (Handoff) |
+| **2.13** | **Codon Optimization:** Reverse translate for host organism (e.g., *E. coli* K12), maximize CAI, balance GC% (30–70%), and remove internal restriction sites | **`dnachisel`**, `Biopython` | Tier 1 (Local) |
+| **2.14** | ***In Silico* Cloning & Plasmid Map:** Digest and ligate insert into expression vector (`pET-28a(+)`) via restriction sites (`BamHI`, `XhoI`); export circular `.gb` file and auto-cropped plasmid map PNG | **`Bio.Restriction`**, **`dna_features_viewer`**, `Pillow` | Tier 1 (Local) |
+
+---
+
+## Stage 3: Automated Reporting & Reproducibility
+
+| Step | Sub-Step / Task | Exact Tools & Libraries | Tier |
+| :--- | :--- | :--- | :--- |
+| **3.1** | **Master Metrics Aggregation:** Merge all stage-level `metrics.json` files into a single `pipeline_summary.json` | `json`, `pathlib` | Tier 1 (Local) |
+| **3.2** | **Zero-Hallucination Scientific Report:** IDE Agent reads `pipeline_summary.json` and QC gates to generate `final_report.md` with embedded publication figures | `SKILL.md` + IDE Agent | Agent Layer |

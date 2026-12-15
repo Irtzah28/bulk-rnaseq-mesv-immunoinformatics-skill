@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """
-Stage 1, Step 1.2: Exploratory QC, PCA & Sample Correlation Analysis
+Stage 1, Step 1.2: Exploratory QC, PCA & Within-Group Sample Correlation Analysis
 Scientifically standardized, peer-reviewed RNA-seq QC:
   - Library-size normalization: log2(CPM + 1)
   - PCA on top 500 most variable genes (DESeq2::plotPCA default; Love et al., 2014)
   - Pairwise Pearson correlation matrix & heatmap (nf-core/rnaseq standard)
-  - Non-parametric outlier detection via MAD Robust Z-Score (Z < -3.5; Iglewicz & Hoaglin, 1993)
+  - Within-group non-parametric outlier detection via MAD Robust Z-Score (Z < -3.5;
+    Iglewicz & Hoaglin, 1993) with replicate correlation drop guard (>= 0.03) and severe
+    low-correlation check (r < 0.80), preventing false flagging of true biological
+    case-vs-control divergence along PC1 (global fallback only when group n < 3).
 
 Routes outputs to the 5-folder standard:
   - <run_dir>/tables/step1_2_*.csv
-  - <run_dir>/figures/step1_2_*.png + merged captions.json
-  - <run_dir>/metrics/step1_2_metrics.json
+  - <run_dir>/figures/step1_2_*.png (+ .svg) + merged captions.json
+  - <run_dir>/metrics/step1_2_metrics.json & step1_2_summary.md
 """
 
 import argparse
@@ -26,7 +29,7 @@ import pandas as pd
 
 
 def auto_detect_group_col(meta_df: pd.DataFrame, sample_col: str, user_col: str | None) -> str | None:
-    """Select grouping column for PCA coloring (explicit or auto-detected)."""
+    """Select grouping column for PCA coloring and within-group QC (explicit or auto-detected)."""
     if user_col:
         if user_col not in meta_df.columns:
             raise ValueError(
@@ -49,7 +52,6 @@ def auto_detect_group_col(meta_df: pd.DataFrame, sample_col: str, user_col: str 
             if 2 <= n_uniq <= max(2, n_samples // 2):
                 return col
 
-    # Fallback: any non-ID column with 2 <= unique values <= n_samples // 2
     for col in meta_df.columns:
         if col == sample_col or col.lower() == "title":
             continue
@@ -85,16 +87,62 @@ def compute_pca_svd(expr_samples_x_genes: np.ndarray, n_components: int = 3) -> 
     return scores, explained_ratio
 
 
+def repel_labels_2d(
+    px: np.ndarray,
+    py: np.ndarray,
+    x_min: float,
+    x_span: float,
+    y_min: float,
+    y_span: float,
+    box_w: float = 0.19,
+    box_h: float = 0.055,
+    iters: int = 180,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Pure-Python deterministic label repulsion in normalized [0, 1] axes coordinates."""
+    nx = (px - x_min) / x_span
+    ny = (py - y_min) / y_span
+    lx = nx.copy()
+    ly = ny.copy() + 0.04
+    n_pts = len(nx)
+    for _ in range(iters):
+        for i in range(n_pts):
+            for j in range(i + 1, n_pts):
+                dx = lx[i] - lx[j]
+                dy = ly[i] - ly[j]
+                if abs(dx) < box_w and abs(dy) < box_h:
+                    push_y = (box_h - abs(dy)) * 0.55
+                    push_x = (box_w - abs(dx)) * 0.14
+                    sy = 1.0 if dy >= 0 else -1.0
+                    sx = 1.0 if dx >= 0 else -1.0
+                    if abs(dy) < 1e-6:
+                        sy = 1.0 if (i % 2 == 0) else -1.0
+                    ly[i] += sy * push_y
+                    ly[j] -= sy * push_y
+                    lx[i] += sx * push_x
+                    lx[j] -= sx * push_x
+        for i in range(n_pts):
+            lx[i] += (nx[i] - lx[i]) * 0.05
+            ly[i] += (ny[i] - ly[i]) * 0.05
+            if abs(lx[i] - nx[i]) < 0.05 and abs(ly[i] - ny[i]) < 0.03:
+                ly[i] += 0.025 if ly[i] >= ny[i] else -0.025
+    lx = np.clip(lx, -0.10, 1.08)
+    ly = np.clip(ly, -0.11, 1.11)
+    return x_min + lx * x_span, y_min + ly * y_span
+
+
 def plot_pca(
     pca_df: pd.DataFrame,
     explained_pct: list[float],
     group_col: str | None,
     shape_col: str | None,
-    out_path: Path,
+    outlier_samples: list[str],
+    out_png: Path,
+    out_svg: Path,
     n_top_genes: int,
 ) -> str:
-    """Generate 300 DPI PCA scatter plot (PC1 vs PC2) with non-overlapping labels and clean legend."""
-    fig, ax = plt.subplots(figsize=(8.0, 5.8), dpi=300)
+    """Generate 300 DPI PNG + editable SVG PCA scatter plot (PC1 vs PC2)."""
+    plt.rcParams["svg.fonttype"] = "none"
+    fig, ax = plt.subplots(figsize=(8.2, 5.8), dpi=300)
     palette = [
         "#2563eb", "#dc2626", "#0f766e", "#d97706",
         "#7c3aed", "#db2777", "#0891b2", "#65a30d",
@@ -116,7 +164,6 @@ def plot_pca(
             sub = pca_df.loc[mask]
             if sub.empty:
                 continue
-
             ax.scatter(
                 sub["PC1"],
                 sub["PC2"],
@@ -129,7 +176,21 @@ def plot_pca(
                 zorder=3,
             )
 
-    # Expand axis limits slightly so edge labels never clip
+    outlier_set = set(outlier_samples)
+    if outlier_set:
+        out_sub = pca_df.loc[pca_df["sample_id"].isin(outlier_set)]
+        if not out_sub.empty:
+            ax.scatter(
+                out_sub["PC1"],
+                out_sub["PC2"],
+                facecolors="none",
+                edgecolors="#b91c1c",
+                s=190,
+                linewidths=1.6,
+                linestyles="--",
+                zorder=4,
+            )
+
     x_vals = pca_df["PC1"].values.astype(float)
     y_vals = pca_df["PC2"].values.astype(float)
     x_min, x_max = float(x_vals.min()), float(x_vals.max())
@@ -139,61 +200,50 @@ def plot_pca(
     ax.set_xlim(x_min - 0.16 * x_span, x_max + 0.18 * x_span)
     ax.set_ylim(y_min - 0.16 * y_span, y_max + 0.16 * y_span)
 
-    # Pure-Python deterministic label repulsion to eliminate text overlap
     if len(pca_df) <= 24:
-        nx = (x_vals - x_min) / x_span
-        ny = (y_vals - y_min) / y_span
-        lx = nx.copy()
-        ly = ny.copy() + 0.035
+        label_df = pca_df.reset_index(drop=True)
+    elif outlier_set:
+        label_df = pca_df.loc[pca_df["sample_id"].isin(outlier_set)].reset_index(drop=True)
+    else:
+        label_df = pd.DataFrame()
 
-        box_w, box_h = 0.19, 0.055
-        n_pts = len(nx)
-        for _ in range(180):
-            # Repel overlapping label boxes
-            for i in range(n_pts):
-                for j in range(i + 1, n_pts):
-                    dx = lx[i] - lx[j]
-                    dy = ly[i] - ly[j]
-                    if abs(dx) < box_w and abs(dy) < box_h:
-                        push_y = (box_h - abs(dy)) * 0.55
-                        push_x = (box_w - abs(dx)) * 0.12
-                        sy = 1.0 if dy >= 0 else -1.0
-                        sx = 1.0 if dx >= 0 else -1.0
-                        if abs(dy) < 1e-6:
-                            sy = 1.0 if (i % 2 == 0) else -1.0
-                        ly[i] += sy * push_y
-                        ly[j] -= sy * push_y
-                        lx[i] += sx * push_x
-                        lx[j] -= sx * push_x
-
-            # Keep labels gently anchored near their dots without sitting on top of them
-            for i in range(n_pts):
-                lx[i] += (nx[i] - lx[i]) * 0.05
-                ly[i] += (ny[i] - ly[i]) * 0.05
-                if abs(lx[i] - nx[i]) < 0.05 and abs(ly[i] - ny[i]) < 0.03:
-                    ly[i] += 0.025 if ly[i] >= ny[i] else -0.025
-
-        # Clamp within padded axes bounds
-        lx = np.clip(lx, -0.10, 1.08)
-        ly = np.clip(ly, -0.11, 1.11)
-
-        for i, row in pca_df.reset_index(drop=True).iterrows():
-            tx = x_min + lx[i] * x_span
-            ty = y_min + ly[i] * y_span
+    if not label_df.empty:
+        tx_arr, ty_arr = repel_labels_2d(
+            label_df["PC1"].values.astype(float),
+            label_df["PC2"].values.astype(float),
+            x_min,
+            x_span,
+            y_min,
+            y_span,
+        )
+        for i, row in label_df.iterrows():
+            is_out = str(row["sample_id"]) in outlier_set
             ax.annotate(
                 str(row["sample_id"]),
                 xy=(row["PC1"], row["PC2"]),
-                xytext=(tx, ty),
-                fontsize=7.5,
-                color="#1e293b",
+                xytext=(tx_arr[i], ty_arr[i]),
+                fontsize=7.6,
+                fontweight="bold" if is_out else "normal",
+                color="#991b1b" if is_out else "#1e293b",
                 ha="center",
                 va="center",
-                bbox=dict(boxstyle="round,pad=0.15", facecolor="white", edgecolor="none", alpha=0.75),
-                arrowprops=dict(arrowstyle="-", color="#94a3b8", lw=0.7, shrinkA=0, shrinkB=5),
-                zorder=4,
+                bbox=dict(
+                    boxstyle="round,pad=0.18",
+                    facecolor="#fef2f2" if is_out else "white",
+                    edgecolor="#dc2626" if is_out else "none",
+                    lw=0.7 if is_out else 0.0,
+                    alpha=0.85,
+                ),
+                arrowprops=dict(
+                    arrowstyle="-",
+                    color="#dc2626" if is_out else "#94a3b8",
+                    lw=0.8,
+                    shrinkA=0,
+                    shrinkB=5,
+                ),
+                zorder=5,
             )
 
-    # Clean 2-part publication legend (Color = group_col, Shape = shape_col)
     legend_handles = []
     if group_col:
         legend_handles.append(Line2D([0], [0], color="none", label=f"{group_col.replace('_', ' ').title()}:"))
@@ -212,6 +262,13 @@ def plot_pca(
                 Line2D([0], [0], marker=markers[s_idx % len(markers)], color="w", label=f"  {shp}",
                        markerfacecolor="#64748b", markeredgecolor="#0f172a", markersize=8)
             )
+    if outlier_set:
+        if legend_handles:
+            legend_handles.append(Line2D([0], [0], color="none", label=""))
+        legend_handles.append(
+            Line2D([0], [0], marker="o", color="w", label="  Within-Group QC Outlier",
+                   markerfacecolor="none", markeredgecolor="#b91c1c", markersize=10, markeredgewidth=1.5)
+        )
 
     pc1_var = explained_pct[0] if len(explained_pct) > 0 else 0.0
     pc2_var = explained_pct[1] if len(explained_pct) > 1 else 0.0
@@ -231,27 +288,35 @@ def plot_pca(
                 text.set_fontweight("bold")
 
     plt.tight_layout()
-    plt.savefig(out_path, dpi=300, bbox_inches="tight")
+    fig.savefig(out_png, dpi=300, bbox_inches="tight")
+    fig.savefig(out_svg, bbox_inches="tight")
     plt.close(fig)
 
     grp_note = f"colored by '{group_col}'" if group_col else "uncolored (no grouping column detected)"
     shp_note = f" and shaped by '{shape_col}'" if shape_col else ""
+    out_note = (
+        f" Dashed red rings highlight {len(outlier_set)} within-group outlier sample(s) ({', '.join(outlier_samples)})."
+        if outlier_set
+        else ""
+    )
     return (
         f"Figure 1.2A: Principal Component Analysis (PCA) of {len(pca_df)} samples based on log2(CPM + 1) "
         f"expression of the top {n_top_genes} most variable genes ({grp_note}{shp_note}). "
-        f"PC1 explains {pc1_var:.1f}% and PC2 explains {pc2_var:.1f}% of total variance."
+        f"PC1 explains {pc1_var:.1f}% and PC2 explains {pc2_var:.1f}% of total variance.{out_note}"
     )
 
 
 def plot_correlation_heatmap(
     corr_df: pd.DataFrame,
-    out_path: Path,
+    out_png: Path,
+    out_svg: Path,
     min_corr: float,
     median_corr: float,
 ) -> str:
-    """Generate 300 DPI Sample-to-Sample Pearson Correlation Heatmap."""
+    """Generate 300 DPI PNG + editable SVG Sample-to-Sample Pearson Correlation Heatmap."""
+    plt.rcParams["svg.fonttype"] = "none"
     n = len(corr_df)
-    size = max(6.5, min(14.0, n * 0.48))
+    size = max(6.5, min(14.0, n * 0.44))
     fig, ax = plt.subplots(figsize=(size, size * 0.88), dpi=300)
 
     vmin = max(0.0, float(np.floor(min_corr * 20) / 20))
@@ -265,7 +330,6 @@ def plot_correlation_heatmap(
     ax.set_xticklabels(corr_df.columns, rotation=45, ha="right", fontsize=font_sz)
     ax.set_yticklabels(corr_df.index, fontsize=font_sz)
 
-    # Annotate values only when n <= 20 to avoid unreadable overlap
     if n <= 20:
         for i in range(n):
             for j in range(n):
@@ -275,27 +339,74 @@ def plot_correlation_heatmap(
 
     ax.set_title(f"Sample-to-Sample Pearson Correlation Heatmap (n = {n})", fontsize=11.5, fontweight="bold", pad=12)
     plt.tight_layout()
-    plt.savefig(out_path, dpi=300, bbox_inches="tight")
+    fig.savefig(out_png, dpi=300, bbox_inches="tight")
+    fig.savefig(out_svg, bbox_inches="tight")
     plt.close(fig)
 
     return (
         f"Figure 1.2B: Pairwise Pearson correlation heatmap across {n} samples computed on log2(CPM + 1) "
-        f"normalized expression. Off-diagonal correlations range from r = {min_corr:.4f} to "
-        f"r = {corr_df.values[np.triu_indices(n, k=1)].max():.4f} (median r = {median_corr:.4f})."
+        f"normalized expression. Global off-diagonal correlations range from r = {min_corr:.4f} to "
+        f"r = {corr_df.values[np.triu_indices(n, k=1)].max():.4f} (global median r = {median_corr:.4f})."
     )
+
+
+def write_step1_2_summary(metrics: dict, out_path: Path) -> None:
+    """Write manuscript-ready Methods & Results summary grounded strictly in step1_2_metrics.json."""
+    inp = metrics["inputs"]
+    pca = metrics["pca_stats"]
+    glob = metrics["global_correlation_stats"]
+    wg = metrics["within_group_correlation_stats"]
+
+    per_grp_lines = []
+    for grp_name, ginfo in wg.get("per_group", {}).items():
+        outs = ", ".join(f"`{s}`" for s in ginfo["outliers_flagged"]) if ginfo["outliers_flagged"] else "none"
+        per_grp_lines.append(
+            f"  - **`{grp_name}`** (`n = {ginfo['n_samples']}`, scope: `{ginfo['evaluation_scope']}`): "
+            f"median within-group `r = {ginfo['median_off_diagonal_r']}` (min `r = {ginfo['min_off_diagonal_r']}`, "
+            f"max `r = {ginfo['max_off_diagonal_r']}`) | Within-group outliers: {outs}."
+        )
+    per_grp_block = "\n".join(per_grp_lines) if per_grp_lines else "  - No biological grouping column provided; evaluated globally."
+
+    wg_out_list = wg["within_group_outlier_samples"]
+    wg_out_str = ", ".join(f"`{s}`" for s in wg_out_list) if wg_out_list else "none (`0` within-group outliers)"
+    glob_out_str = (
+        f"`{glob['global_mad_flagged_count']}` sample(s) diverged from the pooled cohort median "
+        f"({', '.join(f'`{s}`' for s in glob['global_mad_flagged_samples'])}), reflecting inter-group biological variance along PC1 rather than technical failure"
+        if glob["global_mad_flagged_count"] > len(wg_out_list)
+        else f"`{glob['global_mad_flagged_count']}` sample(s) flagged in pooled global correlation"
+    )
+
+    md = f"""# Step 1.2: Exploratory Transcriptomic QC — PCA & Within-Group Correlation
+
+## Scientific Rationale & Method
+Unsupervised Principal Component Analysis (PCA) and pairwise sample correlation auditing were performed to verify biological group separation, inspect donor/batch structure, and identify genuine technical outliers before parametric differential expression modeling. Raw counts across `{inp['samples_analyzed']}` samples were library-size normalized via `log2(CPM + 1)`, and SVD-based PCA was computed on the top `{inp['top_variable_genes_used']}` highest-variance genes (Love et al., *Genome Biology*, 2014). To avoid conflating strong biological case-versus-control divergence along PC1 with technical failure, non-parametric Median Absolute Deviation (MAD) Robust Z-scores (`Z < {metrics['parameters']['mad_z_threshold']}`; Iglewicz & Hoaglin, 1993) with a minimum replicate correlation drop threshold (`>= {metrics['parameters']['min_corr_drop']}` or severe `r < {metrics['parameters']['min_within_group_r']}`) were evaluated **within each biological group** (`{inp['group_column'] or 'global'}`).
+
+## Key Deterministic Findings
+- **Principal Component Variance:** **PC1** captured **`{pca['pc1_variance_percent']}%`**, **PC2** captured **`{pca['pc2_variance_percent']}%`**, and **PC3** captured **`{pca['pc3_variance_percent']}%`** of transcriptomic variance (cumulative PC1 + PC2 = **`{pca['cumulative_pc1_pc2_percent']}%`**).
+- **Within-Group Replicate Correlation & Outlier Audit:**
+{per_grp_block}
+- **Global Cohort Correlation (Inter- + Intra-Group):** Off-diagonal Pearson `r` across all `{inp['samples_analyzed']}` samples ranged from `{glob['min_off_diagonal_r']}` to `{glob['max_off_diagonal_r']}` (median `r = {glob['median_off_diagonal_r']}`).
+
+## QC Assessment & Transparency Notes
+- **QC Status:** `{metrics['qc_status']}` | True within-group outliers flagged: **`{wg['within_group_outlier_count']}`** ({wg_out_str}).
+- **Within-Group vs. Pooled Global Distinction:** In pooled global comparison, {glob_out_str}. Basing `qc_status` strictly on within-group replicate consistency prevents false rejection of heterogeneous disease/treatment samples while transparently surfacing genuine replicate deviations.
+"""
+    out_path.write_text(md, encoding="utf-8")
 
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Stage 1.2: Exploratory QC, PCA & Sample Correlation Analysis"
+        description="Stage 1.2: Exploratory QC, PCA & Within-Group Sample Correlation Analysis"
     )
     parser.add_argument("--run-dir", required=True, help="Root run directory (5-folder standard)")
     parser.add_argument("--counts", default=None, help="Path to cleaned counts CSV (default: <run_dir>/tables/step1_1_cleaned_counts.csv)")
     parser.add_argument("--metadata", default=None, help="Path to aligned metadata CSV (default: <run_dir>/tables/step1_1_aligned_metadata.csv)")
-    parser.add_argument("--group-col", default=None, help="Metadata column for PCA coloring (auto-detected if omitted)")
+    parser.add_argument("--group-col", default=None, help="Metadata column for PCA coloring & within-group QC (auto-detected if omitted)")
     parser.add_argument("--shape-col", default=None, help="Optional secondary/batch metadata column for PCA point shapes")
     parser.add_argument("--top-genes", type=int, default=500, help="Top variable genes for PCA (default: 500, DESeq2 standard)")
-    parser.add_argument("--z-thresh", type=float, default=-3.5, help="MAD Robust Z-score outlier cutoff (default: -3.5, Iglewicz & Hoaglin)")
+    parser.add_argument("--z-thresh", type=float, default=-3.5, help="Within-group MAD Robust Z-score outlier cutoff (default: -3.5)")
+    parser.add_argument("--min-corr-drop", type=float, default=0.03, help="Minimum correlation drop below group median to flag MAD outlier (default: 0.03)")
+    parser.add_argument("--min-within-r", type=float, default=0.80, help="Hard floor for minimum acceptable within-group mean correlation (default: 0.80)")
     args = parser.parse_args()
 
     run_dir = Path(args.run_dir)
@@ -336,7 +447,7 @@ def main():
     cpm_df = counts_df.div(lib_sizes, axis=1) * 1e6
     log2_cpm_df = np.log2(cpm_df + 1.0)
 
-    # 3. Feature selection: top N most variable genes (exclude zero-variance genes)
+    # 3. Feature selection: top N most variable genes
     gene_vars = log2_cpm_df.var(axis=1, ddof=1)
     nonzero_vars = gene_vars[gene_vars > 0].sort_values(ascending=False)
     if len(nonzero_vars) < 2:
@@ -344,7 +455,7 @@ def main():
 
     n_top = min(args.top_genes, len(nonzero_vars))
     top_genes = nonzero_vars.index[:n_top]
-    pca_input = log2_cpm_df.loc[top_genes].T.values  # shape: (n_samples, n_top)
+    pca_input = log2_cpm_df.loc[top_genes].T.values
 
     # 4. Compute PCA via SVD
     scores, explained_ratio = compute_pca_svd(pca_input, n_components=3)
@@ -357,21 +468,20 @@ def main():
         pca_df["PC2"] = 0.0
         explained_pct.append(0.0)
 
-    # Attach metadata columns for downstream interpretability
     for col in meta_df.columns:
         if col != sample_col:
             pca_df[col] = meta_df[col].values
 
     group_col = auto_detect_group_col(meta_df, sample_col, args.group_col)
     if not group_col:
-        warnings_list.append("No categorical grouping column auto-detected in metadata; PCA plotted without group colors.")
+        warnings_list.append("No categorical grouping column auto-detected in metadata; outlier QC evaluated globally.")
 
     shape_col = args.shape_col
     if shape_col and shape_col not in meta_df.columns:
         warnings_list.append(f"Requested --shape-col '{shape_col}' not found in metadata; ignoring shapes.")
         shape_col = None
 
-    # 5. Pairwise Pearson correlation & MAD Robust Z-Score outlier detection
+    # 5A. Global Pairwise Pearson correlation (reference stats)
     corr_df = log2_cpm_df.corr(method="pearson")
     n_samples = len(common_samples)
     off_diag = corr_df.values[np.triu_indices(n_samples, k=1)]
@@ -379,28 +489,126 @@ def main():
     median_corr = float(np.median(off_diag))
     max_corr = float(off_diag.max())
 
-    # Mean off-diagonal correlation per sample
-    mean_corr_per_sample = {}
+    global_mean_corr = {}
     for s in common_samples:
         others = [c for c in common_samples if c != s]
-        mean_corr_per_sample[s] = float(corr_df.loc[s, others].mean())
+        global_mean_corr[s] = float(corr_df.loc[s, others].mean())
 
-    vals = np.array(list(mean_corr_per_sample.values()))
-    med_r = float(np.median(vals))
-    mad_r = float(np.median(np.abs(vals - med_r)))
+    g_vals_all = np.array(list(global_mean_corr.values()))
+    g_med_all = float(np.median(g_vals_all))
+    g_mad_all = float(np.median(np.abs(g_vals_all - g_med_all)))
 
-    outlier_samples = []
-    robust_z_scores = {}
-    for s, r_val in mean_corr_per_sample.items():
-        z_val = (0.6745 * (r_val - med_r) / mad_r) if mad_r > 1e-12 else 0.0
-        robust_z_scores[s] = round(float(z_val), 3)
+    global_z_scores = {}
+    global_flagged = []
+    for s, r_val in global_mean_corr.items():
+        z_val = (0.6745 * (r_val - g_med_all) / g_mad_all) if g_mad_all > 1e-12 else 0.0
+        global_z_scores[s] = round(float(z_val), 3)
         if z_val < args.z_thresh:
-            outlier_samples.append(s)
+            global_flagged.append(s)
 
-    if outlier_samples:
+    # 5B. Within-Group Pearson correlation & MAD Robust Z-Score outlier detection
+    within_mean_corr = {}
+    within_z_scores = {}
+    within_group_outliers = []
+    low_corr_samples = []
+    per_group_stats = {}
+
+    if group_col:
+        meta_indexed = meta_df.set_index(sample_col)
+        for grp_val in dict.fromkeys(meta_df[group_col].astype(str).tolist()):
+            grp_samples = [
+                s for s in common_samples if str(meta_indexed.loc[s, group_col]) == grp_val
+            ]
+            if len(grp_samples) >= 3:
+                sub_c = corr_df.loc[grp_samples, grp_samples]
+                grp_off = sub_c.values[np.triu_indices(len(grp_samples), k=1)]
+                for s in grp_samples:
+                    peers = [x for x in grp_samples if x != s]
+                    within_mean_corr[s] = float(sub_c.loc[s, peers].mean())
+                grp_means = np.array([within_mean_corr[s] for s in grp_samples])
+                med_g = float(np.median(grp_means))
+                mad_g = float(np.median(np.abs(grp_means - med_g)))
+
+                grp_outliers = []
+                for s in grp_samples:
+                    r_val = within_mean_corr[s]
+                    z_val = (0.6745 * (r_val - med_g) / mad_g) if mad_g > 1e-12 else 0.0
+                    within_z_scores[s] = round(float(z_val), 3)
+                    is_mad_out = (z_val < args.z_thresh) and ((med_g - r_val) >= args.min_corr_drop)
+                    is_low_r = r_val < args.min_within_r
+                    if is_mad_out or is_low_r:
+                        grp_outliers.append(s)
+                        within_group_outliers.append(s)
+                    if is_low_r:
+                        low_corr_samples.append(s)
+
+                per_group_stats[grp_val] = {
+                    "n_samples": len(grp_samples),
+                    "evaluation_scope": "within_group",
+                    "min_off_diagonal_r": round(float(grp_off.min()), 4),
+                    "median_off_diagonal_r": round(float(np.median(grp_off)), 4),
+                    "max_off_diagonal_r": round(float(grp_off.max()), 4),
+                    "outliers_flagged": grp_outliers,
+                }
+            else:
+                # Fallback to global MAD when group has < 3 samples
+                grp_outliers = []
+                if len(grp_samples) == 2:
+                    pair_r = float(corr_df.loc[grp_samples[0], grp_samples[1]])
+                    g_min, g_med, g_max = pair_r, pair_r, pair_r
+                else:
+                    g_min = g_med = g_max = global_mean_corr[grp_samples[0]]
+
+                for s in grp_samples:
+                    r_val = (
+                        float(corr_df.loc[s, [x for x in grp_samples if x != s]].mean())
+                        if len(grp_samples) == 2
+                        else global_mean_corr[s]
+                    )
+                    within_mean_corr[s] = r_val
+                    within_z_scores[s] = global_z_scores[s]
+                    is_mad_out = (global_z_scores[s] < args.z_thresh) and ((g_med_all - global_mean_corr[s]) >= args.min_corr_drop)
+                    is_low_r = r_val < args.min_within_r
+                    if is_mad_out or is_low_r:
+                        grp_outliers.append(s)
+                        within_group_outliers.append(s)
+                    if is_low_r:
+                        low_corr_samples.append(s)
+
+                per_group_stats[grp_val] = {
+                    "n_samples": len(grp_samples),
+                    "evaluation_scope": "global_fallback_n_lt_3",
+                    "min_off_diagonal_r": round(float(g_min), 4),
+                    "median_off_diagonal_r": round(float(g_med), 4),
+                    "max_off_diagonal_r": round(float(g_max), 4),
+                    "outliers_flagged": grp_outliers,
+                }
+    else:
+        for s in common_samples:
+            r_val = global_mean_corr[s]
+            z_val = global_z_scores[s]
+            within_mean_corr[s] = r_val
+            within_z_scores[s] = z_val
+            if ((z_val < args.z_thresh) and ((g_med_all - r_val) >= args.min_corr_drop)) or (r_val < args.min_within_r):
+                within_group_outliers.append(s)
+            if r_val < args.min_within_r:
+                low_corr_samples.append(s)
+
+    # Enrich PCA coordinate table with exact per-sample QC metrics
+    pca_df["within_group_mean_r"] = [round(within_mean_corr[s], 4) for s in common_samples]
+    pca_df["within_group_mad_z"] = [within_z_scores[s] for s in common_samples]
+    pca_df["global_mean_r"] = [round(global_mean_corr[s], 4) for s in common_samples]
+    pca_df["global_mad_z"] = [global_z_scores[s] for s in common_samples]
+    pca_df["within_group_outlier"] = [s in set(within_group_outliers) for s in common_samples]
+
+    if within_group_outliers:
+        detail = [
+            f"{s} (within_r={within_mean_corr[s]:.4f}, Z={within_z_scores[s]})"
+            for s in within_group_outliers
+        ]
         warnings_list.append(
-            f"Statistically flagged {len(outlier_samples)} potential outlier sample(s) "
-            f"(MAD Robust Z-score < {args.z_thresh}): {outlier_samples}"
+            f"Within-group QC flagged {len(within_group_outliers)} potential technical/biological outlier sample(s) "
+            f"(MAD Z < {args.z_thresh} & drop >= {args.min_corr_drop}, or r < {args.min_within_r}): {', '.join(detail)}"
         )
 
     # 6. Export tables to <run_dir>/tables/
@@ -412,15 +620,32 @@ def main():
     pca_df.to_csv(pca_csv_path, index=False)
     corr_df.round(4).to_csv(corr_csv_path)
 
-    # 7. Generate 300 DPI figures in <run_dir>/figures/
+    # 7. Generate 300 DPI PNG + editable SVG figures in <run_dir>/figures/
     pca_fig_name = "step1_2_pca_plot.png"
+    pca_svg_name = "step1_2_pca_plot.svg"
     corr_fig_name = "step1_2_correlation_heatmap.png"
-    cap_pca = plot_pca(pca_df, explained_pct, group_col, shape_col, figures_dir / pca_fig_name, n_top)
-    cap_corr = plot_correlation_heatmap(corr_df, figures_dir / corr_fig_name, min_corr, median_corr)
+    corr_svg_name = "step1_2_correlation_heatmap.svg"
+    cap_pca = plot_pca(
+        pca_df,
+        explained_pct,
+        group_col,
+        shape_col,
+        within_group_outliers,
+        figures_dir / pca_fig_name,
+        figures_dir / pca_svg_name,
+        n_top,
+    )
+    cap_corr = plot_correlation_heatmap(
+        corr_df,
+        figures_dir / corr_fig_name,
+        figures_dir / corr_svg_name,
+        min_corr,
+        median_corr,
+    )
     merge_captions(figures_dir, {pca_fig_name: cap_pca, corr_fig_name: cap_corr})
 
-    # 8. Export deterministic metrics.json to <run_dir>/metrics/
-    qc_status = "WARN" if outlier_samples else "PASS"
+    # 8. Export deterministic metrics.json & manuscript-ready step1_2_summary.md
+    qc_status = "WARN" if (within_group_outliers or low_corr_samples) else "PASS"
     metrics = {
         "step": "1.2_exploratory_qc_pca_correlation",
         "qc_status": qc_status,
@@ -429,7 +654,15 @@ def main():
             "normalization": "log2(CPM + 1) library-size normalization",
             "pca_feature_selection": f"Top {n_top} most variable genes (DESeq2::plotPCA standard; Love et al., 2014)",
             "correlation_metric": "Pairwise Pearson correlation on log2(CPM + 1) matrix",
-            "outlier_detection": f"Non-parametric MAD Robust Z-Score < {args.z_thresh} (Iglewicz & Hoaglin, 1993)",
+            "outlier_detection": (
+                f"Within-group MAD Robust Z-Score < {args.z_thresh} (with replicate correlation drop >= {args.min_corr_drop}) "
+                f"or severe within-group r < {args.min_within_r}; global fallback only when group n < 3 (Iglewicz & Hoaglin, 1993)"
+            ),
+        },
+        "parameters": {
+            "mad_z_threshold": args.z_thresh,
+            "min_corr_drop": args.min_corr_drop,
+            "min_within_group_r": args.min_within_r,
         },
         "inputs": {
             "counts_file": str(counts_path),
@@ -445,12 +678,27 @@ def main():
             "pc3_variance_percent": explained_pct[2] if len(explained_pct) > 2 else 0.0,
             "cumulative_pc1_pc2_percent": round(sum(explained_pct[:2]), 2),
         },
+        "within_group_correlation_stats": {
+            "grouping_column": group_col,
+            "within_group_outlier_samples": within_group_outliers,
+            "within_group_outlier_count": len(within_group_outliers),
+            "severe_low_correlation_samples": low_corr_samples,
+            "per_group": per_group_stats,
+        },
+        "global_correlation_stats": {
+            "min_off_diagonal_r": round(min_corr, 4),
+            "median_off_diagonal_r": round(median_corr, 4),
+            "max_off_diagonal_r": round(max_corr, 4),
+            "global_mad_flagged_samples": global_flagged,
+            "global_mad_flagged_count": len(global_flagged),
+            "interpretation_note": "Global pooled correlation includes biological inter-group divergence along PC1; qc_status is governed by within_group_correlation_stats.",
+        },
         "correlation_stats": {
             "min_off_diagonal_r": round(min_corr, 4),
             "median_off_diagonal_r": round(median_corr, 4),
             "max_off_diagonal_r": round(max_corr, 4),
-            "outlier_samples_flagged": outlier_samples,
-            "outlier_count": len(outlier_samples),
+            "outlier_samples_flagged": within_group_outliers,
+            "outlier_count": len(within_group_outliers),
         },
         "outputs": {
             "log2_cpm_table": str(log2_cpm_path),
@@ -458,15 +706,34 @@ def main():
             "correlation_matrix_table": str(corr_csv_path),
             "tables": [str(pca_csv_path), str(corr_csv_path)],
             "figures": [pca_fig_name, corr_fig_name],
+            "figure_captions": {pca_fig_name: cap_pca, corr_fig_name: cap_corr},
+            "svg_figures": [pca_svg_name, corr_svg_name],
         },
         "warnings": warnings_list,
     }
+    try:
+        from literature_grounding import attach_step_grounding
+
+        attach_step_grounding("1.2", metrics, run_dir, figure_captions={pca_fig_name: cap_pca, corr_fig_name: cap_corr})
+    except Exception as exc:
+        metrics["warnings"].append(f"Literature grounding skipped: {exc}")
 
     metrics_path = metrics_dir / "step1_2_metrics.json"
+    summary_path = metrics_dir / "step1_2_summary.md"
     metrics_path.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+    write_step1_2_summary(metrics, summary_path)
+    try:
+        from literature_grounding import update_summary_with_literature
+
+        update_summary_with_literature(summary_path, metrics)
+    except Exception:
+        pass
 
     print(f"[Step 1.2] Status: {qc_status} | PC1: {explained_pct[0]}%, PC2: {explained_pct[1]}%")
-    print(f"[Step 1.2] Median Sample Correlation: r = {median_corr:.4f} | Outliers Flagged: {len(outlier_samples)}")
+    print(
+        f"[Step 1.2] Global Median r = {median_corr:.4f} | "
+        f"Within-Group Outliers: {len(within_group_outliers)} (Pooled Global MAD Flagged: {len(global_flagged)})"
+    )
     print(f"[Step 1.2] Figures -> {figures_dir}")
     print(f"[Step 1.2] Metrics -> {metrics_path}")
 

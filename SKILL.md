@@ -1,18 +1,20 @@
 ---
 name: mesv-bio-skill
-description: Modular pure-Python bioinformatics framework supporting (1) Standalone Bulk RNA-Seq Transcriptomics (Stage 1: GEO fetch, cleaning, QC/PCA, PyDESeq2, UniProt annotation/surfaceome, GO/KEGG/Reactome pathway enrichment), (2) Standalone Reverse Vaccinology / MESV Design (Stage 2: direct from user protein FASTA/UniProt IDs), or (3) Combined End-to-End RNA-Seq to Senolytic/MESV Vaccine Design. Always executes deterministically with zero hallucination and progressive HTML reporting.
+description: Modular pure-Python bioinformatics framework supporting (1) Standalone Bulk RNA-Seq Transcriptomics (Stage 1: GEO fetch, cleaning, QC/PCA, PyDESeq2, UniProt annotation/surfaceome, GO/KEGG/Reactome pathway enrichment), (2) Standalone Reverse Vaccinology / MESV Design (Stage 2: direct from user protein FASTA/UniProt IDs), or (3) Combined End-to-End RNA-Seq to Senolytic/MESV Vaccine Design. Executes deterministically with official API preflight verification, zero hallucination, and separate Stage 1 & Stage 2 interactive HTML dashboards.
 ---
 
 # `mesv-bio-skill` — Agent Execution & Authenticity Protocol
 
 ## Modular 3-Mode Execution Architecture (MANDATORY)
 This skill is strictly modular. Detect the user's intent from plain language and execute **only** what is requested—with 100% accuracy and zero unauthorized script modifications:
-1. **Mode A — Bulk RNA-Seq Only (Full Stage 1 or Any Single Step):** If the user asks for Bulk RNA-Seq analysis (or a specific step like *"clean counts"*, *"run PCA"*, *"find DEGs"*, *"annotate genes"*, *"run GO/KEGG enrichment"*), execute only the requested Stage 1 step(s) and stop cleanly.
-2. **Mode B — Direct Vaccine / MESV Design (Stage 2 Only):** If the user provides protein FASTA sequences or UniProt IDs directly for vaccine/epitope design, **skip Stage 1 completely** and start directly at Stage 2.
-3. **Mode C — Combined End-to-End (Stage 1 -> Stage 2):** If the user asks for Bulk RNA-Seq target discovery followed by Senolytic/MESV vaccine design, run Stage 1 through Step 1.4/1.5 and automatically pass `<run_dir>/tables/step1_4_target_proteins.fasta` into Stage 2.
+1. **Mode A — Bulk RNA-Seq Only (Full Stage 1 or Any Single Step):** If the user asks for Bulk RNA-Seq analysis (or a specific step like *"clean counts"*, *"run PCA"*, *"find DEGs"*, *"annotate genes"*, *"run GO/KEGG enrichment"*), execute only the requested Stage 1 step(s) and refresh the **Stage 1 Dashboard** (`pipeline_report.html`).
+2. **Mode B — Direct Vaccine / MESV Design (Stage 2 Only):** If the user provides protein FASTA sequences or UniProt IDs directly for vaccine/epitope/ectodomain design, **skip Stage 1 completely**, start directly at Stage 2, and refresh the **Stage 2 Dashboard** (`stage2_mesv_report.html`).
+3. **Mode C — Combined End-to-End (Stage 1 -> Stage 2):** If the user asks for Bulk RNA-Seq target discovery followed by Senolytic/MESV vaccine design, run Stage 1 through Step 1.4/1.5 (refreshing `pipeline_report.html`) and automatically pass `<run_dir>/tables/step1_4_target_proteins.fasta` into Stage 2 (refreshing `stage2_mesv_report.html`).
 
 ## Plain-Language Intent Routing (Zero-Friction User Experience)
 Users will speak in plain language without naming script files or paths. Automatically map their intent to the locked scripts below and auto-detect the active `<run_dir>` under `results/`:
+
+**Stage 1 (Bulk RNA-Seq -> `scripts/report_builder.py` -> `reports/pipeline_report.html`):**
 - *"Download / fetch GEO dataset GSE..."* -> **Step 0.0** (`00_fetch_geo.py`)
 - *"Clean / filter / align counts and metadata"* -> **Step 1.1** (`01_ingest_clean.py`)
 - *"Run QC / PCA / check batch effect or outliers"* -> **Step 1.2** (`02_exploratory_qc.py`)
@@ -20,84 +22,741 @@ Users will speak in plain language without naming script files or paths. Automat
 - *"Annotate DEGs / map to UniProt / find surfaceome targets / export FASTA"* -> **Step 1.4** (`04_target_prioritization.py`)
 - *"Run GO/KEGG/Reactome pathway enrichment / functional enrichment"* -> **Step 1.5** (`05_pathway_enrichment.py`)
 
+**Stage 2 (Human Host-Target / Senolytic MESV -> `scripts/stage2_report_builder.py` -> `reports/stage2_mesv_report.html`):**
+- *"Perform sequence QC / verify membrane topology / extract extracellular ectodomains / check N-linked glycosylation"* -> **Step 2.1a** (`06_ectodomain_extraction.py`)
+- *"Check normal tissue expression specificity / vital-organ safety filter / HPA+GTEx safety audit / healthy blood & immune-cell expression"* -> **Step 2.1b** (`07_vital_tissue_safety.py`)
+- *"Screen parent ectodomains for antigenicity and allergenicity / rank immunogenic non-allergenic antigens"* -> **Step 2.1c** (`08_antigen_screening.py`)
+- *"Curate UniProtKB & Europe PMC/PubMed literature evidence / prioritize top screened antigens"* -> **Step 2.1d** (`08b_target_evidence_curation.py`, optional gate before 2.2a)
+- *"Predict MHC-I / CTL, MHC-II / HTL, or linear B-cell epitopes / run epitope prediction"* -> **Step 2.2a** (`09_epitope_prediction.py`)
+- *"Screen predicted epitopes for allergenicity, toxicity, human off-target mimicry, and antigenicity"* -> **Step 2.2b** (`10_epitope_screening.py`)
+- *"Shortlist final vaccine epitopes / select antigen-balanced epitopes / create master epitope table"* -> **Step 2.2c** (`11_epitope_shortlisting.py`)
+- *"Calculate global and regional HLA population coverage / run IEDB population coverage on selected epitopes"* -> **Step 2.2d** (`12_population_coverage.py`)
+- *"Assemble multi-epitope subunit vaccine (MESV) construct with linkers and adjuvant / build candidate vaccine constructs / design MESV architecture"* -> **Step 2.3** (`13_construct_assembly.py`)
+- *"Evaluate construct safety, allergenicity, toxicity, antigenicity & physicochemical properties / run ProtParam on MESV constructs"* -> **Step 2.4** (`14_construct_evaluation.py`)
+- *"Predict or validate 3D structure / convert AlphaFold 3 CIF to PDB / generate Ramachandran plot & pLDDT validation"* -> **Step 2.5** (`15_structure_validation.py`)
+- *"Refine 3D vaccine structure / ingest GalaxyRefine model / compare before vs after refinement Ramachandran plot"* -> **Step 2.5b** (`15b_structure_refinement.py`, optional/conditional)
+- *"Run receptor-vaccine molecular docking / prepare receptor and vaccine PDBs / analyze docking complex bonds and interface"* -> **Step 2.6** (`16_molecular_docking.py`)
+- *"Run normal mode analysis / iMODS / ANM dynamics stability / prepare OpenMM MD Colab notebook"* -> **Step 2.6b** (`16b_nma_dynamics.py`)
+- *"Optimize codons / calculate CAI and GC content for E. coli expression / ingest JCat DNA"* -> **Step 2.7** (`17_codon_optimization.py`)
+- *"Run in-silico cloning / clone optimized CDS into pET-28a(+) or custom vector / generate recombinant plasmid map"* -> **Step 2.8** (`18_insilico_cloning.py`)
+- *"Run C-ImmSim immune simulation / prepare C-ImmSim FASTA & parameters / ingest C-ImmSim graphs or results"* -> **Step 2.9** (`19_immune_simulation.py`)
+
 ## Automated Environment & Dependency Resolution (MANDATORY)
 Never fail on missing packages, wheel build errors (e.g., `numcodecs` / `anndata` on Python 3.13–3.15), or ask the user to install C/C++ Build Tools:
-1. **Preflight Check:** Before running pipeline steps (or immediately upon any `ImportError` / `pip` build failure), run:
+1. **Preflight Environment Check:** Before running pipeline steps (or immediately upon any `ImportError` / `pip` build failure), run:
    ```bash
    python scripts/setup_env.py
-   ```
-2. **Use Verified Interpreter:** Read `PYTHON_EXE=<path>` from `setup_env.py` output (typically `.venv/Scripts/python.exe` on Windows or `.venv/bin/python` on Linux/macOS) and execute **all** subsequent `scripts/*.py` commands with that exact `<PYTHON_EXE>`.
 
-## Standardized 5-Folder Run Architecture (MANDATORY)
-Every run MUST use a single `--run-dir` (e.g., `results/GSE52778_run/`) with exactly 5 centralized folders—never create separate per-step subfolders:
-- `<run_dir>/data/` — Raw datasets (GEO downloads or user-provided raw inputs)
-- `<run_dir>/tables/` — All processed CSV/TSV/FASTA outputs (prefixed by step)
-- `<run_dir>/figures/` — All 300 DPI publication PNGs (prefixed by step) + shared `captions.json`
-- `<run_dir>/metrics/` — All `step*_metrics.json` and agent-written `step*_summary.md` files
-- `<run_dir>/reports/` — Final progressive interactive dashboard (`pipeline_report.html`)
+```
+
+2. **Use Verified Interpreter:** Read `PYTHON_EXE=<path>` from `setup_env.py` output (default `.venv\Scripts\python.exe` on Windows or `.venv/bin/python` on Linux/macOS) and execute **all** subsequent `scripts/*.py` commands with `.venv\Scripts\python.exe` (or `<PYTHON_EXE>`). Never run bare system `python` when `.venv` exists.
+3. **Autonomous Package Installation & Dependency Self-Healing:** The agent is authorized and expected to install required Python libraries (such as `pymol-open-source-whl` or `pymol-open-source` for ray-traced 3D cartoon rendering in Step 2.6, or `pymupdf` for C-ImmSim PDF parsing in Step 2.9) directly into `.venv`, lock exact installed versions (`package==version`) into `requirements.txt` without disturbing existing entries, and verify headless execution. If a wheel build, compiler, or dependency conflict occurs, automatically resolve it—switching to prebuilt binary wheels (`--only-binary=:all:`), installing required base build tools, or provisioning an isolated environment (`.venv_3d`, `conda`, or `uv`)—rather than stopping or silently degrading figure/data quality.
+
+## Dynamic External API Preflight, Schema Verification & Canary Protocol (MANDATORY)
+
+Whenever any Stage 1 or Stage 2 step interacts with an external REST API or web service (**NCBI GEO**, **UniProtKB REST API**, **g:Profiler**, **Human Protein Atlas / GTEx**, **IEDB Next-Generation Tools**, **PDB / AlphaFold**, etc.), the agent MUST act like a senior computational biologist and enforce this 4-step verification protocol:
+
+1. **Use 100% Official Endpoint & Request Schema First:** Always submit requests using the official documented endpoint URL, official `tool_group` / `method` identifiers, and exact parameter keys.
+2. **Minimal Canary / Smoke Verification Before Full Batch:** Before submitting multi-protein or large-cohort jobs, verify that the endpoint accepts the payload schema and returns parseable output columns using a lightweight canary check (for example, Step 2.2a runs a 20-aa dummy sequence `>canary_preflight\nACDEFGHIKLMNPQRSTVWY` across `mhci`, `mhcii`, and `bcell_sequence` before submitting real antigens).
+3. **Diagnose & Verify Official Schema on Any API Mismatch:** If an external API returns HTTP `400`/`404`/`422`, rejects a `tool_group`/parameter name, or returns `0 parsed rows` due to an upstream response column rename:
+* **Never** blindly retry the broken payload in a loop and **never** fabricate or interpolate synthetic biological scores.
+* Query the API's official metadata/validation endpoint (e.g., `/api/v1/pipeline/validate` or `/docs/`) or search official API documentation/specifications to verify the exact expected request keys and response column names.
+* Test the verified request/response mapping on a single minimal dummy/canary input first to confirm authentic output parsing before running the actual dataset.
+* Document any upstream API schema adaptation clearly in `metrics/step*_summary.md` under an execution/provenance note and report it to the user so the deterministic script can be permanently aligned.
+
+
+4. **Respect Checkpointing, Download Integrity & Polling Limits:** Never reduce scientific resolution (such as changing MHC-II `peptide_shift=1` to `shift=5`) to bypass long API queues. Rely on per-protein checkpointing (`<run_dir>/cache/step*/`), verified `.fasta.gz` database caching in `<run_dir>/data/` with retry/timeout flags (`--refresh-databases`, `--timeout`) rather than ad-hoc edits to deterministic scripts, bounded worker concurrency (`--workers 4`), and adequate polling timeouts (`--max-wait-seconds 2400`).
+
+## Standardized Run Directory Architecture (MANDATORY)
+
+Every run MUST use a single `--run-dir` / `--output-dir` (e.g., `results/GSE52778_run/`) with centralized folders—never create separate per-step subfolders:
+
+* `<run_dir>/data/` — Raw datasets (GEO downloads, HPA consensus cache, UniProtKB allergen/toxin/human proteome caches, or user-provided raw inputs)
+* `<run_dir>/tables/` — All processed CSV/TSV/FASTA outputs (prefixed by step)
+* `<run_dir>/sequences/` — Deduplicated epitope FASTA outputs (`step2_2a_unique_epitopes.fasta`, `step2_2b_screened_epitopes.fasta`)
+* `<run_dir>/figures/` — All 300 DPI publication PNGs + editable vector SVGs (prefixed by step) + shared `captions.json`
+* `<run_dir>/metrics/` — All `step*_metrics.json` and `step*_summary.md` files
+* `<run_dir>/cache/` — Per-step fault-tolerant API response checkpoints (e.g., `cache/step2_2a/`, `cache/literature/` for NCBI E-utilities & Europe PMC PMID caches)
+* `<run_dir>/reports/` — Dedicated offline interactive dashboards:
+* `pipeline_report.html` — Stage 1 Bulk RNA-Seq dashboard (`scripts/report_builder.py`)
+* `stage2_mesv_report.html` — Stage 2 Immunoinformatics & MESV dashboard (`scripts/stage2_report_builder.py`)
+
+
 
 ## Strict Zero-Hallucination & Authenticity Rules (MANDATORY)
-1. **Never Edit Deterministic Scripts:** Execute scripts in `scripts/` via CLI flags only. Do not modify script logic or hardcode paths.
+
+1. **Never Edit Deterministic Scripts During Execution:** Execute scripts in `scripts/` via CLI flags only. Do not modify script logic or hardcode paths during a pipeline run.
 2. **Never Edit `metrics.json`:** All `<run_dir>/metrics/step*_metrics.json` files are deterministically generated by Python and are the **sole source of truth**.
-3. **Authentic Summaries Only:** After every step, read `<run_dir>/metrics/step*_metrics.json` and write `<run_dir>/metrics/step*_summary.md` using **only exact numbers** from `metrics.json`.
-4. **Mandatory Dashboard Refresh:** After writing `step*_summary.md`, immediately run `<PYTHON_EXE> scripts/report_builder.py --run-dir <run_dir>`.
+3. **Universal JSON & Summary Contract:** Every Stage 2 `step2_*_metrics.json` MUST contain `"warnings": [...]` (empty list `[]` if none), `"outputs": {"tables": [...], "figures": [...], "figure_captions": {<png_name>: <caption_str>}, ...}`, and a 3-section manuscript summary `<run_dir>/metrics/step*_summary.md` (**`1. Scientific Rationale & Method`**, **`2. Key Deterministic Findings`**, **`3. QC Assessment & Transparency Notes`**) grounded **100% in exact numbers** from `metrics.json` (never invent or extrapolate statistics).
+4. **Literature Grounding & Zero-Fabrication PMID Rule (`scripts/literature_grounding.py`):**
+   * Both Stage 1 (`0.0`–`1.5`) and Stage 2 (`2.1a`–`2.9`) support automated live literature grounding via `<PYTHON_EXE> scripts/literature_grounding.py --run-dir <run_dir> --stage all` (querying **NCBI E-utilities `gds`/`pubmed`** and **Europe PMC REST API** with local JSON cache under `cache/literature/` and retry backoff).
+   * Short/ambiguous gene symbols (e.g., `FAP` vs. Familial Adenomatous Polyposis) are disambiguated with molecular context (`"gene" OR "protein" OR "expression" OR "mRNA"`), UniProt protein aliases, and exclusion clauses. Only live-verified `PMIDs` actually returned by the APIs are cited; zero-hit queries record `0 hits` transparently.
+5. **Mandatory Stage-Specific Dashboard Refresh:**
+* After any **Stage 1** step (`0.0`–`1.5`), run:
+```bash
+<PYTHON_EXE> scripts/report_builder.py --run-dir <run_dir>
+
+```
+
+
+* After any **Stage 2** step (`2.1a`–`2.9`), run:
+```bash
+<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>
+
+```
+
+
+
+
 
 ---
 
 ## Stage 1: Bulk RNA-Seq Transcriptomics & Surfaceome Target Discovery (LOCKED)
 
-### Step 0.0: Fetch Authentic NCBI GEO Dataset
+### Step 0.0: Fetch Authentic Multi-Species NCBI GEO Dataset
+
 ```bash
 <PYTHON_EXE> scripts/00_fetch_geo.py --gse <GSE_ID> --run-dir <run_dir>
 ```
-* **Post-Step:** Read `step0_0_metrics.json`, write `step0_0_summary.md`, and refresh `pipeline_report.html`.
 
-### Step 1.1: Dynamic RNA-Seq Ingestion & Cleaning
+* **API & Multi-Species Verification:** Queries official NCBI GEO (`ftp.ncbi.nlm.nih.gov`) for `{GSE}_series_matrix.txt.gz` and official NCBI RNA-seq raw count matrices (`GRCh38.p13` / `GRCm39`); extracts `!Sample_organism_ch1`, `!Sample_source_name_ch1`, and `!Sample_characteristics_ch1`; maps 13+ model organisms to `(suggested_taxon_id, suggested_gprofiler_organism)`; and inspects multi-group/paired sample structures before saving to `<run_dir>/data/`.
+* **Post-Step:** Inspect `step0_0_metrics.json` (confirm sample groups/covariates with the user if `> 2` groups or paired donors exist), verify auto-generated 3-section `step0_0_summary.md`, and refresh `pipeline_report.html` via `scripts/report_builder.py`.
+
+### Step 1.1: Dynamic RNA-Seq Ingestion, Multi-Group Subsetting & Cleaning
+
 ```bash
 <PYTHON_EXE> scripts/01_ingest_clean.py \
   --counts <run_dir>/data/<GSE_ID>_raw_counts.tsv \
   --metadata <run_dir>/data/<GSE_ID>_metadata.csv \
+  [--filter-col <col> --keep-values "<val1,val2>" | --exclude-values "<val3>"] \
+  [--extract-col-from <src_col> --extract-col-name <new_col> --extract-regex "<pattern_with_group>"] \
   --min-count 10 --min-samples 2 --run-dir <run_dir>
 ```
-* **QC Gate:** Verify `qc_status == "PASS"` in `step1_1_metrics.json`; report any warnings explicitly.
-* **Post-Step:** Read `step1_1_metrics.json`, write `step1_1_summary.md`, and refresh `pipeline_report.html`.
 
-### Step 1.2: Exploratory QC (PCA & Sample Correlation)
+* **Capabilities & Integrity Checks:** Native multi-group subsetting (`--filter-col` + `--keep-values` / `--exclude-values` logged as `samples_before_subsetting`, `samples_after_subsetting`, `excluded_groups`) and regex covariate extraction (e.g., paired `patient_id` from sample titles) without ad-hoc scripts. Auto-detects `gene_id_format` (`entrez_id`, `ensembl_id`, `gene_symbol`, or `mixed`), enforces strict integer-count, NaN, duplicate-gene, and library-size checks, and exports 300 DPI `.png` + editable `.svg` figures.
+* **QC Gate & Post-Step:** Verify `qc_status == "PASS"` in `step1_1_metrics.json`, confirm 3-section `step1_1_summary.md` matches `step1_1_metrics.json`, and refresh `pipeline_report.html` via `scripts/report_builder.py`.
+
+### Step 1.2: Exploratory QC (PCA & Within-Group Outlier Detection)
+
 ```bash
 <PYTHON_EXE> scripts/02_exploratory_qc.py \
-  --run-dir <run_dir> --group-col <condition_col> --shape-col <optional_batch_col>
+  --run-dir <run_dir> --group-col <condition_col> [--shape-col <optional_batch_col>] \
+  [--z-thresh -3.5] [--min-corr-drop 0.03] [--min-within-r 0.80]
 ```
-* **Scientific Standard:** log2(CPM + 1), PCA on top 500 variable genes (Love et al., 2014), Pearson correlation heatmap, MAD Robust Z-Score (Z < -3.5; Iglewicz & Hoaglin, 1993) outlier detection.
-* **QC Gate:** If `qc_status == "WARN"`, report flagged outlier sample IDs and ask the user before proceeding.
-* **Post-Step:** Read `step1_2_metrics.json`, write `step1_2_summary.md`, and refresh `pipeline_report.html`.
 
-### Step 1.3: Differential Expression Analysis (`PyDESeq2`)
+* **Scientific Standard (Within-Group Statistical QC):** Computes `log2(CPM + 1)`, PCA on top 500 variable genes (Love et al., 2014), and pairwise Pearson correlation. To prevent strong biological case-vs-control separation along PC1 from triggering false technical outlier alarms, MAD Robust Z-Score (`Z < -3.5` with replicate correlation drop `>= 0.03` or `r < 0.80`; Iglewicz & Hoaglin, 1993) is evaluated **within each biological group (`--group-col`)** (falling back to global only if a group has `< 3` samples). Records both `within_group_correlation_stats` and `global_correlation_stats` in `step1_2_metrics.json` and exports 300 DPI `.png` + editable `.svg` PCA and correlation plots.
+* **QC Gate & Post-Step:** Base `qc_status` (`PASS` vs `WARN`) strictly on **within-group** outliers. If `qc_status == "WARN"`, report the flagged within-group sample IDs and ask the user whether to retain or exclude them before Step 1.3. Confirm `step1_2_summary.md` and refresh `pipeline_report.html`.
+
+### Step 1.3: Differential Expression Analysis (`PyDESeq2`) & Dynamic Gene Symbol Mapping
+
 ```bash
 <PYTHON_EXE> scripts/03_differential_expression.py \
   --run-dir <run_dir> --condition-col <condition_col> \
-  --case <case_group> --control <control_group> \
-  --batch-col <optional_batch_col> --padj 0.05 --lfc 1.0
+  --case "<case_group>" --control "<control_group>" \
+  [--batch-col <optional_paired_or_batch_col>] [--taxon-id <auto_from_step0_0>] \
+  --padj 0.05 --lfc 1.0
 ```
-* **Scientific Standard:** NB-GLM with Empirical Bayes dispersion shrinkage, Wald test, BH-FDR (Love et al., 2014; Muzellec et al., 2023). Include `--batch-col` whenever Step 1.2 PCA shows donor/batch separation.
-* **Post-Step:** Read `step1_3_metrics.json`, write `step1_3_summary.md`, and refresh `pipeline_report.html`.
+
+* **Scientific Standard & Dynamic Symbol Resolution:** NB-GLM with Empirical Bayes dispersion shrinkage, Wald test, and BH-FDR (Love et al., 2014; Muzellec et al., 2023), with collision-safe design-formula sanitization for column names and factor levels containing spaces or hyphens. Auto-detects numeric Entrez `GeneID`s or `Ensembl` IDs (stripping `.version` suffixes) and deterministically maps them to official species `gene_symbol`s via **MyGene.info v3 Batch POST API** (cached in `<run_dir>/cache/step1_3_mygene_symbols.json`, zero fabrication: unmapped non-coding/retired IDs retain their original ID cleanly with `symbol_mapping_rate_percent` logged). Labels top upregulated/downregulated genes on 300 DPI `.png` + `.svg` Volcano and MA plots strictly with human-readable `gene_symbol`s, and stores structured `top_5_upregulated` and `top_5_downregulated` records (`gene_id`, `gene_symbol`, `log2FoldChange`, `padj`, `baseMean`) in `step1_3_metrics.json`.
+* **Post-Step:** Inspect `step1_3_metrics.json`, verify 3-section `step1_3_summary.md`, and refresh `pipeline_report.html` via `scripts/report_builder.py`.
 
 ### Step 1.4: Target Annotation, Surfaceome Prioritization & FASTA Export
+
 ```bash
 <PYTHON_EXE> scripts/04_target_prioritization.py \
-  --run-dir <run_dir> --direction up --target-mode surfaceome --taxon-id 9606 --max-fasta 20
+  --run-dir <run_dir> --direction up --target-mode surfaceome \
+  [--target-class all|membrane_only|secreted_only] [--taxon-id <auto_from_step0_0>]
 ```
-* **Scientific Standard:** Maps DEGs to Reviewed (Swiss-Prot) canonical proteins via official UniProtKB REST API; classifies Cell Membrane / Secreted / Extracellular targets and transmembrane topology; exports `<run_dir>/tables/step1_4_target_proteins.fasta` for Stage 2 handoff. (Use `--target-mode all` for general non-vaccine RNA-seq annotation.)
-* **Post-Step:** Read `step1_4_metrics.json`, write `step1_4_summary.md`, and refresh `pipeline_report.html`.
 
-### Step 1.5: Functional & Pathway Enrichment (GO, KEGG & Reactome)
+* **API & Scientific Standard:** Auto-detects `gene_symbol`, Entrez `GeneID`, or `Ensembl` IDs from `step1_3_significant_degs.csv` (with secondary `Gene_Name` fallback) and maps DEGs to Reviewed (Swiss-Prot) canonical proteins via official **UniProtKB REST API** (`rest.uniprot.org`). Separately quantifies and reports structured `top_5_cell_membrane_targets` and `top_5_secreted_targets` (plus `top_5_prioritized_targets`) in `step1_4_metrics.json`. Supports `--target-class membrane_only` (strict transmembrane/GPI-anchored cell-surface targets), `secreted_only`, or `all` (default). Exports all qualifying FASTA sequences to `<run_dir>/tables/step1_4_target_proteins.fasta` and 300 DPI `.png` + `.svg` localization figures.
+* **Post-Step:** Inspect `step1_4_metrics.json`, verify 3-section `step1_4_summary.md`, and refresh `pipeline_report.html` via `scripts/report_builder.py`.
+
+### Step 1.5: Functional & Pathway Enrichment (Expressed-Gene Background ORA)
+
 ```bash
 <PYTHON_EXE> scripts/05_pathway_enrichment.py \
-  --run-dir <run_dir> --direction up --organism hsapiens --padj 0.05 --correction fdr
+  --run-dir <run_dir> --direction up [--organism <auto_from_step0_0>] \
+  [--background-mode auto|custom|annotated] [--background-file <auto:step1_3_deseq2_all_genes.csv>] \
+  [--max-go-term-size 2000] --padj 0.05 --correction fdr
 ```
-* **Scientific Standard:** Over-Representation Analysis (Fisher's Exact / Hypergeometric test with BH-FDR) across GO:BP, GO:MF, GO:CC, KEGG, and Reactome via official g:Profiler REST API (Kolberg et al., 2023). Exports full enrichment tables with exact overlapping genes and 300 DPI bubble/dot plots.
-* **Post-Step:** Read `step1_5_metrics.json`, write `step1_5_summary.md`, and refresh `pipeline_report.html`.
+
+* **API & Statistical Standard:** Over-Representation Analysis (Fisher's Exact / Hypergeometric test with BH-FDR) across GO:BP, GO:MF, GO:CC, KEGG, and Reactome via official **g:Profiler REST API** (`biit.cs.ut.ee/gprofiler/api/gost/profile/`, Kolberg et al., 2023). Reads mapped `gene_symbol`s directly from `step1_3_significant_degs.csv` (logging `input_degs_count`, `unique_valid_query_genes`, and `unmapped_or_dropped_count`) and uses the **tissue-expressed tested gene universe** (`tables/step1_3_deseq2_all_genes.csv`, `domain_scope="custom_annotated"`) by default to eliminate whole-genome tissue bias. Retains all significant terms in `step1_5_enrichment_all.csv` while filtering ultra-generic parent GO terms (`term_size > --max-go-term-size`, default `2000`) from dotplots and `top_5_go_bp` so specific biological mechanisms are highlighted. Exports 300 DPI `.png` + `.svg` dotplots.
+* **Post-Step:** Inspect `step1_5_metrics.json`, verify 3-section `step1_5_summary.md`, and refresh `pipeline_report.html` via `scripts/report_builder.py`.
+* **Stage 1 Literature Grounding Sync (Auto-Wired + Standalone Refresh):** Steps `0.0`–`1.5` automatically attach verified dataset/method/target `PMIDs` via `scripts/literature_grounding.py`; to refresh or backfill Stage 1 citations across an existing run without re-downloading GEO matrices, run `<PYTHON_EXE> scripts/literature_grounding.py --run-dir <run_dir> --stage stage1` (or `--stage all`) followed by `<PYTHON_EXE> scripts/report_builder.py --run-dir <run_dir>`.
 
 ---
 
-## Stage 2: Reverse Vaccinology & Multi-Epitope Subunit Vaccine (MESV) Design (NEXT)
-* **Direct Entry Input:** User-supplied protein FASTA/UniProt IDs OR `<run_dir>/tables/step1_4_target_proteins.fasta` from Stage 1.
+## Stage 2: Human Host-Target / Senolytic MESV Design
+
+* **Direct Entry Input:** User-supplied protein FASTA / UniProt IDs (Mode B) OR `<run_dir>/tables/step1_4_target_proteins.fasta` from Stage 1 (Mode C).
+* **Dedicated Dashboard:** Every Stage 2 step MUST refresh `<run_dir>/reports/stage2_mesv_report.html` via `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>` (never `report_builder.py`). Both dashboards render **Verified Literature Citations** boxes from `literature_citations` populated by `scripts/literature_grounding.py`.
+
+### Step 2.1a: Sequence QC, UniProt Topology & Extracellular Ectodomain Extraction
+
+* **Mode C (From Stage 1):**
+
+```bash
+<PYTHON_EXE> scripts/06_ectodomain_extraction.py --run-dir <run_dir>
+
+```
+
+* **Mode B (Direct UniProt IDs or Custom FASTA):**
+
+```bash
+<PYTHON_EXE> scripts/06_ectodomain_extraction.py --uniprot-ids <ID1,ID2,...> --run-dir <run_dir>
+
+```
+
+* **Optional Flags:** `--fasta <path>`, `--min-ectodomain-len 20`, `--include-secreted`, `--allow-unverified-topology`.
+* **API & Scientific Standard:** Performs strict sequence QC (deduplication, length >= 30 aa, non-standard AA <= 5%), queries official **UniProtKB REST API** (`rest.uniprot.org/uniprotkb/{accession}.json`) for exact `Signal`, `Propeptide`, `Transmembrane`, `Topological domain (Extracellular)`, and `N-linked Glycosylation` coordinates, extracts exposed extracellular ectodomains/loops (`>= 20 aa`), and flags heavily glycosylated domains (`> 5 sites / 100 aa`). Never fabricates missing UniProt topology coordinates.
+* **QC Gate & Post-Step:** Inspect `metrics/step2_1a_metrics.json` (proceed to Step 2.1b only if `ectodomains_extracted >= 1`), write `metrics/step2_1a_summary.md` strictly from `step2_1a_metrics.json`, and refresh the **Stage 2 Dashboard** via `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
+
+### Step 2.1b: Healthy Vital-Tissue & Blood/Immune-Cell Safety Audit
+
+```bash
+<PYTHON_EXE> scripts/07_vital_tissue_safety.py --run-dir <run_dir>
+
+```
+
+* **Optional Flags:** `--ectodomains-csv <path>`, `--ectodomains-fasta <path>`, `--max-vital-ntpm 15.0`, `--caution-vital-ntpm 50.0`, `--allow-caution`, `--exclude-high-immune`.
+* **API & Scientific Standard:** Live-fetches and caches the official **Human Protein Atlas + GTEx Consensus Tissue TSV** (`rna_tissue_consensus.tsv.zip`) and **HPA Blood/Immune-Cell TSV** (`rna_immune_cell.tsv.zip`) in `<run_dir>/data/`. Evaluates exact baseline `nTPM` across 6 life-critical organs (`heart muscle`, `cerebral cortex`, `liver`, `kidney`, `lung`, `bone marrow`), stratifies healthy blood/immune-cell expression, and records direct HPA Tissue IHC & Immune Atlas links. Never fabricates `0.0` for missing genes (`UNVERIFIED` targets are excluded by default).
+* **QC Gate & Post-Step:** Inspect `metrics/step2_1b_metrics.json` (proceed to Step 2.1c only if `safe_targets_passed >= 1`, exported to `tables/step2_1b_safe_ectodomains.fasta`), write `metrics/step2_1b_summary.md` strictly from `step2_1b_metrics.json`, and refresh the **Stage 2 Dashboard** via `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
+
+### Step 2.1c: Parent Ectodomain Antigenicity, Allergenicity & Toxicity Screening (2-Option Hybrid Protocol)
+
+* **MANDATORY Pre-Step Choice (Unless User Already Specified):** Before executing Step 2.1c, clearly inform the user which tools the automated script uses and ask whether they want to:
+1. **Option 1 — Automated Local Pipeline (Default):** Runs deterministic peer-reviewed local engines:
+* **Antigenicity:** Kolaskar & Tongaonkar (1990) IEDB antigenic propensity (`>= 1.0`).
+* **Allergenicity:** AlgPred 2.0 Model 1 RF (1st priority) with automatic FAO/WHO & Codex Alimentarius fallback against live-cached **UniProtKB Reviewed Allergens** (`KW-0020`).
+* **Toxicity:** Sequence-identity screening against live-cached **UniProtKB Reviewed Toxins** (`keyword:KW-0800 AND reviewed:true`).
+
+
+2. **Option 2 — Researcher-Assisted External Web Servers:** Exports `tables/step2_1c_external_template.csv` and provides `tables/step2_1b_safe_ectodomains.fasta` + official free batch server URLs (**ANTIGENpro**, **AlgPred 2.0** / **AllerCatPro 2.0**, **ToxinPred 2.0**) so the user can run external tools (or approve batch submission) and return the filled CSV for deterministic ingestion and filtering.
+
+
+* **Option 1 Command (Automated Local):**
+
+```bash
+<PYTHON_EXE> scripts/08_antigen_screening.py --run-dir <run_dir>
+
+```
+
+* **Option 2 Commands (External Web Servers):**
+
+```bash
+# 2a. Export template & print official server URLs
+<PYTHON_EXE> scripts/08_antigen_screening.py --run-dir <run_dir> --export-template
+# 2b. After user fills the CSV, ingest exact scores deterministically
+<PYTHON_EXE> scripts/08_antigen_screening.py --run-dir <run_dir> --external-scores-csv <run_dir>/tables/step2_1c_external_template.csv [--fill-missing-local] [--external-warning "<msg>"]
+
+```
+
+* **Optional Flags:** `--safety-csv <path>`, `--safe-fasta <path>`, `--export-template`, `--external-scores-csv <path>` (alias: `--external-scores`), `--fill-missing-local`, `--external-warning "<msg>"` (repeatable; records external server HTTP/timeout warnings in `metrics/step2_1c_metrics.json`), `--kt-threshold 1.0`, `--algpred-threshold 0.3`, `--vaxijen-threshold 0.4`.
+* **External Server Matrix & Mandatory User-Confirmation Gate (Applies to Steps `2.1c`, `2.2b` top pre-shortlist, and `2.4` all 3 constructs):**
+  VaxiJen and AllerTOP are excluded as primary batch servers due to their ~10-request limit and Pro account requirement for bulk jobs. Instead, standardize on these 100% free, unlimited, batch-capable peer-reviewed alternatives:
+  - **Property 1 (Antigenicity):** **ANTIGENpro** (SCRATCH, UC Irvine: `https://scratch.proteomics.ics.uci.edu/`) for full-length proteins & constructs (`2.1c` & `2.4`), and **IEDB Next-Gen API** (`https://api-nextgen-tools.iedb.org/api/v1/pipeline`) for peptide scoring (`2.2b`).
+  - **Property 2 (Allergenicity):** **AlgPred 2.0** (`https://webs.iiitd.edu.in/raghava/algpred2/batch.html` or official Python CLI `algpred2`) and **AllerCatPro 2.0** (`https://allercatpro.bii.a-star.edu.sg/`, free batch up to 50 sequences).
+  - **Property 3 (Toxicity):** **ToxinPred 2.0** (`https://webs.iiitd.edu.in/raghava/toxinpred2/` or official Python CLI `toxinpred2`) for full-length proteins & constructs (`2.1c` & `2.4`), and **ToxinPred 3.0** (`https://webs.iiitd.edu.in/raghava/toxinpred3/` or official Python CLI `toxinpred3`) for short peptides (`2.2b`).
+  - **Submission Transport, Consent & Fallback Rule:** Prefer **Python CLI / direct HTTP batch submission** over raw browser DOM scraping to avoid rate limits and UI timeouts, while **ALWAYS requiring user confirmation before submitting sequences externally**. If any remote server is unreachable, times out, or rejects batch input, fall back transparently to the local deterministic engines and record an explicit warning in `metrics/step*_metrics.json["warnings"]` (via `--external-warning` where supported) and `step*_summary.md`.
+* **Scientific Standard:** Screens parent ectodomains for antigenicity, allergenicity, and toxicity. Physicochemical profiling (`ProtParam`) is intentionally **not** applied to parent ectodomains and is reserved for the final assembled MESV construct (Step 2.3).
+* **QC Gate & Post-Step:** Inspect `metrics/step2_1c_metrics.json` (proceed only if `screened_antigens_passed >= 1`, exported to `tables/step2_1c_screened_antigens.fasta`), write `metrics/step2_1c_summary.md` strictly from `step2_1c_metrics.json`, and refresh the **Stage 2 Dashboard** via `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
+
+### Step 2.1d: UniProtKB & Europe PMC Literature Evidence Curation (`08b_target_evidence_curation.py`)
+
+* **When to Run & User Approval Gate:** Whenever many targets pass Step 2.1c (e.g., `>= 15` antigens), run `08b_target_evidence_curation.py` to fetch curated **UniProtKB** (`Function`, `Subcellular location`, `Disease`, `Tissue specificity`, therapeutic cross-references) and **Europe PMC / PubMed** peer-reviewed literature (`hitCount`, `PMIDs`, titles, journals, years) for each passing target. Read the generated dossier, recommend the **Top-N Tier 1 / Tier 2** priority targets, and **ask the user for approval** (whether to advance `--top-n` curated targets from `sequences/step2_1d_curated_priority_targets.fasta` or `--keep-all` passing targets from `2.1c`) before executing Step 2.2a (`09_epitope_prediction.py`).
+* **Command:**
+  ```bash
+  <PYTHON_EXE> scripts/08b_target_evidence_curation.py --run-dir <run_dir> --disease-context '"colorectal cancer" OR "senescence"' --top-n 15
+  ```
+* **CLI Flags:** `--input-csv <path>`, `--input-fasta <path>`, `--disease-context <query>`, `--top-n 15`, `--keep-all`, `--max-papers 5`, `--workers 4`, `--timeout 30`.
+* **Outputs:** `tables/step2_1d_target_evidence_curation.csv`, `sequences/step2_1d_curated_priority_targets.fasta`, `metrics/step2_1d_metrics.json`, `metrics/step2_1d_summary.md`.
+* **QC Gate & Post-Step:** Inspect `metrics/step2_1d_metrics.json`, obtain user approval on the curated target list, and refresh the **Stage 2 Dashboard** via `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
+
+### Step 2.2a: MHC-I, MHC-II & Linear B-Cell Epitope Prediction & Per-Protein Yield Breakdown
+
+* **Default combined run from Step 2.1c:**
+
+```bash
+<PYTHON_EXE> scripts/09_epitope_prediction.py \
+  --input-fasta <run_dir>/tables/step2_1c_screened_antigens.fasta \
+  --output-dir <run_dir>
+
+```
+
+* **Protein-source routing:** Pass `--input-fasta <run_dir>/tables/step2_1c_screened_antigens.fasta` for standard Stage 2 progression, or pass a researcher-provided custom protein FASTA path directly for Mode B direct Step 2.2a entry.
+* **Host & HLA reference panel routing:** `--mhc-i-alleles` and `--mhc-ii-alleles` accept either a comma-separated list of official allele names or a file path containing alleles. For human hosts without a researcher-specified allele set, the script uses the **27-allele IEDB global reference panels** (global population coverage: >97% for MHC-I and >99% for MHC-II). For population-specific studies or non-human hosts, require the researcher to supply valid IEDB-supported host alleles; never infer host alleles from the antigen's source organism.
+* **CLI Flags (`09_epitope_prediction.py`):**
+* `--input-fasta <path>` (required; input FASTA from Step 2.1c or custom FASTA)
+* `--output-dir <run_dir>` (required; active run directory)
+* `--mhc-i-alleles <list_or_path>` (default: 27-allele IEDB MHC-I global reference panel)
+* `--mhc-ii-alleles <list_or_path>` (default: 27-allele IEDB MHC-II global reference panel)
+* `--mhc-i-lengths 9-9` (MHC-I peptide length or range, default: `9-9`)
+* `--mhc-ii-lengths 15-15` (MHC-II peptide length or range, default: `15-15`)
+* `--mhc-ii-shift 1` (contiguous 1-aa sliding window step size for MHC-II so no binding cores are missed; default: `1`)
+* `--mhc-i-predictor netmhcpan_el` (default: `netmhcpan_el`)
+* `--mhc-ii-predictor netmhciipan_el` (default: `netmhciipan_el`)
+* `--mhc-i-max-percentile-rank 1.0` (maximum percentile rank threshold for MHC-I binders; default: `1.0`)
+* `--mhc-ii-max-percentile-rank 10.0` (maximum percentile rank threshold for MHC-II binders; default: `10.0`)
+* `--bcell-lengths 8-20` (candidate linear B-cell peptide length range sliced from positive BepiPred-3.0 islands; default: `8-20`)
+* `--bcell-window-size 9` (smoothing window size for BepiPred-3.0 API call; default: `9`)
+* `--bcell-min-score <float>` (optional explicit minimum BepiPred-3.0 score cutoff; default: uses BepiPred-3.0 API threshold ~`0.1512`)
+* `--bcell-max-per-protein 10` (maximum non-overlapping linear B-cell epitopes retained per antigen; default: `10`)
+* `--workers 4` (concurrent protein API jobs; default: `4`)
+* `--max-wait-seconds 2400` (maximum polling wait time per IEDB job in seconds; default: `2400`)
+* `--timeout 180` (HTTP request timeout in seconds for IEDB Next-Gen API calls; default: `180`)
+* `--no-cache` (ignore cached per-protein checkpoints in `cache/step2_2a/` and re-query IEDB from scratch)
+* `--skip-preflight` (skip the built-in 20-aa dummy sequence preflight canary check)
+* `--refresh-metadata-only` (update `step2_2a_metrics.json`, `step2_2a_summary.md`, and figure captions from existing `step2_2a_*.csv` files without calling remote APIs; `--input-fasta` is optional when set)
+
+
+* **Official IEDB Next-Gen API Schemas & Preflight Canary:**
+* **Endpoint:** `POST [https://api-nextgen-tools.iedb.org/api/v1/pipeline](https://api-nextgen-tools.iedb.org/api/v1/pipeline)` and `GET [https://api-nextgen-tools.iedb.org/api/v1/results/](https://api-nextgen-tools.iedb.org/api/v1/results/){result_id}`.
+* **Built-in Canary Verification:** Runs a 20-aa dummy sequence (`>canary_preflight\nACDEFGHIKLMNPQRSTVWY`) across `mhci`, `mhcii`, and `bcell_sequence` before submitting full datasets to verify endpoint acceptance and column resolution.
+* **MHC-I (`tool_group="mhci"`):** **NetMHCpan-4.1 EL** (`netmhcpan_el`, `<= 1.0%` percentile rank).
+* **MHC-II (`tool_group="mhcii"`):** **NetMHCIIpan-4.1/4.3 EL** (`netmhciipan_el`, `<= 10.0%` percentile rank, `peptide_shift=1` full 1-aa sliding scan).
+* **Linear B-Cell (`tool_group="bcell_sequence"`):** **BepiPred-3.0** (`type="ml_based"`, `method="bepipred-3.0"`, `pred="vt_pred"`, `window_size=9`, `add_seq_len=False`), mapping official response columns `bepipred_score` -> `score`, `bepipred_assignment` -> `assignment`, and `bepipred3_score` -> `mean_score`. Retains unmodified continuous regions in `step2_2a_bcell_regions.csv` and extracts non-overlapping `8–20` aa candidate peptides strictly enforcing `mean_score >= api_threshold` (`~0.1512`).
+
+
+* **Full Unique Epitope Handoff (No Artificial Top-N Cap at Step 2.2a):** Deduplicates all cutoff-passing epitopes into unique sequences (`step2_2a_unique_epitopes.csv` and `step2_2a_unique_epitopes.fasta`) and computes per-protein raw and unique yields across MHC-I, MHC-II, and Linear B-cell (`step2_2a_per_protein_summary.csv`) so Step 2.2b screens the complete unique epitope set without premature Top-N truncation.
+* **Outputs:**
+* `tables/step2_2a_per_protein_summary.csv` (exact raw and unique counts per parent protein across MHC-I, MHC-II, and Linear B-cell)
+* `tables/step2_2a_unique_epitopes.csv` (all unique deduplicated epitopes with parent IDs, positions, bound alleles, and binding metrics)
+* `tables/step2_2a_predictions_raw.csv` (all raw cutoff-passing allele-epitope hit rows)
+* `tables/step2_2a_bcell_regions.csv` (unmodified IEDB BepiPred-3.0 continuous regions for provenance)
+* `sequences/step2_2a_unique_epitopes.fasta` (all unique epitopes FASTA)
+* `figures/step2_2a_epitope_summary.png` (300 DPI two-panel summary of unique vs. raw yields and Top 5 MHC-I + Top 5 MHC-II promiscuity)
+* `metrics/step2_2a_metrics.json` (deterministic counts, parameters, and `status`/`qc_status` fields)
+* `metrics/step2_2a_summary.md` (auto-generated Markdown summary with per-protein table synced with `step2_2a_metrics.json`)
+
+
+* **QC Gate & Post-Step:** Inspect `metrics/step2_2a_metrics.json` and proceed to Step 2.2b only if `status == "PASS"` (`qc_status == "PASS"`) and `counts.total_unique_epitopes >= 1`. Never fabricate synthetic scores on API timeouts or empty candidate sets (`status == "WARN"`). Refresh the **Stage 2 Dashboard** via `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
+* **References:** [IEDB Next-Gen Tools Usage & Human Reference Panels](https://nextgen-tools.iedb.org/docs/usage/), [IEDB MHC-I Tools](https://nextgen-tools.iedb.org/docs/tools/tcell/), [IEDB MHC-II Tools](https://nextgen-tools.iedb.org/docs/tools/tcell_ii/), [IEDB B-Cell Sequence Tools](https://nextgen-tools.iedb.org/docs/tools/bcell_sequence/), and [IEDB Percentile Rank Cutoffs](https://discuss.iedb.org/t/selecting-thresholds-cut-offs-for-mhc-class-i-and-ii-binding-predictions/182).
+
+### Step 2.2b: Sequential 4-Gate Epitope Screening, Human Off-Target Mimicry & Antigenicity-First Ranking
+
+* **Dynamic Input & FASTA Routing:** Step 2.2b requires `<run_dir>/tables/step2_2a_unique_epitopes.csv` (or a user-provided `--unique-csv <path>`). If the user supplies a raw protein FASTA file for a run/dataset and no matching `step2_2a_unique_epitopes.csv` exists yet, run Step 2.2a (`09_epitope_prediction.py`) on that FASTA first so unique epitopes are generated authentically before running Step 2.2b.
+* **MANDATORY Pre-Step Option Choice (Unless User Already Specified):** Before executing Step 2.2b, clearly inform the user of the default local engines, the 4-gate order (`Gate 1: Allergenicity -> Gate 2: Toxicity -> Gate 3: Human Off-Target Mimicry [parent-excluded] -> Gate 4: Antigenicity`), the `9-aa` human proteome match seed length (and why `9-aa` is used as the default patch size vs. longer/shorter exact matches), and the default ranking weights (`0.50` Antigenicity + `0.25` Class Support + `0.15` Binding Quality + `0.10` Parent Breadth), and ask whether they want to:
+1. **Option 1 — Automated Local Pipeline (Default):** Runs deterministic local engines on all unique epitopes from `tables/step2_2a_unique_epitopes.csv`:
+* **Gate 1 (Allergenicity):** FAO/WHO exact 6-mer allergen motif screening against live-cached **UniProtKB Reviewed Allergens** (`keyword:KW-0020 AND reviewed:true`).
+* **Gate 2 (Toxicity):** Exact 6-mer screening against live-cached **UniProtKB Reviewed Toxins** (`keyword:KW-0800 AND reviewed:true`).
+* **Gate 3 (Human Off-Target Mimicry):** Exact `9-aa` contiguous match screening against live-cached **UniProtKB Human Reviewed Swiss-Prot Proteome** (`taxonomy_id:9606 AND reviewed:true`), **strictly excluding each epitope's own parent accession(s)** (`parent_ids`).
+* **Gate 4 (Antigenicity & Ranking):** **Kolaskar & Tongaonkar (1990)** antigenic propensity (`--kt-threshold 1.0` default) on candidates passing Gates 1–3, followed by composite ranking of 4/4-gate passed epitopes.
+
+
+2. **Option 2 — Researcher-Assisted External Servers (`.csv` Ingestion) + Automatic Local Human Off-Target Mimicry:**
+* **Pause & Await Researcher CSV:** When the researcher chooses Option 2 to provide Gate 1, Gate 2, and/or Gate 4 results from external tools/servers (such as **IEDB Next-Gen API**, **AlgPred 2.0**, **AllerCatPro 2.0**, or **ToxinPred 3.0**), the agent MUST **stop/pause before final screening**, export `<run_dir>/tables/step2_2b_external_template.csv` + `<run_dir>/sequences/step2_2b_for_external_servers.fasta` if needed, clearly state the required `.csv` format and exact column names below, and wait for the researcher to provide the filled `.csv` file—**never** fabricating scores or guessing missing results.
+* **Required `.csv` Format & Exact Column Names for Researcher Submission:**
+* File must be a **`.csv`** file containing `epitope` (or `peptide`) for each screened sequence.
+* **Gate 1 (Allergenicity):** `allergenicity_status` (`PASS` / `FAIL` or `Non-Allergen` / `Allergen`) and/or `allergenicity_score` (numeric, e.g., AlgPred 2.0).
+* **Gate 2 (Toxicity):** `toxicity_status` (`PASS` / `FAIL` or `Non-Toxin` / `Toxin`) and/or `toxicity_score` (numeric, e.g., ToxinPred 3.0).
+* **Gate 4 (Antigenicity):** `antigenicity_score` (numeric, e.g., IEDB Next-Gen API or external antigenicity score) and/or `antigenicity_status` (`PASS` / `FAIL`).
+* Optional method columns: `allergenicity_method`, `toxicity_method`, `antigenicity_method`.
+
+
+* **Resume After CSV Is Provided:** Once the researcher provides the `.csv` file, the agent runs `10_epitope_screening.py --external-scores-csv <path>` (alias: `--external-scores`; adding `--fill-missing-local` only if the user asks to fill blank cells locally), automatically runs **Gate 3 (Human Off-Target Mimicry, parent-excluded)** locally, applies the 4-gate filter and ranking, writes all outputs, and refreshes `stage2_mesv_report.html`.
+
+
+
+
+* **Human Off-Target Patch Length Guidance (`9-aa` Default vs. Longer/Shorter Matches):**
+* Gate 3 currently checks for exact `9-aa` contiguous matches across reviewed human proteins (`9606`), excluding each epitope's own parent protein(s).
+* For a `9-mer` CTL epitope, a `9-aa` match tests full-peptide identity against off-target human proteins; for longer `15-mer` MHC-II or `8–20 aa` linear B-cell peptides, it tests whether any `9-aa` core segment matches an off-target human protein.
+* Longer exact matches (e.g., `10–12 aa` or full peptide) are less sensitive and only catch longer exact stretches (not applicable to `9-mer` epitopes), whereas shorter exact matches (e.g., `6–7 aa`) are more sensitive and can reject more peptides due to common short motifs in human proteins.
+
+
+* **Option 1 Command (Automated Local):**
+
+```bash
+<PYTHON_EXE> scripts/10_epitope_screening.py --run-dir <run_dir>
+
+```
+
+* **Option 2 Commands (External Web Servers / Hybrid Ingestion):**
+
+```bash
+# 2a. Export template & FASTA for external servers
+<PYTHON_EXE> scripts/10_epitope_screening.py --run-dir <run_dir> --export-template
+# 2b. Ingest researcher-provided CSV (Gate 3 Human Off-Target Mimicry runs automatically)
+<PYTHON_EXE> scripts/10_epitope_screening.py --run-dir <run_dir> --external-scores-csv <path_to_user_csv> [--fill-missing-local]
+
+```
+
+* **Configurable Ranking Weights & Optional Flags (`10_epitope_screening.py`):**
+* `--w-antigenicity 0.50` (primary weight on normalized antigenicity score; default: `0.50`)
+* `--w-class-support 0.25` (weight on normalized HLA allele promiscuity or BepiPred-3.0 score; default: `0.25`)
+* `--w-binding-quality 0.15` (weight on percentile rank / binding strength; default: `0.15`)
+* `--w-parent-breadth 0.10` (weight on cross-protein parent breadth; default: `0.10`)
+* `--unique-csv <path>` (optional override for unique epitopes CSV)
+* `--parent-id <acc_or_gene>` (optional single-parent filter)
+* `--external-scores-csv <path>` (alias: `--external-scores`; researcher-filled external scores CSV), `--fill-missing-local`
+* `--kt-threshold 1.0`, `--vaxijen-threshold 0.4`, `--algpred-threshold 0.3`, `--refresh-databases`, `--timeout 240`
+
+
+* **Scientific Standard & Manual Auditability:**
+* Hard safety gates (Allergenicity, Toxicity, Parent-Excluded Human Off-Target Mimicry) filter out unsafe peptides before final ranking; composite weights are a configurable pipeline ranking heuristic and are **not** claimed as a universal wet-lab formula.
+* All individual scores, match accessions, gate statuses, exact executed method labels, and `failed_gate` labels for every input unique epitope are saved in `tables/step2_2b_epitope_screening_raw.csv` so the researcher can manually verify every row; `tables/step2_2b_epitope_screening_passed.csv` contains only candidates passing all 4 gates, and `tables/step2_2b_screening_waterfall.csv` reports the per-protein x per-class attrition waterfall.
+
+
+* **Outputs:**
+* `tables/step2_2b_screening_waterfall.csv` (per-protein x per-class sequential 4-gate attrition counts)
+* `tables/step2_2b_epitope_screening_passed.csv` (all safe & antigenic epitopes ranked per class)
+* `tables/step2_2b_epitope_screening_raw.csv` (complete audit table of all input unique epitopes with every score/flag)
+* `sequences/step2_2b_screened_epitopes.fasta` (FASTA of all passed epitopes)
+* `figures/step2_2b_epitope_screening.png` (300 DPI two-panel waterfall & top candidate chart)
+* `metrics/step2_2b_metrics.json` & `metrics/step2_2b_summary.md`
+
+
+* **QC Gate & Post-Step:** Inspect `metrics/step2_2b_metrics.json`, verify `status == "PASS"` (`qc_status == "PASS"`) and `counts.final_passed_total >= 1` before proceeding to downstream selection/construct steps, ensure `step2_2b_summary.md` matches `step2_2b_metrics.json`, and refresh the **Stage 2 Dashboard** via `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
+
+### Step 2.2c: Final Vaccine Epitope Shortlisting, Adaptive Antigen Balance & Master Table
+
+* **Input Dependency:** Reads Step 2.2b's 4/4-gate safe & antigenic candidates from `<run_dir>/tables/step2_2b_epitope_screening_passed.csv` (and `<run_dir>/tables/step2_2b_epitope_screening_raw.csv` for audit verification). Never shortlist epitopes that failed allergenicity, toxicity, parent-excluded human off-target mimicry, or antigenicity unless the user explicitly asks to inspect failed candidates separately (and never fabricate scores).
+* **MANDATORY Pre-Step Option Choice (Unless User Already Specified):** Before executing Step 2.2c, clearly inform the user of the two options and ask which approach they want to use:
+1. **Option 1 — Automated Top-Ranked & Adaptive Antigen-Balanced Selection (Default):** Selects top-priority non-overlapping candidates from the Step 2.2b passed pool using class budgets (`--target-ctl 10`, `--target-htl 10`, `--target-bcell 6` by default) and an adaptive per-protein cap (`max(1, ceil(class_target / N_qualifying_proteins))` unless `--max-per-protein-per-class` is set):
+* **Few proteins (e.g., 2–3):** Automatically allows multiple top non-overlapping epitopes per qualifying protein so the vaccine construct still has full, multi-epitope strength.
+* **Many proteins (e.g., 12–15):** Caps contributions per protein (`1` best epitope per class when `target <= N_qualifying_proteins`) so high-scoring epitopes are prioritized without a single large protein taking over the construct, and fills any remaining budget slots from the next best non-overlapping safe candidates.
+
+
+2. **Option 2 — Researcher-Selected Sequences / Custom Caps:** Allows the researcher to specify exact epitope sequences (`--selected-epitopes "SEQ1,SEQ2,..."` or `--selected-file <path>`) or custom class/per-protein limits. If the researcher chooses to supply custom sequences and hasn't provided them yet, pause and ask for the sequence list/file before running; verify every requested sequence against Step 2.2b screening results, and compile the Master Table and per-protein count summary.
+
+
+* **Option 1 Command (Automated Adaptive Antigen-Balanced Shortlisting):**
+
+```bash
+<PYTHON_EXE> scripts/11_epitope_shortlisting.py --run-dir <run_dir>
+
+```
+
+* **Option 2 Commands (Researcher-Selected Sequences or Custom Budgets):**
+
+```bash
+# Researcher-provided sequence list or .txt/.csv file
+<PYTHON_EXE> scripts/11_epitope_shortlisting.py --run-dir <run_dir> --selected-epitopes "SEQ1,SEQ2,..."
+<PYTHON_EXE> scripts/11_epitope_shortlisting.py --run-dir <run_dir> --selected-file <path_to_txt_or_csv>
+
+# Custom class targets or explicit per-protein cap
+<PYTHON_EXE> scripts/11_epitope_shortlisting.py --run-dir <run_dir> --target-ctl 8 --target-htl 8 --target-bcell 5 --max-per-protein-per-class 1
+
+```
+
+* **Optional Flags (`11_epitope_shortlisting.py`):**
+* `--passed-csv <path>` (optional override for Step 2.2b passed epitopes CSV)
+* `--target-ctl 10`, `--target-htl 10`, `--target-bcell 6` (default class selection targets for Option 1)
+* `--max-per-protein-per-class 0` (default `0` = adaptive `ceil(target / N_qualifying_proteins)`; set `> 0` for a fixed cap)
+* `--allow-overlap` (default `False` = skips overlapping sequences/coordinates on the same parent)
+* `--selected-epitopes <str>`, `--selected-file <path>` (Option 2 sequence inputs)
+* `--external-scores-csv <path>` (alias: `--external-scores`; optional CSV of external server verification scores to attach to the Step 2.2c Master Table)
+* `--external-warning "<msg>"` (repeatable; records transparent external server HTTP/timeout warnings in `metrics/step2_2c_metrics.json`)
+
+
+* **Scientific Standard & Per-Protein Traceability:**
+* Enforces non-overlapping selection by default so shifted/nested peptides from the same locus do not waste construct space.
+* Every selected epitope is traced to its source parent protein(s) (`primary_uniprot_accession`, `primary_gene_symbol`, `all_parent_ids`, `ectodomain_positions`), and `tables/step2_2c_protein_selection_summary.csv` reports how many epitopes were selected from each parent protein across `MHC-I`, `MHC-II`, and `Linear-B-cell` (`selected_mhc_i`, `selected_mhc_ii`, `selected_bcell`, `total_selected_epitopes`).
+
+
+* **Outputs:**
+* `tables/step2_2c_master_selected_epitopes.csv` (Master Selected Epitopes Table with sequence, class, parent accession/gene, ectodomain position, bound alleles, antigenicity, safety flags, and priority score)
+* `tables/step2_2c_protein_selection_summary.csv` (per-protein × per-class selected vs. available safe epitope breakdown)
+* `sequences/step2_2c_selected_vaccine_epitopes.fasta` (final selected epitopes FASTA for Step 2.2d & Step 2.3)
+* `figures/step2_2c_epitope_shortlisting.png` (300 DPI two-panel summary of per-protein class contribution and top selected candidates)
+* `metrics/step2_2c_metrics.json` & `metrics/step2_2c_summary.md`
+
+
+* **QC Gate & Post-Step:** Inspect `metrics/step2_2c_metrics.json`, verify `status == "PASS"` (`qc_status == "PASS"`) and `counts.total_selected_epitopes >= 1`, ensure `step2_2c_summary.md` matches `step2_2c_metrics.json`, and refresh the **Stage 2 Dashboard** via `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
+
+
+### Step 2.2d: Global & Regional HLA Population Coverage Analysis (Official IEDB API)
+
+- **Plain-Language Intent Triggers:** *"Calculate global/regional HLA population coverage"*, *"run population coverage analysis"*, *"check MHC-I and MHC-II world population coverage"*, or *"run IEDB population coverage on selected epitopes"* -> **Step 2.2d** (`scripts/12_population_coverage.py`).
+- **Input Dependency & Scientific Rule:** Reads final selected epitopes from `<run_dir>/tables/step2_2c_master_selected_epitopes.csv` (or `--master-csv <path>`). Uses **strictly MHC-I (CTL) and MHC-II (HTL) epitopes with their exact epitope-specific `bound_alleles`** (never substituting all 27 alleles blindly, and always excluding Linear B-cell epitopes).
+- **Official Server Execution (Automated Default — Zero Fabrication):** Queries the official **IEDB Next-Generation Population Coverage API** (`https://api-nextgen-tools.iedb.org/api/v1/pipeline`) after a lightweight 1-epitope canary preflight check. Submits the epitope/allele table using the `population_coverage` tool and retrieves the asynchronous result from `/api/v1/results/{result_id}`. Evaluates **World + 16 standard geographical regions** (or researcher-specified `--populations`) and records official results for **Class I**, **Class II**, and **Combined**: **Projected Population Coverage (%)**, **Average Hit**, and **PC90**. Never fabricate or approximate coverage numbers if the API is unreachable.
+
+- **Zero-Placeholder DNA Rule:** Step 2.8 never generates synthetic or placeholder DNA. It uses authentic full-length expression vector sequences cached in `<run_dir>/data/vectors/` or supplied via `--vector-file` / `--snapgene-file`, performs real sequence-level restriction digestion and orientation-verified directional ligation, and verifies 100% exact translation directly from the exported SnapGene-compatible `.gb` file.
+- **Command:**
+  ```bash
+  <PYTHON_EXE> scripts/12_population_coverage.py --run-dir <run_dir>
+  ```
+
+- **Optional Flags (`12_population_coverage.py`):**
+  - `--master-csv <path>` (override the Step 2.2c master selected-epitopes CSV)
+  - `--populations "World,South Asia,Europe,..."` (comma-separated IEDB populations; default: World + 16 geographical regions)
+  - `--timeout 120` (HTTP timeout in seconds for IEDB API calls)
+  - `--max-wait-seconds 1800` (maximum wait for the official IEDB result job)
+  - `--skip-preflight` (skip the 1-epitope canary check)
+  - `--refresh-local-only` (reuse existing `tables/step2_2d_population_coverage_summary.csv` on disk without querying remote IEDB APIs)
+
+- **Outputs:**
+  - `tables/step2_2d_population_coverage_summary.csv` (pivoted World + regional table with Class I, Class II, and Combined coverage, Average Hit, and PC90)
+  - `tables/step2_2d_population_coverage.csv` (full long-format IEDB results across all modes)
+  - `tables/step2_2d_iedb_input.tsv` (exact tab-delimited epitope and `bound_alleles` input sent to IEDB)
+  - `figures/step2_2d_population_coverage.png` (300 DPI regional coverage and Average Hit / PC90 chart; caption recorded in `figures/captions.json`)
+  - `metrics/step2_2d_metrics.json` and `metrics/step2_2d_summary.md`
+
+- **QC Gate & Post-Step:** Inspect `metrics/step2_2d_metrics.json`, verify `status == "PASS"` (`qc_status == "PASS"`) and `world_coverage.combined_coverage_pct > 0`, confirm `step2_2d_summary.md` matches the metrics, and refresh the Stage 2 Dashboard with `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
+
+### Step 2.3: Dynamic Multi-Epitope Subunit Vaccine (MESV) Construct Assembly
+
+- **Input Dependency & Zero-Hardcoding Rule:** Reads the final shortlisted epitopes from `<run_dir>/tables/step2_2c_master_selected_epitopes.csv` (or `--master-csv <path>`). `scripts/13_construct_assembly.py` contains **no hardcoded adjuvants**; supply adjuvant(s) using repeatable `--adjuvant` flags or `--adjuvants-file`. An adjuvant may be an official UniProtKB accession, which is live-fetched with mature-chain extraction, or a researcher-provided sequence using `SEQ:<amino-acids>`.
+
+- **MANDATORY Pre-Step Option Choice (unless the user already specified an approach):**
+  1. **Option 1 — Context-Aware Agent-Assisted MESV Assembly (Default — 3 Candidate Constructs):** Inspect the active run's biological target and disease context, then select **three complementary, literature-backed adjuvants** with official UniProtKB accessions and an explicit biological rationale. For human senolytic / self-antigen targets, consider:
+     - `hBD-3` (`P81534`) — human beta-defensin-3 mature chain; endogenous dendritic-cell activator associated with TLR4/CCR6 and Th1/CTL polarization, with a compact sequence.
+     - `50S_L7_L12` (`P9WHE3`) — *Mycobacterium tuberculosis* 50S ribosomal protein L7/L12; microbial adjuvant candidate associated with TLR4 activation and cellular responses.
+     - `hBD-2` (`O15263`) — human beta-defensin-2 mature chain; compact host-derived adjuvant candidate associated with TLR4/TLR3 signaling and humoral/cellular responses.
+
+     Assemble one construct per selected adjuvant. The default N-to-C block order is `CTL,HTL,BCELL`; use `EAAAK` between the adjuvant/PADRE and epitope blocks, `AAY` between CTL epitopes, `GPGPG` between HTL epitopes, and `KK` between linear B-cell epitopes. Include the universal Pan HLA-DR helper epitope PADRE (`AKFVAAWTLKAAA`) by default. Exclude the C-terminal 6xHis purification tag by default; defer it to in-silico cloning so it does not affect construct property or structure analyses.
+
+     **Option 1 command example (human senolytic / host-target context):**
+     ```bash
+     <PYTHON_EXE> scripts/13_construct_assembly.py --run-dir <run_dir> \
+       --mode-label "Option 1: Context-Aware Agent-Assisted MESV Assembly" \
+       --adjuvant "hBD-3|P81534|Human beta-defensin-3 mature peptide; host-derived dendritic-cell activator for Th1/CTL responses" \
+       --adjuvant "50S_L7_L12|P9WHE3|Mycobacterial 50S ribosomal protein L7/L12; literature-backed microbial adjuvant candidate for cellular immunity" \
+       --adjuvant "hBD-2|O15263|Human beta-defensin-2 mature peptide; host-derived candidate supporting cellular and humoral responses"
+     ```
+
+  2. **Option 2 — Researcher-Provided Adjuvant(s), Linkers & Architecture:** Accept researcher-supplied UniProtKB accession(s) or raw sequences (`SEQ:<amino-acids>`), custom linkers and block order, and choices to omit PADRE, retain the full adjuvant precursor, or add a His tag. If the user selects this option without providing the custom inputs, pause and ask for them before running.
+
+     **Option 2 command example (custom adjuvant and architecture):**
+     ```bash
+     <PYTHON_EXE> scripts/13_construct_assembly.py --run-dir <run_dir> \
+       --mode-label "Option 2: Researcher-Provided Custom MESV Assembly" \
+       --adjuvant "<Custom_Label>|<UniProtID_or_SEQ:AMINOACIDS>|<Biological_Rationale>" \
+       --adjuvant-linker EAAAK --ctl-linker AAY --htl-linker GPGPG --bcell-linker KK \
+       --block-order CTL,HTL,BCELL
+     ```
+
+- **Optional Flags (`13_construct_assembly.py`):**
+  - `--master-csv <path>` (override the Step 2.2c master selected-epitopes CSV)
+  - `--adjuvant "<Label>|<UniProtID_or_SEQ:aa>|<Rationale>"` (repeatable for multiple candidate constructs)
+  - `--adjuvants-file <path>` (load adjuvant specifications from JSON, CSV, or TXT)
+  - `--adjuvant-linker EAAAK`, `--ctl-linker AAY`, `--htl-linker GPGPG`, `--bcell-linker KK`
+  - `--block-order CTL,HTL,BCELL` (N-to-C order of epitope blocks)
+  - `--padre-seq AKFVAAWTLKAAA` / `--no-padre` (include or omit PADRE; included by default)
+  - `--add-his-tag` / `--his-tag-seq HHHHHH` (append a C-terminal tag; off by default)
+  - `--full-adjuvant-seq` (retain the full UniProt precursor instead of extracting the mature chain)
+  - `--mode-label <label>` (record the assembly mode in metrics and summary)
+  - `--timeout 60` (UniProtKB API request timeout in seconds)
+  - `--skip-preflight` (skip the UniProtKB REST API canary)
+
+- **Outputs:**
+  - `sequences/step2_3_mesv_constructs.fasta` (assembled candidate construct sequences)
+  - `tables/step2_3_construct_architecture.csv` (construct-level adjuvant metadata, rationale, component counts, length, and full sequence)
+  - `tables/step2_3_construct_components.csv` (exact 1-based N-to-C residue coordinates and sequence for every construct component)
+  - `figures/step2_3_construct_schematic.png` (300 DPI proportional construct architecture diagram; caption recorded in `figures/captions.json`)
+  - `metrics/step2_3_metrics.json` and `metrics/step2_3_summary.md`
+
+- **QC Gate & Post-Step:** Inspect `metrics/step2_3_metrics.json`, verify `status == "PASS"` (`qc_status == "PASS"`) and `counts.constructs_assembled >= 1`, confirm `step2_3_summary.md` matches the metrics, and refresh the Stage 2 Dashboard using `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
+
+### Step 2.4: MESV Construct Safety, Antigenicity & Physicochemical Evaluation (2-Option Hybrid)
+
+- **Input Dependency:** Reads assembled candidate MESV constructs from `<run_dir>/sequences/step2_3_mesv_constructs.fasta` and adjuvant metadata from `<run_dir>/tables/step2_3_construct_architecture.csv`.
+- **Two-Gate Evaluation Hierarchy:**
+  - **Gate 1 (Hard Biological Gate — Whole-Construct Safety & Antigenicity):** Screens full assembled constructs, including new adjuvant/linker junctions, for:
+    - **Allergenicity:** Codex Alimentarius / EFSA screening; exact `8-mer` match OR `>= 35%` identity across an `80-aa` sliding window against live-cached UniProtKB Reviewed Allergens (`KW-0020`).
+    - **Toxicity:** Exact `8-mer` match against live-cached UniProtKB Reviewed Toxins (`KW-0800`).
+    - **Antigenicity:** Kolaskar & Tongaonkar 1990, cutoff `>= 1.0`.
+  - **Gate 2 (Developability & Stability — ExPASy ProtParam Standard):** Computes Molecular Weight (kDa), Theoretical pI, Charged Residues, Extinction Coefficient, **Instability Index (`< 40.0` = Stable)**, **Aliphatic Index** (Ikai 1980, thermostability), **GRAVY (`< 0.0` = Hydrophilic/Soluble)**, and N-end rule Estimated Half-Life for Mammalian, Yeast, and *E. coli*.
+  - **Status Classification:** `PASS` means Gate 1 and Gate 2 pass; `CONDITIONAL` means Gate 1 passes but Instability Index or GRAVY triggers a warning; `FAIL` means Gate 1 fails. Evaluates candidates side-by-side, ranks them transparently, and exports eligible constructs for Step 2.5.
+
+- **MANDATORY Pre-Step Option Choice (unless the user already specified an approach):**
+  1. **Option 1 — Automated Local Pipeline (Default):** Runs deterministic local Gate 1 screens using UniProtKB allergen/toxin references and Kolaskar–Tongaonkar antigenicity, then Gate 2 using Biopython ProtParam, across all assembled constructs.
+  2. **Option 2 — Researcher-Assisted External Web Servers (CSV Ingestion):** Exports `tables/step2_4_external_template.csv`, prints official URLs for ANTIGENpro, AlgPred 2.0 / AllerCatPro 2.0, ToxinPred 2.0, and ExPASy ProtParam, then pauses for the researcher to fill and return the CSV. The script ingests the exact external scores using `--external-scores-csv <path>` (alias: `--external-scores`), optionally using `--fill-missing-local` for blank fields and `--external-warning "<msg>"` for remote errors. Never fabricate or guess missing external scores.
+
+  **Option 1 command (Automated Local):**
+  ```bash
+  <PYTHON_EXE> scripts/14_construct_evaluation.py --run-dir <run_dir>
+  ```
+
+  **Option 2 commands (External Web Servers):**
+  ```bash
+  # 2a. Export template and print official web server URLs
+  <PYTHON_EXE> scripts/14_construct_evaluation.py --run-dir <run_dir> --export-template
+
+  # 2b. Ingest researcher-filled CSV deterministically
+  <PYTHON_EXE> scripts/14_construct_evaluation.py --run-dir <run_dir> --external-scores-csv <path_to_user_csv> [--fill-missing-local] [--external-warning "<msg>"]
+  ```
+
+- **Optional Flags (`14_construct_evaluation.py`):**
+  - `--constructs-fasta <path>`, `--arch-csv <path>` (optional input overrides)
+  - `--export-template`, `--external-scores-csv <path>` (alias: `--external-scores`), `--fill-missing-local`, `--external-warning "<msg>"` (repeatable; records external server warnings in `metrics/step2_4_metrics.json`)
+  - `--kt-threshold 1.0`, `--vaxijen-threshold 0.4`
+  - `--allergen-kmer 8`, `--toxin-kmer 8`
+  - `--max-instability 40.0`, `--max-gravy 0.0`
+  - `--refresh-databases`, `--timeout 180`
+
+- **Outputs:**
+  - `tables/step2_4_construct_evaluation.csv` (complete side-by-side Gate 1 and Gate 2 metrics, statuses, and ranking)
+  - `sequences/step2_4_eligible_constructs.fasta` (eligible constructs for Step 2.5 3D modeling)
+  - `figures/step2_4_construct_evaluation.png` (300 DPI four-panel comparison of Instability Index, GRAVY, Aliphatic Index, and Antigenicity; caption recorded in `figures/captions.json`)
+  - `metrics/step2_4_metrics.json` and `metrics/step2_4_summary.md`
+
+- **QC Gate & Post-Step:** Inspect `metrics/step2_4_metrics.json`, verify `status == "PASS"` (`qc_status == "PASS"`) and `counts.gate1_passed_count >= 1`, confirm `step2_4_summary.md` matches the metrics, and refresh the Stage 2 Dashboard using `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
+
+### Step 2.5: Tertiary 3D Structure Prediction / Ingestion & Ramachandran Validation
+
+- **Input Dependency:** Reads the top-ranked eligible construct from `<run_dir>/sequences/step2_4_eligible_constructs.fasta` (or `--eligible-fasta <path>`).
+- **Construct Selection & Architecture Map:** If Step 2.4 exports exactly one eligible construct, Step 2.5 selects it automatically for 3D structure prediction, Ramachandran validation, and generation of its final construct architecture map. If multiple constructs are eligible, assess the candidate structures and Ramachandran results using `--construct-id <candidate_id>` for each submitted candidate, compare their Step 2.5 validation results, then select and validate the single final winner; the architecture map is generated for that confirmed construct. The map reconstructs ordered block sequences and residue coordinates from `tables/step2_3_construct_components.csv`, validates them against the selected eligible FASTA, and uses Step 2.4 evaluation values plus Step 2.5 Ramachandran metrics.
+- **Zero-API-Key, Globally Accessible 2-Option Workflow:**
+  1. **Option 1 — Official Free 3D Web Servers (AlphaFold 3 / ColabFold / Robetta — Recommended for `> 400 aa` & Publication):**
+     - If the user has not yet provided a structure, run `--export-af3` to export `<run_dir>/structures/step2_5_af3_input.json` and `step2_5_for_3d_server.fasta`, print official free server links (`https://alphafoldserver.com`, [ColabFold](https://colabfold.com), [Robetta](https://robetta.bakerlab.org)), and pause for the user to supply the downloaded structure.
+     - `--structure-file <path>` accepts a raw AlphaFold 3 `.zip` archive directly (automatically extracts it, selects `*_model_0.cif` or `.mmcif`, and reads `*_summary_confidences_0.json` when present), an unzipped folder, or a direct `.cif` / `.mmcif` / `.pdb` file. Folder and archive inputs select a model in this priority order: `*_model_0.cif` / `*_model_0.mmcif`, `*_model_0.pdb`, `*rank_001*.pdb` / `*rank_001*.cif`, then the first sorted supported structure file. The selected structure is converted into a clean, docking-ready PDB (`structures/step2_5_final_vaccine.pdb`) and undergoes full stereochemical validation.
+  2. **Option 2 — Automated Zero-Key Meta ESMFold API (`--use-esmfold`, strictly for `<= 400 aa`):**
+     - Queries `https://api.esmatlas.com/foldSequence/v1/pdb/` with no API key. If construct length exceeds `400 aa`, automatically exports AlphaFold 3 inputs and guides the user to Option 1.
+
+- **Backbone Stereochemistry Standard (Laskowski et al., 1993):** Computes exact `(phi, psi)` backbone dihedral angles via `Biopython.PDB`, applies the standard non-Glycine/non-Proline internal-residue denominator across 4 Ramachandran regions (Most Favoured `[A,B,L]`, Additional Allowed `[a,b,l,p]`, Generously Allowed `[~a,~b,~l,~p]`, Disallowed `[XX]`), extracts per-residue pLDDT confidence scores, and checks non-adjacent CA–CA steric clashes (`< 2.0 A`).
+
+- **Commands:**
+  ```bash
+  # Option 1a: Export AlphaFold 3 JSON & FASTA
+  <PYTHON_EXE> scripts/15_structure_validation.py --run-dir <run_dir> --export-af3
+
+  # Option 1b: Ingest an AlphaFold 3 ZIP, unzipped model folder, or direct structure file
+  <PYTHON_EXE> scripts/15_structure_validation.py --run-dir <run_dir> --structure-file <path_to_af3_zip_folder_or_cif_mmcif_pdb>
+
+  # Option 2: Automated zero-key ESMFold API (constructs <= 400 aa only)
+  <PYTHON_EXE> scripts/15_structure_validation.py --run-dir <run_dir> --use-esmfold
+  ```
+
+- **Outputs:**
+  - `structures/step2_5_final_vaccine.pdb` (docking-ready 3D PDB structure for Step 2.6)
+  - `tables/step2_5_structure_summary.csv` and `tables/step2_5_ramachandran_residues.csv`
+  - `figures/step2_5_structure_validation.png` (300 DPI two-panel Ramachandran plot and pLDDT profile; caption in `figures/captions.json`)
+  - `figures/step2_5_final_construct_map.png` (300 DPI compact landscape domain schematic and full color-coded amino-acid sequence with highlighted linkers)
+  - `figures/step2_5_final_construct_map.svg` (editable vector version with live text for Illustrator, Inkscape, or PowerPoint)
+  - `metrics/step2_5_metrics.json` and `metrics/step2_5_summary.md`
+
+- **QC Gate & Post-Step:** Inspect `metrics/step2_5_metrics.json`, verify `status == "PASS"` (`qc_status == "PASS"`), confirm `step2_5_summary.md` matches the metrics, and refresh the Stage 2 Dashboard using `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
+
+  - **Conditional Refinement Trigger (Link to Step 2.5b):** After inspecting `metrics/step2_5_metrics.json`, evaluate three stereochemical criteria: `most_favoured_pct < 90.0`, `disallowed_pct > 2.0`, or `ca_steric_clashes > 0`.
+    - **If ANY criterion is triggered:** Proactively inform the user that stereochemical refinement is recommended and offer to run **Step 2.5b** (`15b_structure_refinement.py --export-guide` -> GalaxyRefine -> `--refined-file`) before proceeding to Step 2.6.
+    - **If ALL criteria pass (`most_favoured_pct >= 90.0`, `disallowed_pct <= 2.0`, `ca_steric_clashes == 0`):** Do **not** force refinement; inform the user that the 3D model already meets stereochemical quality targets and is ready for **Step 2.6 (TLR4 Molecular Docking)**. However, if the user explicitly requests refinement anyway, execute **Step 2.5b** cleanly.
+
+### Step 2.5b: Optional / Conditional 3D Structure Refinement & Before/After Validation
+
+- **When to Run:** Triggered automatically as a recommendation when Step 2.5 yields `most_favoured_pct < 90.0%`, `disallowed_pct > 2.0%`, or `ca_steric_clashes > 0`, OR whenever the researcher explicitly requests 3D structure refinement.
+- **Input Dependency:** Reads Step 2.5 baseline (`structures/step2_5_final_vaccine.pdb` and `metrics/step2_5_metrics.json`) plus a researcher-provided refined model (`.pdb`, `.cif`, directory, or `.zip` archive from GalaxyRefine or equivalent refinement server).
+- **Commands:**
+  ```bash
+  # 2.5b-1. Export GalaxyRefine submission instructions & input PDB path
+  <PYTHON_EXE> scripts/15b_structure_refinement.py --run-dir <run_dir> --export-guide
+
+  # 2.5b-2. Ingest refined model, compute CA-RMSD & Before/After Ramachandran comparison
+  <PYTHON_EXE> scripts/15b_structure_refinement.py --run-dir <run_dir> --refined-file <path_to_refined_pdb_or_zip> [--refinement-source GalaxyRefine]
+  ```
+
+- **Outputs:**
+  - `structures/step2_5b_refined_vaccine.pdb` (preferred docking-ready PDB handoff to Step 2.6 when present; otherwise Step 2.6 uses `structures/step2_5_final_vaccine.pdb`)
+  - `tables/step2_5b_refinement_comparison.csv` and `tables/step2_5b_ramachandran_residues.csv`
+  - `figures/step2_5b_refinement_comparison.png` (300 DPI refined Ramachandran plot plus Before/After comparison bar chart; caption in `figures/captions.json`)
+  - `metrics/step2_5b_metrics.json` and `metrics/step2_5b_summary.md`
+
+- **QC Gate & Post-Step:** Inspect `metrics/step2_5b_metrics.json`, verify stereochemical improvement and preserved fold (`ca_rmsd_angstrom`), confirm `step2_5b_summary.md` matches the metrics, and refresh the Stage 2 Dashboard via `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
+
+### Step 2.6: Receptor–Vaccine Molecular Docking & Interface Bond Analysis (2-Phase Interactive Workflow)
+
+- **MANDATORY Pre-Step Receptor Selection Rule (Before Phase 1):**
+  1. Read `adjuvant_name` from `metrics/step2_5_metrics.json` (and consider the disease/target context).
+  2. Recommend the biologically matched receptor:
+     - `hBD-3`, `hBD-2`, `50S_L7_L12`, `RS-09` -> **TLR4/MD-2 (`PDB: 4G8A`, chains `A,C`)**
+     - `Flagellin` / `FliC` -> **TLR5 (`PDB: 3V47`)**
+     - `Lipoproteins` / `ESAT-6` / Gram-positive bacterial -> **TLR2 (`PDB: 2Z7X`)**
+     - Viral / RNA-virus MESV -> **TLR3 (`PDB: 1ZIW`)** (or TLR4)
+     - Custom target -> researcher-supplied `--receptor-pdb-id` or `--receptor-file`
+  3. Ask the researcher for a brief confirmation before executing Phase 1 (`--prepare-docking --receptor-pdb-id <ID> --receptor-name "<NAME>"` or `--receptor-file <PATH>`).
+- **Input Dependency:** Automatically selects `structures/step2_5b_refined_vaccine.pdb` if present, otherwise `structures/step2_5_final_vaccine.pdb`, and downloads/cleans the selected receptor from RCSB PDB (retaining chains `A,C` by default for `4G8A`, or all chains for other PDBs, or accepting `--receptor-file`).
+- **Mandatory External Docking Consent Gate (Zero Silent Submission):** After Phase 1 prepares both Receptor and Ligand PDBs, the agent can submit directly to **HDOCK** (`http://hdock.phys.hust.edu.cn/`) or any of the other 3 supported servers (**ClusPro 2.0** `https://cluspro.bu.edu/`, **HADDOCK 2.4**, **PatchDock/FireDock**), **but MUST explicitly ask the user for confirmation and preferred server choice BEFORE sending any external request** (zero silent submission).
+- **2-Phase Interactive Execution Rule:**
+  1. **Phase 1 — Prepare PDBs & Ask Server/Submission Confirmation (`--prepare-docking`):**
+     - Run `<PYTHON_EXE> scripts/16_molecular_docking.py --run-dir <run_dir> --prepare-docking`.
+     - Present the exact paths of both ready-to-upload PDB files to the user:
+       - **Receptor PDB:** `<run_dir>/structures/step2_6_receptor_4g8a.pdb` (TLR4/MD-2)
+       - **Ligand PDB:** `<run_dir>/structures/step2_6_ligand_vaccine.pdb` (winning MESV construct)
+     - Present the 4 supported servers (**HDOCK**, **ClusPro 2.0**, **HADDOCK 2.4**, **PatchDock/FireDock**) and ask whether the user wants the agent to submit externally (and on which server) or prefers to upload manually and return the downloaded docked complex (`.pdb`, `.cif`, folder, or `.zip`, plus optional server docking score) before running Phase 2.
+  2. **Phase 2 — Ingest Docked Complex & Generate Bond Analysis (`--docked-complex <path>`):**
+     - Once the docked complex is available, run:
+       `<PYTHON_EXE> scripts/16_molecular_docking.py --run-dir <run_dir> --docked-complex <path> [--server-name "<server>"] [--docking-score "<score>"] [--confidence-score "<score>"] [--ligand-rmsd "<rmsd>"]`
+     - Optional Phase 2 metadata flags: `--confidence-score "<score>"` (docking confidence score reported by the server, e.g., HDOCK `0.9557`) and `--ligand-rmsd "<rmsd>"` (ligand RMSD reported by the docking server).
+- **Outputs:**
+  - `structures/step2_6_receptor_4g8a.pdb`, `structures/step2_6_ligand_vaccine.pdb`, `structures/step2_6_docked_complex.pdb`
+  - `tables/step2_6_docking_summary.csv` and `tables/step2_6_interface_interactions.csv`
+  - `figures/step2_6_docking_analysis.png` (clean bond-breakdown bar chart plus two-column receptor–vaccine bond ladder)
+  - `figures/step2_6_docked_complex_3d.png` (300 DPI global and zoomed 3D docked-complex views showing receptor/vaccine backbones, salt bridges, hydrogen bonds, and non-overlapping interface-residue labels)
+  - `metrics/step2_6_metrics.json` and `metrics/step2_6_summary.md`
+- **Report Figures:** Phase 2 registers both figures in `metrics/step2_6_metrics.json` and `figures/captions.json`; the Stage 2 report builder embeds both images with their captions in the Stage 2 HTML dashboard.
+- **HDOCK PDB Compatibility:** Phase 1 ensures the prepared receptor and ligand PDBs begin with `HEADER    PROTEIN` and use Unix `LF` line endings so HDOCK parses them as structural PDB inputs.
+- **3D Publication Figure Visual QC Rule (MANDATORY):** After generating `figures/step2_6_docked_complex_3d.png`, the agent MUST visually inspect the rendered image (`read_file`) to confirm: (a) Panel A shows complete global complex geometry with clear chain colors, (b) Panel B clearly displays sticks and dashed H-bonds/salt bridges with `Å` units, and (c) **zero overlapping residue or distance labels** (and zero clipping outside panel borders). If any overlap, collision, or clipping is detected, adjust label offsets/camera framing and re-render before finalizing the HTML dashboard.
+- **QC Gate & Post-Step:** Inspect `metrics/step2_6_metrics.json`, verify `status == "PASS"` (`>= 5` interface residue pairs and `>= 2` hydrogen bonds/salt bridges), confirm `step2_6_summary.md` matches the metrics, and refresh the Stage 2 Dashboard via `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
+
+### Step 2.6b: Receptor–Vaccine Normal Mode Analysis & Dynamics Stability (`16b_nma_dynamics.py`)
+
+- **Input Dependency:** Automatically loads `<run_dir>/structures/step2_6_docked_complex.pdb` (or `--complex-pdb <path>`) from Step 2.6 and calibrates against `<run_dir>/structures/step2_6_receptor_4g8a.pdb`.
+- **Local CPU ANM NMA (Default — 6-Panel iMODS-Equivalent) + Optional External/MD Extensions:**
+  - Executes pure-Python Anisotropic Network Model (ANM) Normal Mode Analysis on `CA–CA` elastic-network contacts (`--cutoff 15.0`, `--n-modes 20`), computing per-residue deformability, NMA B-factors & RMSF, eigenvalue stiffness spectrum, individual/cumulative mode variance, Dynamic Cross-Correlation Matrix (`DCCM`), and intermolecular ENM spring density.
+  - Optionally ingests external iMODS output files via `--imods-dir <path>` and exports a ready-to-run Google Colab T4 GPU OpenMM MD notebook (`dynamics/step2_6b_openmm_colab.ipynb`) via `--export-openmm-colab` (enabled by default; `--no-export-openmm-colab` to skip).
+- **Command & CLI Flags (`16b_nma_dynamics.py`):**
+  ```bash
+  <PYTHON_EXE> scripts/16b_nma_dynamics.py --run-dir <run_dir> [--complex-pdb <path>] [--cutoff 15.0] [--n-modes 20] [--imods-dir <path>] [--export-openmm-colab | --no-export-openmm-colab]
+  ```
+- **Outputs:**
+  - `tables/step2_6b_nma_summary.csv` & `tables/step2_6b_residue_fluctuations.csv`
+  - `figures/step2_6b_nma_stability.png` (300 DPI 6-panel iMODS-equivalent figure) & `.svg`
+  - `dynamics/step2_6b_openmm_colab.ipynb` (optional T4 GPU explicit-solvent OpenMM MD protocol)
+  - `metrics/step2_6b_metrics.json` & `metrics/step2_6b_summary.md`
+- **QC Gate & Post-Step:** Inspect `metrics/step2_6b_metrics.json`, verify `connected_components == 1` and `qc_status == "PASS"`, confirm 3-section `step2_6b_summary.md`, and refresh the Stage 2 Dashboard via `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
+
+### Step 2.7: Codon Optimization & Expression Readiness (E. coli K-12)
+
+- **Input Dependency:** Automatically loads the confirmed winning construct from `metrics/step2_5_metrics.json` and `sequences/step2_4_eligible_constructs.fasta`.
+- **Dual-Mode Execution:**
+  - **Built-in JCat-Standard Optimization (Default, Zero-Key):** Uses *E. coli* K-12 highly expressed gene relative adaptiveness weights (`w_i`; Sharp & Li, 1987; Grote et al., 2005, JCat), appends a C-terminal 6xHis-tag (`HHHHHH`) and stop codon by default (`--no-his-tag` to omit the tag), and avoids internal BamHI, XhoI, NcoI, NdeI, EcoRI, HindIII, and Shine-Dalgarno (`AGGAGG`) motifs. Optionally pass `--balanced-sampling` to sample synonymous codons proportionally to *E. coli* K-12 weights instead of strict greedy max-`w_i`, with `--seed <int>` (default: `42`) for deterministic reproducibility.
+  - **External JCat Server Ingestion (`--jcat-dna <path>`):** Optionally ingests an optimized DNA file downloaded from [JCat](https://www.jcat.de/) and performs the same translation, CAI, GC%, and restriction-site checks.
+- **Zero-Placeholder DNA Rule:** Step 2.8 never generates synthetic or placeholder DNA. It uses authentic full-length expression vector sequences cached in `<run_dir>/data/vectors/` or supplied via `--vector-file` / `--snapgene-file`, performs real sequence-level restriction digestion and orientation-verified directional ligation, and verifies 100% exact translation directly from the exported SnapGene-compatible `.gb` file.
+- **Command:**
+  ```bash
+  <PYTHON_EXE> scripts/17_codon_optimization.py --run-dir <run_dir> [--jcat-dna <path>] [--no-his-tag] [--balanced-sampling] [--seed 42]
+  ```
+- **Outputs:**
+  - `sequences/step2_7_optimized_cds.fasta` (handoff to Step 2.8 In-Silico Cloning)
+  - `tables/step2_7_codon_optimization_summary.csv` and `tables/step2_7_sliding_window_profile.csv`
+  - `figures/step2_7_codon_optimization.png` (300 DPI) and `figures/step2_7_codon_optimization.svg` (vector; caption in `figures/captions.json`)
+  - `metrics/step2_7_metrics.json` and `metrics/step2_7_summary.md`
+- **QC Gate & Post-Step:** Inspect `metrics/step2_7_metrics.json`, verify `status == "PASS"` (`CAI >= 0.80`, `30% <= GC% <= 70%`, zero internal cloning-site conflicts, and 100% exact translation), confirm `step2_7_summary.md` matches the metrics, and refresh the Stage 2 Dashboard via `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
+
+### Step 2.8: Dynamic In-Silico Cloning & Recombinant Plasmid Map
+
+- **Input Dependency:** Automatically loads the codon-optimized CDS from `sequences/step2_7_optimized_cds.fasta` and metadata from `metrics/step2_7_metrics.json`.
+- **MANDATORY Pre-Step Dynamic Vector Selection Rule:** Before running Step 2.8, inspect `metrics/step2_4_metrics.json` (GRAVY / solubility) and `metrics/step2_7_metrics.json` (expression host) and recommend the biologically matched vector rather than hardcoding one vector for every project:
+  - Soluble *E. coli* subunit MESV (GRAVY `<= 0`) -> **`pET-28a(+)`** (`5,369 bp`, T7lac, KanR, 6xHis-tag; default 5' `BamHI` / 3' `XhoI`)
+  - Hydrophobic / low-solubility *E. coli* MESV (GRAVY `> 0`) -> **`pET-32a(+)`** (`5,900 bp`, T7lac, TrxA solubility tag, AmpR)
+  - Standard Ampicillin *E. coli* setup -> **`pET-21a(+)`** (`5,443 bp`, T7lac, AmpR)
+  - DNA vaccine / mammalian expression -> **`pcDNA3.1(+)`** (`5,428 bp`, CMV promoter, AmpR/NeoR)
+  - Custom lab vector -> researcher-provided `--vector-file <path.gb|.fasta>`
+  Ask the researcher for a brief confirmation (or optional external SnapGene file via `--snapgene-file <path>`) before executing.
+- **Zero-Placeholder DNA Rule:** Step 2.8 (`18_insilico_cloning.py`) never generates synthetic or placeholder DNA. It uses authentic full-length expression vector sequences cached in `<run_dir>/data/vectors/` (falling back to repo-level `data/vectors/`) or supplied via `--vector-file` / `--snapgene-file`, syncs `includes_6xHis_tag` from Step 2.7 (auto-selecting 5' `NcoI` + 3' `XhoI` when compatible so only one terminal His-tag is expressed, and warning on explicit `--enzyme-5p BamHI`), performs real sequence-level restriction digestion and orientation-verified directional ligation, and verifies 100% exact translation directly from the exported SnapGene-compatible `.gb` file.
+- **Command:**
+  ```bash
+  <PYTHON_EXE> scripts/18_insilico_cloning.py --run-dir <run_dir> [--vector-name "pET-28a(+)"] [--enzyme-5p NcoI] [--enzyme-3p XhoI] [--vector-file <path>] [--snapgene-file <path>]
+  ```
+- **Outputs:**
+  - `cloning/step2_8_recombinant_<vector>.gb` (SnapGene-compatible GenBank file) & `.fasta`
+  - `tables/step2_8_cloning_summary.csv`, `tables/step2_8_plasmid_features.csv`, & `tables/step2_8_cloning_primers.csv`
+  - `figures/step2_8_plasmid_map.png` (300 DPI circular map with directional arrowheads) & `.svg`, plus `figures/step2_8_virtual_gel.png` & `.svg`
+  - `metrics/step2_8_metrics.json` & `metrics/step2_8_summary.md`
+- **QC Gate & Post-Step:** Inspect `metrics/step2_8_metrics.json`, verify `status == "PASS"` (`internal_5p_cuts == 0`, `internal_3p_cuts == 0`, `orf_in_frame_verified == true`), confirm `step2_8_summary.md` matches the metrics, and refresh the Stage 2 Dashboard via `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
+
+### Step 2.9: C-ImmSim Immune Simulation (2-Phase Interactive, Zero-Fabrication Workflow)
+
+- **Input Dependency:** Automatically loads the confirmed winner construct ID from `metrics/step2_5_metrics.json` and mature protein sequence (without 6xHis cloning tag) from `sequences/step2_4_eligible_constructs.fasta`, plus dynamically recommends Host HLA alleles from `tables/step2_2c_master_selected_epitopes.csv` filtered against C-ImmSim's supported PSSM allele set (`A0101, A0201`, `B0702, B0801`, `DRB1_0101, DRB1_0401` fallback).
+- **Zero-Fabrication & External Submission Consent Gate:** C-ImmSim (`https://cimmsim.iac.rm.cnr.it/`) is a closed-source C++ simulator with no headless Python API. Step 2.9 never generates synthetic immune curves or invented titers. **Before submitting an external C-ImmSim job, ALWAYS ask the user for confirmation**, verify recommended alleles against the live C-ImmSim HLA-A / HLA-B / HLA-DR dropdown options (Phase 1 ranks candidates by `epitope_count * global_freq` and deprioritizes hyper-permissive outlier alleles such as `B5801`), and if any simulated allele yields `> 100` predicted hits in the PDF text pages, flag it explicitly in `metrics/step2_9_metrics.json["warnings"]`.
+- **2-Phase Interactive Execution:**
+  1. **Phase 1 (`--prepare-simulation`):** Exports `immune_sim/step2_9_vaccine_for_cimmsim.fasta` and `immune_sim/step2_9_cimmsim_submission_guide.md` (with recommended Host HLA alleles and 3-dose parameters `1,84,168`, `1050` steps, `50 µL`, `Vaccine (no LPS)`), then asks user confirmation / waits for results.
+  2. **Phase 2 (`--cimmsim-results <path>`):** Ingests authentic C-ImmSim outputs (`.zip`, `.tar.gz`, folder, `.dat`/`.txt`, `.png`/`.jpg`, or `.pdf`), deterministically digitizes Peak and Day-350 values (`Ag`, `IgM`, `IgG1`, `IgG2`, `BMem`, `TH1`, `TH2`, `THMem`, `TotTC`, `TCMem`, `IFN-g`, `IL-2`, `IL-12`, `EPinfect`, `th1_th2_ratio`, `prime_to_boost_ig_fold`) and per-allele binder counts, renders 300 DPI PNG + editable SVG (`figures/step2_9_immune_simulation.png` `A–F` & `figures/step2_9_innate_immunity.png` `G–J`), and writes `tables/step2_9_immune_summary.csv`, `metrics/step2_9_metrics.json`, and 3-section `metrics/step2_9_summary.md`.
+- **Commands:**
+  ```bash
+  # Phase 1: Prepare FASTA & parameters
+  <PYTHON_EXE> scripts/19_immune_simulation.py --run-dir <run_dir> --prepare-simulation
+  # Phase 2: Ingest authentic C-ImmSim results
+  <PYTHON_EXE> scripts/19_immune_simulation.py --run-dir <run_dir> --cimmsim-results <path>
+  ```
+- **QC Gate & Post-Step:** Inspect `metrics/step2_9_metrics.json`, verify `status == "PASS"`, confirm `step2_9_summary.md` matches the metrics, enrich Stage 2 literature citations via `<PYTHON_EXE> scripts/literature_grounding.py --run-dir <run_dir> --stage all` (NCBI E-utilities + Europe PMC with local `cache/literature/` and zero-fabrication PMID rule), and refresh both dashboards (`scripts/report_builder.py` and `scripts/stage2_report_builder.py`).

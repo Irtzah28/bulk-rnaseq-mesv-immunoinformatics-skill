@@ -1,0 +1,1852 @@
+#!/usr/bin/env python3
+"""
+Step 2.5: Tertiary 3D Structure Prediction / Ingestion & Ramachandran Validation.
+
+Supports two zero-API-key, globally accessible workflows:
+  1. Option 1 — Official Free 3D Web Servers (AlphaFold 3 / ColabFold / Robetta — Default for >400 aa):
+     - `--export-af3`: Exports official AlphaFold 3 Server JSON (`structures/step2_5_af3_input.json`)
+       and FASTA (`structures/step2_5_for_3d_server.fasta`) for the eligible construct from Step 2.4.
+     - `--structure-file <path>`: Ingests a downloaded `.cif` / `.mmcif` / `.pdb` structure
+       (e.g., AlphaFold 3 `fold_..._model_0.cif`), converts it to a clean docking-ready PDB
+       (`structures/step2_5_final_vaccine.pdb`), and performs full stereochemical validation.
+  2. Option 2 — Automated Zero-Key ESMFold API (`--use-esmfold`, strictly for constructs <= 400 aa):
+     - Submits directly to `https://api.esmatlas.com/foldSequence/v1/pdb/` with zero API key.
+     - If construct length > 400 aa, automatically exports AlphaFold 3 inputs and guides to Option 1.
+
+Backbone Stereochemistry Validation (Laskowski et al., 1993):
+  - Computes exact backbone dihedral angles (phi, psi) via Biopython.PDB (`PPBuilder`).
+  - Computes percentages over internal non-Glycine, non-Proline residues; Glycine, Proline,
+    and terminal end-residues are reported separately.
+  - Classifies every residue into 4 Ramachandran regions:
+      * Most Favoured [A, B, L]
+      * Additional Allowed [a, b, l, p]
+      * Generously Allowed [~a, ~b, ~l, ~p]
+      * Disallowed [XX]
+  - Extracts per-residue pLDDT confidence scores from CA B-factors and checks non-adjacent
+    CA-CA steric clashes (< 2.0 A).
+  - Generates a 300 DPI two-panel figure (Ramachandran Plot + pLDDT Profile),
+    updates `figures/captions.json`, and writes deterministic CSVs, `step2_5_metrics.json`,
+    and `step2_5_summary.md`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import math
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+import zipfile
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+try:
+    from Bio.PDB import MMCIFParser, PDBIO, PDBParser, PPBuilder
+    from Bio.PDB.SASA import ShrakeRupley
+except Exception as exc:  # pragma: no cover
+    MMCIFParser = None  # type: ignore[assignment]
+    PDBParser = None  # type: ignore[assignment]
+    PDBIO = None  # type: ignore[assignment]
+    PPBuilder = None  # type: ignore[assignment]
+    ShrakeRupley = None  # type: ignore[assignment]
+    BIOPYTHON_PDB_ERR = exc
+else:
+    BIOPYTHON_PDB_ERR = None
+
+try:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.colors import ListedColormap
+    from matplotlib.patches import FancyBboxPatch, Patch
+except Exception:  # pragma: no cover
+    plt = None
+    ListedColormap = None
+    FancyBboxPatch = None
+    Patch = None
+
+
+ESMFOLD_API_URL = "https://api.esmatlas.com/foldSequence/v1/pdb/"
+ESMFOLD_MAX_LEN = 400
+
+
+# =============================================================================
+# Ramachandran Region Grid (Laskowski et al., 1993; Morris 1992)
+# Codes: 0 = Disallowed [XX], 1 = Generously Allowed [~a,~b,~l,~p],
+#        2 = Additional Allowed [a,b,l,p], 3 = Most Favoured [A,B,L]
+# Grid axes: phi in [-180, 180), psi in [-180, 180) at 1-degree resolution (360x360)
+# =============================================================================
+
+REGION_NAMES: Dict[int, str] = {
+    3: "Most Favoured",
+    2: "Additional Allowed",
+    1: "Generously Allowed",
+    0: "Disallowed",
+}
+
+
+def _fill_rect(grid: np.ndarray, phi1: int, phi2: int, psi1: int, psi2: int, val: int) -> None:
+    """Fills [phi1, phi2] x [psi1, psi2] in degrees with max(existing, val)."""
+    x1 = max(0, min(360, phi1 + 180))
+    x2 = max(0, min(360, phi2 + 180))
+    y1 = max(0, min(360, psi1 + 180))
+    y2 = max(0, min(360, psi2 + 180))
+    if x2 > x1 and y2 > y1:
+        sub = grid[y1:y2, x1:x2]
+        grid[y1:y2, x1:x2] = np.maximum(sub, val)
+
+
+def _build_ramachandran_grid() -> np.ndarray:
+    """
+    Constructs a deterministic 360x360 (1-degree) Ramachandran region mask matching
+    Laskowski et al. (1993) [A, B, L], [a, b, l, p], and [~a, ~b, ~l, ~p] boundaries.
+    """
+    grid = np.zeros((360, 360), dtype=np.int8)
+
+    # --- 1. Generously Allowed (~a, ~b, ~l, ~p) ---
+    # Beta & PPII generous (~b)
+    _fill_rect(grid, -180, -30, 50, 180, 1)
+    _fill_rect(grid, -180, -40, -180, -145, 1)
+    # Right-handed alpha generous (~a)
+    _fill_rect(grid, -180, -25, -90, 50, 1)
+    # Left-handed alpha generous (~l)
+    _fill_rect(grid, 20, 115, -30, 105, 1)
+    # Epsilon / gamma generous (~p)
+    _fill_rect(grid, 35, 110, -180, -130, 1)
+    _fill_rect(grid, 145, 180, 90, 180, 1)
+    _fill_rect(grid, 145, 180, -180, -140, 1)
+
+    # --- 2. Additional Allowed (a, b, l, p) ---
+    # Beta sheet & PPII allowed (b)
+    _fill_rect(grid, -180, -45, 75, 180, 2)
+    _fill_rect(grid, -175, -55, -180, -160, 2)
+    # Right-handed alpha-helix allowed (a)
+    _fill_rect(grid, -165, -40, -70, 35, 2)
+    _fill_rect(grid, -120, -40, -75, 45, 2)
+    # Bridge between alpha and beta
+    _fill_rect(grid, -135, -55, 35, 75, 2)
+    # Left-handed alpha-helix allowed (l)
+    _fill_rect(grid, 35, 95, -10, 85, 2)
+    # Small allowed region p
+    _fill_rect(grid, 55, 95, -180, -150, 2)
+
+    # --- 3. Most Favoured (A, B, L) ---
+    # Beta sheet & PPII core (B)
+    _fill_rect(grid, -165, -55, 100, 175, 3)
+    _fill_rect(grid, -155, -60, 90, 180, 3)
+    _fill_rect(grid, -145, -70, -180, -170, 3)
+    # Right-handed alpha-helix core (A)
+    _fill_rect(grid, -125, -45, -58, 12, 3)
+    _fill_rect(grid, -105, -50, -62, 20, 3)
+    # Left-handed alpha-helix core (L)
+    _fill_rect(grid, 45, 80, 10, 68, 3)
+
+    return grid
+
+
+RAMACHANDRAN_GRID = _build_ramachandran_grid()
+
+
+def classify_phi_psi(phi_deg: float, psi_deg: float) -> Tuple[int, str]:
+    """Maps (phi, psi) in [-180, 180] to a Ramachandran region code and name."""
+    x = int(math.floor(phi_deg + 180.0)) % 360
+    y = int(math.floor(psi_deg + 180.0)) % 360
+    code = int(RAMACHANDRAN_GRID[y, x])
+    return code, REGION_NAMES[code]
+
+
+def load_eligible_construct(fasta_path: Path, construct_id: Optional[str] = None) -> Tuple[str, str, str]:
+    """
+    Loads the target construct from Step 2.4 eligible FASTA.
+    Returns (construct_id, adjuvant_name, sequence).
+    """
+    if not fasta_path.exists():
+        raise FileNotFoundError(
+            f"Step 2.4 eligible constructs FASTA not found: {fasta_path}. "
+            "Run scripts/14_construct_evaluation.py first."
+        )
+
+    records: List[Tuple[str, str, str]] = []
+    cur_header: Optional[str] = None
+    cur_seq: List[str] = []
+
+    def _flush() -> None:
+        if cur_header is None:
+            return
+        seq = re.sub(r"\s+", "", "".join(cur_seq)).upper()
+        if not seq:
+            return
+        parts = cur_header.split("|")
+        cid = parts[0].strip()
+        adj = "Unknown"
+        for tok in parts[1:]:
+            if tok.startswith("adjuvant="):
+                adj = tok.split("=", 1)[1].strip()
+        records.append((cid, adj, seq))
+
+    for line in fasta_path.read_text(encoding="utf-8-sig").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if s.startswith(">"):
+            _flush()
+            cur_header = s[1:]
+            cur_seq = []
+        else:
+            cur_seq.append(s)
+    _flush()
+
+    if not records:
+        raise RuntimeError(f"Zero construct sequences found in {fasta_path}.")
+
+    if construct_id:
+        for rec in records:
+            if rec[0].lower() == construct_id.lower():
+                return rec
+        raise ValueError(
+            f"Construct '{construct_id}' not found in {fasta_path}. "
+            f"Available: {[r[0] for r in records]}"
+        )
+
+    return records[0]
+
+
+def _read_csv_rows(path: Path) -> List[Dict[str, str]]:
+    if not path.exists():
+        return []
+    with path.open("r", newline="", encoding="utf-8-sig") as fh:
+        return list(csv.DictReader(fh))
+
+
+def _component_label(component_type: str, component_name: str, ordinal: int, adj_name: str) -> str:
+    if component_type == "Adjuvant":
+        return f"{adj_name} Adjuvant"
+    if component_type == "PADRE":
+        return "PADRE Helper"
+    if component_type == "MHC-I":
+        return f"CTL-{ordinal}"
+    if component_type == "MHC-II":
+        return f"HTL-{ordinal}"
+    if component_type == "Linear-B-cell":
+        return f"LBL-{ordinal}"
+    return component_name or component_type
+
+
+def load_construct_architecture_blocks(
+    run_dir: Path,
+    construct_id: str,
+    adjuvant_name: str,
+    sequence: str,
+    component_table_path: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    """Load exact ordered construct blocks, validating coordinates against the FASTA."""
+    tables_dir = run_dir / "tables"
+    component_path = component_table_path or (tables_dir / "step2_3_construct_components.csv")
+    component_rows = [
+        row for row in _read_csv_rows(component_path)
+        if row.get("construct_id", "").strip().lower() == construct_id.lower()
+    ]
+    if component_rows:
+        component_rows.sort(key=lambda row: int(row.get("segment_index", "0") or 0))
+        type_counts: Dict[str, int] = {}
+        blocks: List[Dict[str, Any]] = []
+        cursor = 1
+        for row in component_rows:
+            component_type = row.get("component_type", "").strip()
+            name = row.get("component_name", "").strip()
+            block_sequence = re.sub(r"\s+", "", row.get("sequence", "")).upper()
+            start = int(row.get("start_pos", "0"))
+            end = int(row.get("end_pos", "0"))
+            if not block_sequence or start != cursor or end - start + 1 != len(block_sequence):
+                raise ValueError(
+                    f"Invalid Step 2.3 component coordinates for {construct_id} at segment "
+                    f"{row.get('segment_index', '?')}: expected start {cursor}, got {start}-{end}."
+                )
+            if sequence[start - 1:end] != block_sequence:
+                raise ValueError(
+                    f"Step 2.3 component sequence mismatch for {construct_id} at residues {start}-{end}."
+                )
+            type_counts[component_type] = type_counts.get(component_type, 0) + 1
+            blocks.append(
+                {
+                    "component_type": component_type,
+                    "label": _component_label(component_type, name, type_counts[component_type], adjuvant_name),
+                    "component_name": name,
+                    "sequence": block_sequence,
+                    "start_aa": start,
+                    "end_aa": end,
+                }
+            )
+            cursor = end + 1
+        if cursor != len(sequence) + 1:
+            raise ValueError(
+                f"Step 2.3 component table covers residues 1-{cursor - 1}, "
+                f"but {construct_id} has {len(sequence)} residues."
+            )
+        return blocks
+
+    architecture_rows = [
+        row for row in _read_csv_rows(tables_dir / "step2_3_construct_architecture.csv")
+        if row.get("construct_id", "").strip().lower() == construct_id.lower()
+    ]
+    if not architecture_rows:
+        raise FileNotFoundError(
+            f"No Step 2.3 component rows or architecture metadata found for {construct_id}."
+        )
+    architecture = architecture_rows[0]
+    assembly_metrics_path = run_dir / "metrics" / "step2_3_metrics.json"
+    assembly_metrics = {}
+    if assembly_metrics_path.exists():
+        assembly_metrics = json.loads(assembly_metrics_path.read_text(encoding="utf-8"))
+    params = assembly_metrics.get("parameters", {})
+
+    def linker_value(parameter_name: str, fallback: str) -> str:
+        return str(params.get(parameter_name) or fallback).strip().upper()
+
+    adj_linker = linker_value("adjuvant_linker", "EAAAK")
+    ctl_linker = linker_value("ctl_linker", "AAY")
+    htl_linker = linker_value("htl_linker", "GPGPG")
+    bcell_linker = linker_value("bcell_linker", "KK")
+    adj_length = int(architecture.get("adjuvant_length_aa", "0") or 0)
+    if adj_length <= 0 or len(sequence) < adj_length:
+        raise ValueError(f"Missing or invalid adjuvant length for {construct_id} fallback parsing.")
+    padre_included = str(architecture.get("padre_included", "")).strip().upper() in {"YES", "TRUE", "1"}
+    padre_sequence = str(params.get("padre_sequence") or "AKFVAAWTLKAAA").upper() if padre_included else ""
+    ctl_count = int(architecture.get("ctl_count", "0") or 0)
+    htl_count = int(architecture.get("htl_count", "0") or 0)
+    bcell_count = int(architecture.get("bcell_count", "0") or 0)
+    if min(ctl_count, htl_count, bcell_count) <= 0:
+        raise ValueError(f"Missing epitope block counts for {construct_id} fallback parsing.")
+
+    cursor = adj_length
+    if sequence[cursor:cursor + len(adj_linker)] != adj_linker:
+        raise ValueError(f"Expected adjuvant linker {adj_linker} after adjuvant in {construct_id}.")
+    prefix_tokens: List[Tuple[str, str, str]] = [
+        ("Adjuvant", f"{adjuvant_name} Adjuvant", sequence[:adj_length]),
+        ("Linker", f"Adjuvant Linker ({adj_linker})", adj_linker),
+    ]
+    cursor += len(adj_linker)
+    if padre_included:
+        if sequence[cursor:cursor + len(padre_sequence)] != padre_sequence:
+            raise ValueError(f"PADRE sequence from Step 2.3 metadata does not match {construct_id}.")
+        prefix_tokens.append(("PADRE", "PADRE Helper", padre_sequence))
+        cursor += len(padre_sequence)
+        if sequence[cursor:cursor + len(adj_linker)] != adj_linker:
+            raise ValueError(f"Expected PADRE linker {adj_linker} in {construct_id}.")
+        prefix_tokens.append(("Linker", f"PADRE Linker ({adj_linker})", adj_linker))
+        cursor += len(adj_linker)
+
+    remainder = sequence[cursor:]
+
+    def split_expected(value: str, linker: str, count: int) -> Optional[List[str]]:
+        parts = value.split(linker)
+        if len(parts) == count and all(parts):
+            return parts
+        return None
+
+    parsed_groups: Optional[Tuple[List[str], List[str], List[str]]] = None
+    for ctl_end in [
+        match.start() for match in re.finditer(re.escape(ctl_linker), remainder)
+    ]:
+        ctl_parts = split_expected(remainder[:ctl_end], ctl_linker, ctl_count)
+        if ctl_parts is None:
+            continue
+        after_ctl_separator = remainder[ctl_end + len(ctl_linker):]
+        for bcell_start in [
+            match.start() for match in re.finditer(re.escape(htl_linker), after_ctl_separator)
+        ]:
+            htl_parts = split_expected(after_ctl_separator[:bcell_start], htl_linker, htl_count)
+            bcell_parts = split_expected(
+                after_ctl_separator[bcell_start + len(htl_linker):],
+                bcell_linker,
+                bcell_count,
+            )
+            if htl_parts is not None and bcell_parts is not None:
+                parsed_groups = (ctl_parts, htl_parts, bcell_parts)
+                break
+        if parsed_groups is not None:
+            break
+    if parsed_groups is None:
+        raise ValueError(
+            f"Could not unambiguously parse {construct_id} from configured linkers and Step 2.3 block counts."
+        )
+
+    tokens = list(prefix_tokens)
+    group_specs = [
+        ("MHC-I", "CTL", parsed_groups[0], ctl_linker),
+        ("MHC-II", "HTL", parsed_groups[1], htl_linker),
+        ("Linear-B-cell", "LBL", parsed_groups[2], bcell_linker),
+    ]
+    for group_index, (component_type, prefix, peptides, linker) in enumerate(group_specs):
+        for index, peptide in enumerate(peptides, start=1):
+            tokens.append((component_type, f"{prefix}-{index}", peptide))
+            if index < len(peptides) or group_index < 2:
+                tokens.append(("Linker", f"{prefix} Linker ({linker})", linker))
+
+    blocks = []
+    position = 1
+    type_counts: Dict[str, int] = {}
+    for component_type, label, block_sequence in tokens:
+        if component_type in {"MHC-I", "MHC-II", "Linear-B-cell"}:
+            type_counts[component_type] = type_counts.get(component_type, 0) + 1
+            label = _component_label(component_type, label, type_counts[component_type], adjuvant_name)
+        end = position + len(block_sequence) - 1
+        blocks.append(
+            {
+                "component_type": component_type,
+                "label": label,
+                "component_name": label,
+                "sequence": block_sequence,
+                "start_aa": position,
+                "end_aa": end,
+            }
+        )
+        position = end + 1
+    if position != len(sequence) + 1 or "".join(block["sequence"] for block in blocks) != sequence:
+        raise ValueError(f"Fallback architecture parsing did not reconstruct {construct_id} exactly.")
+    return blocks
+
+
+def load_step2_4_construct_metrics(tables_dir: Path, construct_id: str) -> Dict[str, str]:
+    for row in _read_csv_rows(tables_dir / "step2_4_construct_evaluation.csv"):
+        if row.get("construct_id", "").strip().lower() == construct_id.lower():
+            return row
+    return {}
+
+
+def generate_final_construct_map_figure(
+    png_path: Path,
+    svg_path: Path,
+    construct_id: str,
+    adjuvant_name: str,
+    sequence: str,
+    blocks: Sequence[Dict[str, Any]],
+    evaluation: Dict[str, str],
+    ramachandran_stats: Dict[str, Any],
+) -> None:
+    if plt is None or FancyBboxPatch is None:
+        raise RuntimeError("Matplotlib is required to generate the Step 2.5 construct architecture map.")
+
+    colors = {
+        "Adjuvant": "#1d4ed8",
+        "PADRE": "#d97706",
+        "MHC-I": "#0f766e",
+        "MHC-II": "#4f46e5",
+        "Linear-B-cell": "#be123c",
+        "Linker": "#1e293b",
+        "Tag": "#475569",
+    }
+    sequence = sequence.upper()
+    line_count = max(1, math.ceil(len(sequence) / 60))
+    fig_height = 6.2 + max(0, line_count - 10) * 0.23
+    fig = plt.figure(figsize=(14.0, fig_height), dpi=300, facecolor="white")
+    ax = fig.add_axes([0, 0, 1, 1])
+    ax.set_xlim(0, 14)
+    ax.set_ylim(0, fig_height)
+    ax.axis("off")
+
+    # Compact journal-style title and data-driven metadata.
+    ax.text(
+        0.48, fig_height - 0.30,
+        f"Final Multi-Epitope Vaccine Construct Architecture: {construct_id} ({adjuvant_name})",
+        fontsize=13.5, fontweight="bold", color="#0f172a", va="center",
+    )
+    allergen_status = evaluation.get("allergenicity_status", "").strip().upper()
+    toxin_status = evaluation.get("toxicity_status", "").strip().upper()
+    safety = (
+        "Non-Allergenic & Non-Toxic"
+        if allergen_status == "PASS" and toxin_status == "PASS"
+        else f"Allergenicity: {allergen_status or 'N/A'}; Toxicity: {toxin_status or 'N/A'}"
+    )
+    metadata = (
+        f"{len(sequence)} aa  |  MW: {evaluation.get('molecular_weight_kda', 'N/A')} kDa  |  "
+        f"pI: {evaluation.get('theoretical_pi', 'N/A')}  |  "
+        f"Antigenicity: {evaluation.get('antigenicity_score', 'N/A')}  |  {safety}  |  "
+        f"Ramachandran Favoured: {ramachandran_stats.get('most_favoured_pct', 'N/A')}%"
+    )
+    ax.text(0.49, fig_height - 0.58, metadata, fontsize=9.5, color="#64748b", va="center")
+
+    # Panel A: proportional residue-scale schematic with exact block coordinates.
+    ax.text(0.48, fig_height - 1.02, "A. Proportional Linear Domain Schematic", fontsize=10.0, fontweight="bold", color="#0f172a")
+    map_x0, map_x1 = 0.68, 13.32
+    map_y, map_h = fig_height - 2.02, 0.16
+    scale = (map_x1 - map_x0) / len(sequence)
+    for block in blocks:
+        x = map_x0 + (int(block["start_aa"]) - 1) * scale
+        width = max((int(block["end_aa"]) - int(block["start_aa"]) + 1) * scale, 0.012)
+        component_type = block["component_type"]
+        ax.add_patch(plt.Rectangle(
+            (x, map_y), width, map_h, facecolor=colors.get(component_type, "#475569"),
+            edgecolor="white" if component_type != "Linker" else colors["Linker"],
+            linewidth=0.25 if component_type != "Linker" else 0.0,
+        ))
+
+    region_specs = [
+        ("Adjuvant", "Adjuvant"),
+        ("PADRE", "PADRE"),
+        ("CTL", "MHC-I"),
+        ("HTL", "MHC-II"),
+        ("B-Cell", "Linear-B-cell"),
+    ]
+    regions: List[Dict[str, Any]] = []
+    for label, component_type in region_specs:
+        matching = [b for b in blocks if b["component_type"] == component_type]
+        if not matching:
+            continue
+        start = min(int(b["start_aa"]) for b in matching)
+        end = max(int(b["end_aa"]) for b in matching)
+        if component_type == "Adjuvant":
+            text = f"{adjuvant_name} ({start}–{end})"
+        elif component_type == "PADRE":
+            text = f"PADRE ({start}–{end})"
+        else:
+            text = f"{label} Block: {len(matching)} epitopes ({start}–{end})"
+        regions.append(
+            {
+                "start": start,
+                "end": end,
+                "text": text,
+                "center": map_x0 + ((start - 1 + end) / 2) * scale,
+                "width": max(0.50, len(text) * 9.0 / 72.0 * 0.54 + 0.12),
+            }
+        )
+
+    # Assign the labels to two compact tiers using estimated text extents.
+    tier_intervals: List[List[Tuple[float, float]]] = [[], []]
+    for region in sorted(regions, key=lambda item: item["center"]):
+        half_width = region["width"] / 2
+        interval = (region["center"] - half_width, region["center"] + half_width)
+        tier = next(
+            (
+                i for i, intervals in enumerate(tier_intervals)
+                if all(interval[1] + 0.10 <= left or interval[0] >= right + 0.10 for left, right in intervals)
+            ),
+            None,
+        )
+        if tier is None:
+            tier = min(range(len(tier_intervals)), key=lambda i: len(tier_intervals[i]))
+        tier_intervals[tier].append(interval)
+        region["tier"] = tier
+        region["x1"] = map_x0 + (region["start"] - 1) * scale
+        region["x2"] = map_x0 + region["end"] * scale
+    for region in regions:
+        tier = int(region["tier"])
+        bracket_y = fig_height - 1.49 - tier * 0.22
+        label_y = bracket_y + 0.11
+        ax.plot(
+            [region["x1"], region["x1"], region["x2"], region["x2"]],
+            [bracket_y - 0.07, bracket_y, bracket_y, bracket_y - 0.07],
+            color="#64748b", linewidth=0.65,
+        )
+        ax.text(
+            region["center"], label_y, region["text"],
+            fontsize=9.0, fontweight="bold", color="#334155", ha="center", va="bottom",
+        )
+
+    for tick in sorted(set([1] + list(range(50, len(sequence) + 1, 50)) + [len(sequence)])):
+        x = map_x0 + tick * scale
+        ax.plot([x, x], [map_y - 0.01, map_y - 0.08], color="#64748b", linewidth=0.55)
+        ax.text(x, map_y - 0.11, str(tick), fontsize=7.0, color="#475569", ha="center", va="top")
+    ax.text(map_x0, map_y - 0.29, "N-term", fontsize=7.3, fontweight="bold", color="#475569", ha="left", va="top")
+    ax.text(map_x1, map_y - 0.29, "C-term", fontsize=7.3, fontweight="bold", color="#475569", ha="right", va="top")
+
+    linker_note = (
+        "Linkers: EAAAK (adjuvant/PADRE)  •  AAY (intra-CTL / CTL-HTL)  •  "
+        "GPGPG (intra-HTL / HTL-B-cell)  •  KK (intra-B-cell)"
+    )
+    ax.text(7.0, fig_height - 2.55, linker_note, fontsize=7.2, color="#475569", ha="center", va="center")
+
+    # Panel B: full sequence, colored by exact component coordinates.
+    residue_types = ["Tag"] * len(sequence)
+    for block in blocks:
+        start = int(block["start_aa"]) - 1
+        end = int(block["end_aa"])
+        residue_types[start:end] = [str(block["component_type"])] * (end - start)
+
+    row_pitch = 0.225
+    last_baseline = 0.80
+    first_baseline = last_baseline + (line_count - 1) * row_pitch
+    panel_bottom = 0.58
+    panel_top = first_baseline + 0.48
+    ax.add_patch(FancyBboxPatch(
+        (0.34, panel_bottom), 13.32, panel_top - panel_bottom,
+        boxstyle="round,pad=0.025,rounding_size=0.08",
+        facecolor="white", edgecolor="#cbd5e1", linewidth=0.75, zorder=0,
+    ))
+    ax.text(
+        0.52, panel_top - 0.17,
+        "B. Color-Coded Amino Acid Sequence (Linkers Highlighted in Black)",
+        fontsize=9.0, fontweight="bold", color="#1e293b", va="center",
+    )
+
+    font_size = 10.5
+    char_width = font_size * 0.602 / 72.0
+    for line_index, seq_start in enumerate(range(0, len(sequence), 60)):
+        seq_end = min(seq_start + 60, len(sequence))
+        line_length = seq_end - seq_start
+        displayed_cells = line_length + max(0, (line_length - 1) // 10)
+        line_width = displayed_cells * char_width
+        line_x = (14.0 - line_width) / 2
+        baseline = first_baseline - line_index * row_pitch
+
+        def cell_x(local_index: int) -> float:
+            return line_x + (local_index + local_index // 10) * char_width
+
+        # Soft grey patches make linker segments legible without masking residue colors.
+        local_index = 0
+        while local_index < line_length:
+            global_index = seq_start + local_index
+            if residue_types[global_index] != "Linker":
+                local_index += 1
+                continue
+            run_start = local_index
+            while (
+                local_index + 1 < line_length
+                and residue_types[seq_start + local_index + 1] == "Linker"
+            ):
+                local_index += 1
+            run_end = local_index
+            patch_x = cell_x(run_start) - 0.012
+            patch_width = cell_x(run_end) - cell_x(run_start) + char_width + 0.024
+            ax.add_patch(FancyBboxPatch(
+                (patch_x, baseline - 0.075), patch_width, 0.16,
+                boxstyle="round,pad=0.005,rounding_size=0.025",
+                facecolor="#e2e8f0", edgecolor="none", linewidth=0, zorder=1,
+            ))
+            local_index += 1
+
+        first_residue = seq_start + 1
+        last_residue = seq_end
+        ax.text(
+            line_x - 0.20, baseline, str(first_residue),
+            fontsize=7.6, fontweight="bold", color="#64748b", ha="right", va="center",
+        )
+        for local_index in range(line_length):
+            if local_index > 0 and local_index % 10 == 0:
+                ax.text(
+                    cell_x(local_index) - char_width, baseline, " ",
+                    fontsize=font_size, family="DejaVu Sans Mono", fontweight="bold",
+                    color="#0f172a", va="center",
+                )
+            component_type = residue_types[seq_start + local_index]
+            ax.text(
+                cell_x(local_index), baseline, sequence[seq_start + local_index],
+                fontsize=font_size, family="DejaVu Sans Mono", fontweight="bold",
+                color="#0f172a" if component_type == "Linker" else colors.get(component_type, "#334155"),
+                va="center", zorder=2,
+            )
+        ax.text(
+            line_x + line_width + 0.20, baseline, str(last_residue),
+            fontsize=7.6, fontweight="bold", color="#64748b", ha="left", va="center",
+        )
+
+    # Compact, centered legend strip.
+    legend_items = [
+        ("Adjuvant", colors["Adjuvant"]),
+        ("PADRE", colors["PADRE"]),
+        ("CTL Epitopes", colors["MHC-I"]),
+        ("HTL Epitopes", colors["MHC-II"]),
+        ("B-Cell Epitopes", colors["Linear-B-cell"]),
+        ("Linkers (EAAAK / AAY / GPGPG / KK)", colors["Linker"]),
+    ]
+    legend_font = 7.2
+    swatch_w = 0.16
+    gap_after_swatch = 0.075
+    item_gap = 0.24
+    item_widths = [
+        swatch_w + gap_after_swatch + len(label) * legend_font / 72.0 * 0.53
+        for label, _ in legend_items
+    ]
+    total_width = sum(item_widths) + item_gap * (len(item_widths) - 1)
+    legend_x = (14.0 - total_width) / 2
+    legend_y = 0.24
+    for (label, color), item_width in zip(legend_items, item_widths):
+        ax.add_patch(plt.Rectangle(
+            (legend_x, legend_y - 0.045), swatch_w, 0.12,
+            facecolor=color, edgecolor=color, linewidth=0.4,
+        ))
+        ax.text(
+            legend_x + swatch_w + gap_after_swatch, legend_y + 0.015,
+            label, fontsize=legend_font, color="#334155", va="center",
+        )
+        legend_x += item_width + item_gap
+
+    png_path.parent.mkdir(parents=True, exist_ok=True)
+    svg_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(png_path, dpi=300, facecolor="white")
+    with plt.rc_context():
+        plt.rcParams["svg.fonttype"] = "none"
+        fig.savefig(svg_path, format="svg", facecolor="white")
+    plt.close(fig)
+
+
+def export_af3_inputs(
+    structures_dir: Path,
+    cid: str,
+    adj_name: str,
+    seq: str,
+) -> Tuple[Path, Path]:
+    """
+    Exports official AlphaFold 3 Server JSON (`step2_5_af3_input.json`) and clean FASTA
+    (`step2_5_for_3d_server.fasta`) for zero-cost browser submission.
+    """
+    structures_dir.mkdir(parents=True, exist_ok=True)
+    af3_json_path = structures_dir / "step2_5_af3_input.json"
+    fasta_out_path = structures_dir / "step2_5_for_3d_server.fasta"
+
+    af3_payload = [
+        {
+            "name": f"{cid}_{adj_name}",
+            "modelSeeds": [],
+            "sequences": [
+                {
+                    "proteinChain": {
+                        "sequence": seq,
+                        "count": 1,
+                    }
+                }
+            ],
+            "dialect": "alphafoldserver",
+            "version": 1,
+        }
+    ]
+    af3_json_path.write_text(json.dumps(af3_payload, indent=2), encoding="utf-8")
+
+    wrapped = "\n".join(seq[i : i + 80] for i in range(0, len(seq), 80))
+    fasta_out_path.write_text(f">{cid}|adjuvant={adj_name}|len={len(seq)}aa\n{wrapped}\n", encoding="utf-8")
+    return af3_json_path, fasta_out_path
+
+
+def fetch_esmfold_pdb(seq: str, dest_pdb: Path, timeout: int = 180, retries: int = 3) -> Path:
+    """Queries Meta ESMFold public zero-key API (strictly for sequences <= 400 aa)."""
+    if len(seq) > ESMFOLD_MAX_LEN:
+        raise ValueError(
+            f"Construct length ({len(seq)} aa) exceeds Meta ESMFold API limit ({ESMFOLD_MAX_LEN} aa). "
+            "Use Option 1 (AlphaFold 3 Server / ColabFold) and pass --structure-file <path>."
+        )
+
+    last_err: Optional[Exception] = None
+    for attempt in range(1, retries + 1):
+        try:
+            req = urllib.request.Request(
+                ESMFOLD_API_URL,
+                data=seq.encode("utf-8"),
+                headers={"Content-Type": "text/plain", "User-Agent": "mesv-bio-skill/2.5"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                pdb_text = resp.read().decode("utf-8", errors="replace")
+                if resp.status == 200 and "ATOM" in pdb_text:
+                    dest_pdb.parent.mkdir(parents=True, exist_ok=True)
+                    dest_pdb.write_text(pdb_text, encoding="utf-8")
+                    return dest_pdb
+                raise RuntimeError(f"Unexpected HTTP {resp.status} or invalid PDB from ESMFold API.")
+        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, RuntimeError) as exc:
+            last_err = exc
+            if attempt < retries:
+                time.sleep(2.0 * attempt)
+    raise RuntimeError(f"ESMFold API failed after {retries} attempts: {last_err}")
+
+
+def parse_and_convert_structure(input_path: Path, out_pdb_path: Path) -> Tuple[Any, str]:
+    """
+    Parses a `.cif`, `.mmcif`, or `.pdb` structure via Biopython.PDB and writes a clean,
+    docking-ready PDB to `out_pdb_path`.
+    """
+    if MMCIFParser is None or PDBParser is None or PDBIO is None:
+        raise ImportError(f"Biopython.PDB is required for Step 2.5: {BIOPYTHON_PDB_ERR}")
+
+    if not input_path.exists():
+        raise FileNotFoundError(f"Input 3D structure file not found: {input_path}")
+
+    suffix = input_path.suffix.lower()
+    if suffix in {".cif", ".mmcif"}:
+        parser = MMCIFParser(QUIET=True)
+        src_format = "mmCIF (AlphaFold 3 / PDBx)"
+    elif suffix in {".pdb", ".ent"}:
+        parser = PDBParser(QUIET=True)
+        src_format = "PDB"
+    else:
+        raise ValueError(f"Unsupported 3D structure format '{suffix}'. Provide .cif, .mmcif, or .pdb.")
+
+    structure = parser.get_structure("MESV", str(input_path))
+    models = list(structure.get_models())
+    if not models:
+        raise RuntimeError(f"No structural models found in {input_path}.")
+
+    # Normalize chain IDs to single-char A, B, ... for strict PDB format compatibility
+    model = models[0]
+    for idx, chain in enumerate(model.get_chains()):
+        if len(str(chain.id)) != 1:
+            chain.id = chr(ord("A") + (idx % 26))
+
+    out_pdb_path.parent.mkdir(parents=True, exist_ok=True)
+    io = PDBIO()
+    io.set_structure(model)
+    io.save(str(out_pdb_path))
+    return model, src_format
+
+
+def resolve_structure_input(
+    input_path: Path,
+    structures_dir: Path,
+) -> Tuple[Path, Optional[Dict[str, Any]]]:
+    """Resolve a structure file from a direct path, directory, or AlphaFold 3 ZIP."""
+    if not input_path.exists():
+        raise FileNotFoundError(f"Input 3D structure path not found: {input_path}")
+
+    if input_path.is_file() and input_path.suffix.lower() == ".zip":
+        search_root = structures_dir / f"extracted_{input_path.stem}"
+        search_root.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(input_path) as archive:
+            resolved_root = search_root.resolve()
+            for member in archive.infolist():
+                member_path = (resolved_root / member.filename).resolve()
+                try:
+                    member_path.relative_to(resolved_root)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Unsafe path in structure ZIP archive: {member.filename}"
+                    ) from exc
+            archive.extractall(resolved_root)
+    elif input_path.is_dir():
+        search_root = input_path
+    elif input_path.is_file():
+        if input_path.suffix.lower() not in {".cif", ".mmcif", ".pdb", ".ent"}:
+            raise ValueError(
+                f"Unsupported structure input '{input_path}'. Provide a .zip archive, "
+                "directory, .cif, .mmcif, or .pdb file."
+            )
+        search_root = input_path.parent
+        structure_file = input_path
+    else:
+        raise ValueError(f"Structure input is neither a file nor a directory: {input_path}")
+
+    if input_path.is_dir() or (input_path.is_file() and input_path.suffix.lower() == ".zip"):
+        candidate_files = sorted(
+            (
+                path
+                for path in search_root.rglob("*")
+                if path.is_file() and "__MACOSX" not in path.parts
+            ),
+            key=lambda path: str(path).casefold(),
+        )
+
+        preferred_groups = (
+            [
+                path
+                for path in candidate_files
+                if path.name.casefold().endswith(("model_0.cif", "model_0.mmcif"))
+            ],
+            [
+                path
+                for path in candidate_files
+                if path.name.casefold().endswith("model_0.pdb")
+            ],
+            [
+                path
+                for path in candidate_files
+                if "rank_001" in path.name.casefold()
+                and path.suffix.casefold() in {".pdb", ".cif"}
+            ],
+            [
+                path
+                for path in candidate_files
+                if path.suffix.casefold() in {".cif", ".mmcif", ".pdb"}
+            ],
+        )
+        structure_file = next(
+            (group[0] for group in preferred_groups if group),
+            None,
+        )
+        if structure_file is None:
+            raise FileNotFoundError(
+                f"No .cif, .mmcif, or .pdb structure file found under {search_root}."
+            )
+
+    confidence_files = sorted(
+        (
+            path
+            for path in search_root.rglob("*summary_confidences_0.json")
+            if path.is_file() and "__MACOSX" not in path.parts
+        ),
+        key=lambda path: str(path).casefold(),
+    )
+    af3_confidences: Optional[Dict[str, Any]] = None
+    if confidence_files:
+        confidence_payload = json.loads(confidence_files[0].read_text(encoding="utf-8"))
+        if not isinstance(confidence_payload, dict):
+            raise ValueError(
+                f"AlphaFold 3 confidence summary must contain a JSON object: {confidence_files[0]}"
+            )
+        keys = ("ptm", "ranking_score", "fraction_disordered", "has_clash")
+        af3_confidences = {
+            key: confidence_payload[key]
+            for key in keys
+            if key in confidence_payload
+        }
+
+    return structure_file, af3_confidences
+
+
+def analyze_structure_ramachandran_and_plddt(
+    model: Any,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """
+    Computes exact (phi, psi) angles, 4-region Ramachandran classification, pLDDT confidence
+    statistics, and non-adjacent CA-CA steric clash count.
+    """
+    ppb = PPBuilder()
+    peptides = ppb.build_peptides(model)
+    if not peptides:
+        raise RuntimeError("Biopython PPBuilder could not extract any polypeptide chain from the structure.")
+
+    # Collect all residues across polypeptide segments
+    residue_rows: List[Dict[str, Any]] = []
+    ca_coords: List[Tuple[int, np.ndarray]] = []
+    raw_bfactors: List[float] = []
+
+    for pp in peptides:
+        phi_psi_list = pp.get_phi_psi_list()
+        for res, (phi_rad, psi_rad) in zip(pp, phi_psi_list):
+            res_name = str(res.get_resname()).strip().upper()
+            res_seq = int(res.id[1])
+            chain_id = str(res.get_parent().id)
+
+            ca_atom = res["CA"] if "CA" in res else None
+            bfactor = float(ca_atom.get_bfactor()) if ca_atom is not None else 0.0
+            raw_bfactors.append(bfactor)
+            if ca_atom is not None:
+                ca_coords.append((res_seq, ca_atom.get_coord()))
+
+            phi_deg = round(math.degrees(phi_rad), 2) if phi_rad is not None else None
+            psi_deg = round(math.degrees(psi_rad), 2) if psi_rad is not None else None
+
+            is_end = (phi_deg is None) or (psi_deg is None)
+            if is_end:
+                res_class = "End-Residue"
+                region_code = -1
+                region_name = "End-Residue (Excluded)"
+            elif res_name == "GLY":
+                res_class = "Glycine"
+                region_code, region_name = classify_phi_psi(phi_deg, psi_deg)
+            elif res_name == "PRO":
+                res_class = "Proline"
+                region_code, region_name = classify_phi_psi(phi_deg, psi_deg)
+            else:
+                res_class = "Non-Gly/Non-Pro"
+                region_code, region_name = classify_phi_psi(phi_deg, psi_deg)
+
+            residue_rows.append(
+                {
+                    "chain_id": chain_id,
+                    "residue_number": res_seq,
+                    "residue_name": res_name,
+                    "residue_class": res_class,
+                    "phi_deg": phi_deg if phi_deg is not None else "",
+                    "psi_deg": psi_deg if psi_deg is not None else "",
+                    "ramachandran_region": region_name,
+                    "region_code": region_code,
+                    "plddt_raw": bfactor,
+                }
+            )
+
+    # Normalize pLDDT to 0-100 scale if model stored 0-1 (e.g., some ESMFold outputs)
+    max_b = max(raw_bfactors) if raw_bfactors else 0.0
+    scale_100 = 100.0 if (0.0 < max_b <= 1.05) else 1.0
+    for r in residue_rows:
+        r["plddt"] = round(float(r.pop("plddt_raw")) * scale_100, 2)
+
+    # Use the standard internal Non-Gly, Non-Pro denominator.
+    eval_rows = [r for r in residue_rows if r["residue_class"] == "Non-Gly/Non-Pro"]
+    n_eval = len(eval_rows)
+    n_gly = sum(1 for r in residue_rows if r["residue_class"] == "Glycine")
+    n_pro = sum(1 for r in residue_rows if r["residue_class"] == "Proline")
+    n_end = sum(1 for r in residue_rows if r["residue_class"] == "End-Residue")
+
+    n_fav = sum(1 for r in eval_rows if r["region_code"] == 3)
+    n_add = sum(1 for r in eval_rows if r["region_code"] == 2)
+    n_gen = sum(1 for r in eval_rows if r["region_code"] == 1)
+    n_dis = sum(1 for r in eval_rows if r["region_code"] == 0)
+
+    def _pct(num: int, den: int) -> float:
+        return round(100.0 * num / den, 2) if den > 0 else 0.0
+
+    # Steric clash check: non-adjacent CA-CA < 2.0 A
+    clash_count = 0
+    for i in range(len(ca_coords)):
+        seq_i, coord_i = ca_coords[i]
+        for j in range(i + 2, len(ca_coords)):
+            seq_j, coord_j = ca_coords[j]
+            if abs(seq_j - seq_i) < 2:
+                continue
+            dist = float(np.linalg.norm(coord_i - coord_j))
+            if dist < 2.0:
+                clash_count += 1
+
+    plddt_vals = [float(r["plddt"]) for r in residue_rows]
+    mean_plddt = round(float(np.mean(plddt_vals)), 2) if plddt_vals else 0.0
+    median_plddt = round(float(np.median(plddt_vals)), 2) if plddt_vals else 0.0
+    pct_plddt_ge_70 = _pct(sum(1 for v in plddt_vals if v >= 70.0), len(plddt_vals))
+
+    # Secondary structure content from (phi, psi) backbone dihedral angles
+    ss_counts = {"Helix": 0, "Sheet": 0, "Coil": 0}
+    for r in residue_rows:
+        phi_v = r["phi_deg"]
+        psi_v = r["psi_deg"]
+        if phi_v == "" or psi_v == "":
+            ss_label = "Coil"
+        else:
+            phi_f, psi_f = float(phi_v), float(psi_v)
+            if (-140.0 <= phi_f <= -30.0 and -70.0 <= psi_f <= 30.0) or (
+                35.0 <= phi_f <= 95.0 and -10.0 <= psi_f <= 85.0
+            ):
+                ss_label = "Helix"
+            elif -180.0 <= phi_f <= -50.0 and (psi_f >= 80.0 or psi_f <= -150.0):
+                ss_label = "Sheet"
+            else:
+                ss_label = "Coil"
+        r["secondary_structure"] = ss_label
+        ss_counts[ss_label] += 1
+
+    n_tot = len(residue_rows)
+    helix_pct = _pct(ss_counts["Helix"], n_tot)
+    sheet_pct = _pct(ss_counts["Sheet"], n_tot)
+    coil_pct = round(max(0.0, 100.0 - helix_pct - sheet_pct), 2) if n_tot > 0 else 0.0
+
+    fav_pct = _pct(n_fav, n_eval)
+    add_pct = _pct(n_add, n_eval)
+    gen_pct = _pct(n_gen, n_eval)
+    dis_pct = _pct(n_dis, n_eval)
+    fav_plus_add_pct = round(fav_pct + add_pct, 2)
+
+    stats = {
+        "total_residues": len(residue_rows),
+        "non_gly_non_pro_evaluated": n_eval,
+        "glycine_residues": n_gly,
+        "proline_residues": n_pro,
+        "end_residues": n_end,
+        "most_favoured_count": n_fav,
+        "most_favoured_pct": fav_pct,
+        "additional_allowed_count": n_add,
+        "additional_allowed_pct": add_pct,
+        "generously_allowed_count": n_gen,
+        "generously_allowed_pct": gen_pct,
+        "disallowed_count": n_dis,
+        "disallowed_pct": dis_pct,
+        "favoured_plus_allowed_pct": fav_plus_add_pct,
+        "helix_pct": helix_pct,
+        "sheet_pct": sheet_pct,
+        "coil_pct": coil_pct,
+        "ca_steric_clashes": clash_count,
+        "mean_plddt": mean_plddt,
+        "median_plddt": median_plddt,
+        "pct_residues_plddt_ge_70": pct_plddt_ge_70,
+    }
+    return residue_rows, stats
+
+
+def predict_discontinuous_bcell_patches(
+    model: Any,
+    min_sasa: float = 25.0,
+    min_pi: float = 0.50,
+    cluster_dist_a: float = 6.0,
+    min_patch_size: int = 3,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """
+    ElliPro-style 3D conformational (discontinuous) B-cell surface patch prediction:
+      1. Compute per-residue SASA via Bio.PDB.SASA.ShrakeRupley.
+      2. Compute 3D covariance-ellipsoid Mahalanobis distance percentile rank (Protrusion Index PI in [0, 1]).
+      3. Cluster exposed protruding residues (SASA >= 25 A^2 and PI >= 0.50) within CA-CA <= 6.0 A.
+    """
+    if ShrakeRupley is None:
+        raise ImportError(f"Bio.PDB.SASA.ShrakeRupley is required: {BIOPYTHON_PDB_ERR}")
+
+    sr = ShrakeRupley()
+    sr.compute(model, level="R")
+
+    residues_info: List[Dict[str, Any]] = []
+    ca_coords: List[np.ndarray] = []
+    for chain in model.get_chains():
+        cid = str(chain.id).strip()
+        for res in chain.get_residues():
+            if res.id[0] != " " or "CA" not in res:
+                continue
+            coord = np.asarray(res["CA"].get_coord(), dtype=float)
+            sasa = float(getattr(res, "sasa", 0.0) or 0.0)
+            residues_info.append(
+                {
+                    "chain": cid,
+                    "resnum": int(res.id[1]),
+                    "resname": str(res.get_resname()).strip().upper(),
+                    "coord": coord,
+                    "sasa": sasa,
+                }
+            )
+            ca_coords.append(coord)
+
+    if len(ca_coords) < 4:
+        return [], {"patch_count": 0, "total_patch_residues": 0, "top_patch_score": 0.0, "top_patch_size": 0}
+
+    pts = np.asarray(ca_coords, dtype=float)
+    center = np.mean(pts, axis=0)
+    centered = pts - center
+    cov = np.cov(centered, rowvar=False) + np.eye(3) * 1e-6
+    inv_cov = np.linalg.inv(cov)
+    m_dists = np.sqrt(np.einsum("ij,jk,ik->i", centered, inv_cov, centered))
+
+    order = np.argsort(m_dists)
+    ranks = np.empty_like(order, dtype=float)
+    n_pts = len(m_dists)
+    for r_idx, orig_idx in enumerate(order):
+        ranks[orig_idx] = (r_idx + 1) / float(n_pts)
+
+    exposed: List[Dict[str, Any]] = []
+    for idx, info in enumerate(residues_info):
+        pi_val = float(ranks[idx])
+        info["pi"] = pi_val
+        if info["sasa"] >= min_sasa and pi_val >= min_pi:
+            exposed.append(info)
+
+    if not exposed:
+        return [], {"patch_count": 0, "total_patch_residues": 0, "top_patch_score": 0.0, "top_patch_size": 0}
+
+    # Single-linkage clustering within CA-CA <= cluster_dist_a
+    n_exp = len(exposed)
+    visited = [False] * n_exp
+    exp_coords = np.asarray([e["coord"] for e in exposed], dtype=float)
+    clusters: List[List[Dict[str, Any]]] = []
+
+    for i in range(n_exp):
+        if visited[i]:
+            continue
+        queue = [i]
+        visited[i] = True
+        comp: List[Dict[str, Any]] = []
+        while queue:
+            cur = queue.pop()
+            comp.append(exposed[cur])
+            dists = np.linalg.norm(exp_coords - exp_coords[cur], axis=1)
+            for j in np.where(dists <= cluster_dist_a)[0]:
+                if not visited[int(j)]:
+                    visited[int(j)] = True
+                    queue.append(int(j))
+        if len(comp) >= min_patch_size:
+            clusters.append(comp)
+
+    patch_rows: List[Dict[str, Any]] = []
+    clusters.sort(key=lambda cl: (-float(np.mean([x["pi"] for x in cl])), -len(cl)))
+    for idx, cl in enumerate(clusters, start=1):
+        cl_sorted = sorted(cl, key=lambda x: (x["chain"], x["resnum"]))
+        pis = [x["pi"] for x in cl_sorted]
+        sasas = [x["sasa"] for x in cl_sorted]
+        res_labels = ";".join(f"{x['chain']}:{x['resname'].title()}{x['resnum']}" for x in cl_sorted)
+        patch_rows.append(
+            {
+                "patch_id": f"Patch_{idx}",
+                "residue_count": len(cl_sorted),
+                "mean_protrusion_index": round(float(np.mean(pis)), 4),
+                "max_protrusion_index": round(float(np.max(pis)), 4),
+                "mean_sasa_a2": round(float(np.mean(sasas)), 2),
+                "residues": res_labels,
+            }
+        )
+
+    summary = {
+        "patch_count": len(patch_rows),
+        "total_patch_residues": sum(r["residue_count"] for r in patch_rows),
+        "top_patch_score": patch_rows[0]["mean_protrusion_index"] if patch_rows else 0.0,
+        "top_patch_size": patch_rows[0]["residue_count"] if patch_rows else 0,
+    }
+    return patch_rows, summary
+
+
+def scan_disulfide_candidates(
+    model: Any,
+    min_seq_sep: int = 6,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """
+    Scan non-adjacent non-Cys residue pairs (|seq_j - seq_i| >= 6) for disulfide engineering
+    geometry: CB-CB distance 3.0-5.5 A (and CA-CA <= 7.5 A), or CA-CA 4.0-6.5 A for Gly.
+    """
+    res_list: List[Dict[str, Any]] = []
+    for chain in model.get_chains():
+        cid = str(chain.id).strip()
+        for res in chain.get_residues():
+            if res.id[0] != " " or "CA" not in res:
+                continue
+            rname = str(res.get_resname()).strip().upper()
+            if rname == "CYS":
+                continue
+            ca_c = np.asarray(res["CA"].get_coord(), dtype=float)
+            cb_c = np.asarray(res["CB"].get_coord(), dtype=float) if "CB" in res else None
+            res_list.append(
+                {
+                    "chain": cid,
+                    "resnum": int(res.id[1]),
+                    "resname": rname,
+                    "ca": ca_c,
+                    "cb": cb_c,
+                }
+            )
+
+    candidates: List[Dict[str, Any]] = []
+    for i in range(len(res_list)):
+        r1 = res_list[i]
+        for j in range(i + 1, len(res_list)):
+            r2 = res_list[j]
+            if r1["chain"] == r2["chain"] and abs(r2["resnum"] - r1["resnum"]) < min_seq_sep:
+                continue
+            ca_dist = float(np.linalg.norm(r1["ca"] - r2["ca"]))
+            if r1["cb"] is not None and r2["cb"] is not None:
+                cb_dist = float(np.linalg.norm(r1["cb"] - r2["cb"]))
+                if 3.0 <= cb_dist <= 5.5 and ca_dist <= 7.5:
+                    grade = "IDEAL" if 3.4 <= cb_dist <= 4.8 else "ACCEPTABLE"
+                    candidates.append(
+                        {
+                            "pair_id": "",
+                            "res1": f"{r1['chain']}:{r1['resname'].title()}{r1['resnum']}",
+                            "res2": f"{r2['chain']}:{r2['resname'].title()}{r2['resnum']}",
+                            "seq_separation": abs(r2["resnum"] - r1["resnum"]) if r1["chain"] == r2["chain"] else -1,
+                            "ca_ca_dist_a": round(ca_dist, 2),
+                            "cb_cb_dist_a": round(cb_dist, 2),
+                            "geometry_grade": grade,
+                        }
+                    )
+            elif r1["resname"] == "GLY" or r2["resname"] == "GLY":
+                if 4.0 <= ca_dist <= 6.5:
+                    candidates.append(
+                        {
+                            "pair_id": "",
+                            "res1": f"{r1['chain']}:{r1['resname'].title()}{r1['resnum']}",
+                            "res2": f"{r2['chain']}:{r2['resname'].title()}{r2['resnum']}",
+                            "seq_separation": abs(r2["resnum"] - r1["resnum"]) if r1["chain"] == r2["chain"] else -1,
+                            "ca_ca_dist_a": round(ca_dist, 2),
+                            "cb_cb_dist_a": "",
+                            "geometry_grade": "GLY_CA_ACCEPTABLE",
+                        }
+                    )
+
+    candidates.sort(
+        key=lambda c: (
+            0 if c["geometry_grade"] == "IDEAL" else 1,
+            float(c["cb_cb_dist_a"]) if c["cb_cb_dist_a"] != "" else float(c["ca_ca_dist_a"]),
+        )
+    )
+    for idx, c in enumerate(candidates, start=1):
+        c["pair_id"] = f"DS_{idx}"
+
+    summary = {
+        "candidate_pairs_count": len(candidates),
+        "ideal_pairs_count": sum(1 for c in candidates if c["geometry_grade"] == "IDEAL"),
+    }
+    return candidates, summary
+
+
+def generate_structure_validation_figure(
+    fig_path: Path,
+    cid: str,
+    adj_name: str,
+    residue_rows: Sequence[Dict[str, Any]],
+    stats: Dict[str, Any],
+) -> None:
+    if plt is None or ListedColormap is None or Patch is None:
+        return
+
+    fig, axes = plt.subplots(1, 2, figsize=(14.4, 6.4), dpi=300)
+
+    # --- Panel A: Ramachandran Plot ---
+    ax0 = axes[0]
+    # 0=White (Disallowed), 1=Light Beige (Generously Allowed), 2=Yellow (Allowed), 3=Red (Most Favoured)
+    cmap = ListedColormap(["#ffffff", "#fef3c7", "#fde047", "#ef4444"])
+    ax0.imshow(
+        RAMACHANDRAN_GRID,
+        origin="lower",
+        extent=[-180, 180, -180, 180],
+        cmap=cmap,
+        vmin=0,
+        vmax=3,
+        alpha=0.82,
+        interpolation="nearest",
+        aspect="equal",
+        zorder=0,
+    )
+
+    # Ramachandran region labels
+    for lbl, lx, ly in [
+        ("B", -115, 135),
+        ("A", -80, -25),
+        ("L", 62, 38),
+        ("b", -168, 120),
+        ("a", -150, -35),
+        ("l", 85, 65),
+    ]:
+        ax0.text(lx, ly, lbl, fontsize=9.5, fontweight="bold", color="#7f1d1d" if lbl.isupper() else "#713f12", alpha=0.75, ha="center", va="center", zorder=1)
+
+    # Plot points by class
+    non_gp_ok = [r for r in residue_rows if r["residue_class"] == "Non-Gly/Non-Pro" and r["region_code"] > 0]
+    non_gp_out = [r for r in residue_rows if r["residue_class"] == "Non-Gly/Non-Pro" and r["region_code"] == 0]
+    gly_pts = [r for r in residue_rows if r["residue_class"] == "Glycine" and r["phi_deg"] != ""]
+    pro_pts = [r for r in residue_rows if r["residue_class"] == "Proline" and r["phi_deg"] != ""]
+
+    if non_gp_ok:
+        ax0.scatter(
+            [r["phi_deg"] for r in non_gp_ok],
+            [r["psi_deg"] for r in non_gp_ok],
+            s=11,
+            c="#0f172a",
+            marker="s",
+            linewidths=0.0,
+            alpha=0.85,
+            label="Non-Gly/Pro",
+            zorder=3,
+        )
+    if pro_pts:
+        ax0.scatter(
+            [r["phi_deg"] for r in pro_pts],
+            [r["psi_deg"] for r in pro_pts],
+            s=13,
+            c="#334155",
+            marker="D",
+            linewidths=0.0,
+            alpha=0.85,
+            label="Proline",
+            zorder=3,
+        )
+    if gly_pts:
+        ax0.scatter(
+            [r["phi_deg"] for r in gly_pts],
+            [r["psi_deg"] for r in gly_pts],
+            s=18,
+            c="#1e293b",
+            marker="^",
+            linewidths=0.0,
+            alpha=0.85,
+            label="Glycine",
+            zorder=3,
+        )
+    if non_gp_out:
+        ax0.scatter(
+            [r["phi_deg"] for r in non_gp_out],
+            [r["psi_deg"] for r in non_gp_out],
+            s=26,
+            c="#dc2626",
+            edgecolors="#0f172a",
+            linewidths=0.6,
+            marker="s",
+            label=f"Outliers (n={len(non_gp_out)})",
+            zorder=4,
+        )
+        # Place labels in data coordinates so nearby outlier callouts do not collide.
+        placed_label_positions: List[Tuple[float, float]] = []
+        sorted_outliers = sorted(
+            non_gp_out[:8],
+            key=lambda row: (float(row["psi_deg"]), float(row["phi_deg"])),
+        )
+        for r in sorted_outliers:
+            phi_deg = float(r["phi_deg"])
+            psi_deg = float(r["psi_deg"])
+            label_position: Optional[Tuple[float, float]] = None
+            for ring in range(1, 13):
+                offsets = [
+                    (0, 14 * ring),
+                    (0, -14 * ring),
+                    (38 * ring, 0),
+                    (-38 * ring, 0),
+                    (38 * ring, 14 * ring),
+                    (-38 * ring, 14 * ring),
+                    (38 * ring, -14 * ring),
+                    (-38 * ring, -14 * ring),
+                ]
+                for dx, dy in offsets:
+                    candidate = (phi_deg + dx, psi_deg + dy)
+                    if not (-170 <= candidate[0] <= 170 and -170 <= candidate[1] <= 170):
+                        continue
+                    if all(
+                        abs(candidate[0] - placed_x) >= 38
+                        or abs(candidate[1] - placed_y) >= 14
+                        for placed_x, placed_y in placed_label_positions
+                    ):
+                        label_position = candidate
+                        break
+                if label_position is not None:
+                    break
+
+            if label_position is None:
+                grid_candidates = [
+                    (x, y)
+                    for x in range(-160, 161, 40)
+                    for y in range(-160, 161, 20)
+                ]
+                grid_candidates.sort(
+                    key=lambda pos: ((pos[0] - phi_deg) / 38) ** 2
+                    + ((pos[1] - psi_deg) / 14) ** 2
+                )
+                label_position = next(
+                    (
+                        candidate
+                        for candidate in grid_candidates
+                        if all(
+                            abs(candidate[0] - placed_x) >= 38
+                            or abs(candidate[1] - placed_y) >= 14
+                            for placed_x, placed_y in placed_label_positions
+                        )
+                    ),
+                    None,
+                )
+            if label_position is None:
+                raise RuntimeError("Could not place non-overlapping Ramachandran outlier labels.")
+            placed_label_positions.append(label_position)
+            ax0.annotate(
+                f"{r['residue_name'].title()} {r['residue_number']}",
+                xy=(phi_deg, psi_deg),
+                xytext=label_position,
+                textcoords="data",
+                fontsize=6.8,
+                color="#991b1b",
+                fontweight="semibold",
+                zorder=5,
+                arrowprops=dict(
+                    arrowstyle="-",
+                    color="#991b1b",
+                    lw=0.65,
+                    alpha=0.75,
+                ),
+            )
+
+    ax0.axhline(0, color="#475569", linewidth=0.7, linestyle="-", alpha=0.6)
+    ax0.axvline(0, color="#475569", linewidth=0.7, linestyle="-", alpha=0.6)
+    ax0.set_xlim(-180, 180)
+    ax0.set_ylim(-180, 180)
+    ax0.set_xticks([-180, -120, -60, 0, 60, 120, 180])
+    ax0.set_yticks([-180, -120, -60, 0, 60, 120, 180])
+    ax0.set_xlabel("Phi (degrees)")
+    ax0.set_ylabel("Psi (degrees)")
+    ax0.set_title(f"A. Ramachandran Plot ({cid})")
+    ax0.grid(True, linestyle=":", alpha=0.35, color="#64748b")
+
+    stats_txt = (
+        f"Most Favoured: {stats['most_favoured_pct']:.1f}% ({stats['most_favoured_count']})\n"
+        f"Add. Allowed: {stats['additional_allowed_pct']:.1f}% ({stats['additional_allowed_count']})\n"
+        f"Gen. Allowed: {stats['generously_allowed_pct']:.1f}% ({stats['generously_allowed_count']})\n"
+        f"Disallowed: {stats['disallowed_pct']:.1f}% ({stats['disallowed_count']})\n"
+        f"Eval={stats['non_gly_non_pro_evaluated']} | Gly={stats['glycine_residues']} | Pro={stats['proline_residues']}"
+    )
+    ax0.text(
+        0.98,
+        0.02,
+        stats_txt,
+        transform=ax0.transAxes,
+        fontsize=7.3,
+        va="bottom",
+        ha="right",
+        bbox=dict(boxstyle="round,pad=0.35", fc="white", ec="#94a3b8", alpha=0.93),
+        zorder=6,
+    )
+
+    # --- Panel B: Per-Residue pLDDT Confidence Profile ---
+    ax1 = axes[1]
+    res_nums = [int(r["residue_number"]) for r in residue_rows]
+    plddts = [float(r["plddt"]) for r in residue_rows]
+
+    ax1.axhspan(90, 100, color="#1d4ed8", alpha=0.10, label="Very High (>90)")
+    ax1.axhspan(70, 90, color="#0ea5e9", alpha=0.10, label="Confident (70–90)")
+    ax1.axhspan(50, 70, color="#facc15", alpha=0.12, label="Low (50–70)")
+    ax1.axhspan(0, 50, color="#f97316", alpha=0.12, label="Very Low (<50)")
+
+    ax1.plot(res_nums, plddts, color="#0f766e", linewidth=1.35, zorder=3)
+    ax1.axhline(stats["mean_plddt"], color="#0f172a", linestyle="--", linewidth=1.1, label=f"Mean pLDDT ({stats['mean_plddt']:.1f})")
+
+    ax1.set_xlim(min(res_nums), max(res_nums))
+    ax1.set_ylim(0, 103)
+    ax1.set_xlabel("Residue Position (N-terminus -> C-terminus)")
+    ax1.set_ylabel("pLDDT Confidence Score (0–100)")
+    ax1.set_title(f"B. 3D Model Confidence Profile ({cid} — {adj_name})")
+    ax1.legend(frameon=True, facecolor="white", edgecolor="#e2e8f0", fontsize=7.8, loc="lower right", ncol=2)
+    ax1.grid(True, linestyle="--", alpha=0.35)
+
+    plt.tight_layout()
+    fig_path.parent.mkdir(parents=True, exist_ok=True)
+    plt.savefig(fig_path, dpi=300, bbox_inches="tight")
+    plt.close(fig)
+
+
+def write_csv(path: Path, rows: Sequence[Dict[str, Any]]) -> None:
+    if not rows:
+        return
+    fieldnames = list(rows[0].keys())
+    with path.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=fieldnames)
+        writer.writeheader()
+        for r in rows:
+            writer.writerow(r)
+
+
+def update_figure_captions_json(
+    figs_dir: Path,
+    fig_filename: str,
+    metrics_payload: Dict[str, Any],
+) -> None:
+    cap_file = figs_dir / "captions.json"
+    captions: Dict[str, str] = {}
+    if cap_file.exists():
+        try:
+            captions = json.loads(cap_file.read_text(encoding="utf-8"))
+        except Exception:
+            captions = {}
+
+    s = metrics_payload["ramachandran_stats"]
+    p = metrics_payload["parameters"]
+    captions[fig_filename] = (
+        f"Step 2.5 Backbone Dihedral Ramachandran Validation "
+        f"(4-region non-Gly/non-Pro classification; Laskowski et al., 1993) for "
+        f"{metrics_payload['construct_id']} ({metrics_payload['adjuvant_name']}, {s['total_residues']} aa; "
+        f"source: {p['structure_source']}). "
+        f"Panel A shows the backbone dihedral (phi, psi) Ramachandran distribution across "
+        f"{s['non_gly_non_pro_evaluated']} non-Gly/non-Pro internal residues: "
+        f"Most Favoured = {s['most_favoured_pct']}% ({s['most_favoured_count']}), "
+        f"Additional Allowed = {s['additional_allowed_pct']}% ({s['additional_allowed_count']}), "
+        f"Generously Allowed = {s['generously_allowed_pct']}% ({s['generously_allowed_count']}), "
+        f"Disallowed = {s['disallowed_pct']}% ({s['disallowed_count']}); "
+        f"Glycine = {s['glycine_residues']}, Proline = {s['proline_residues']}, End-residues = {s['end_residues']}. "
+        f"Panel B displays the per-residue pLDDT confidence profile (Mean pLDDT = {s['mean_plddt']}, "
+        f"CA steric clashes = {s['ca_steric_clashes']})."
+    )
+    architecture = metrics_payload.get("construct_architecture", {})
+    if architecture:
+        captions["step2_5_final_construct_map.png"] = (
+            f"Publication-ready, sequence-proportional architecture of the validated multi-epitope vaccine "
+            f"{metrics_payload['construct_id']} ({metrics_payload['adjuvant_name']}; "
+            f"{architecture.get('length_aa', s['total_residues'])} aa). The map shows a residue-proportional "
+            f"domain schematic and the complete 60-aa-wrapped sequence, colored by its source component with "
+            f"linker residues highlighted in black. Step 2.4 properties and the Step 2.5 Ramachandran "
+            f"favoured-region percentage are reported in the header. The companion SVG preserves editable text."
+        )
+    cap_file.write_text(json.dumps(captions, indent=2), encoding="utf-8")
+
+
+def write_step_summary_markdown(
+    summary_path: Path,
+    metrics_payload: Dict[str, Any],
+) -> None:
+    s = metrics_payload["ramachandran_stats"]
+    p = metrics_payload["parameters"]
+    af3 = metrics_payload.get("af3_confidences") or {}
+    db_sum = metrics_payload.get("discontinuous_bcell_summary") or {}
+    ds_sum = metrics_payload.get("disulfide_engineering_summary") or {}
+    warnings_list = metrics_payload.get("warnings") or []
+
+    af3_line = (
+        f"- **AlphaFold 3 Confidence Metrics:** `pTM = {af3.get('ptm', 'N/A')}`, "
+        f"`ranking_score = {af3.get('ranking_score', 'N/A')}`, "
+        f"`fraction_disordered = {af3.get('fraction_disordered', 'N/A')}`, "
+        f"`has_clash = {af3.get('has_clash', 'N/A')}`.\n"
+        if af3
+        else ""
+    )
+    warn_md = (
+        "\n".join(f"- **Warning:** {w}" for w in warnings_list)
+        if warnings_list
+        else "- No stereochemical or confidence warnings triggered."
+    )
+
+    md_text = f"""# Step 2.5: Tertiary 3D Structure & Ramachandran Plot Validation
+
+## 1. Scientific Rationale & Method
+
+- **Target Construct:** **{metrics_payload['construct_id']}** (`{metrics_payload['adjuvant_name']}`, `{s['total_residues']} aa`).
+- **3D Structure Source:** `{p['structure_source']}` (`{p['input_format']}`), converted to docking-ready PDB (`structures/step2_5_final_vaccine.pdb`).
+- **Stereochemical & Surface Audit Protocol:** Backbone `(phi, psi)` dihedrals were computed via Biopython `PPBuilder` and evaluated against the 4-region non-Gly/non-Pro Ramachandran standard (Laskowski et al., 1993). Secondary structure content (`Helix`/`Sheet`/`Coil`) was derived from `(phi, psi)` quadrants, conformational B-cell patches were clustered from `ShrakeRupley` SASA (`>= 25.0 Å²`) and 3D ellipsoid protrusion index (`PI >= 0.50`, `<= 6.0 Å`), and non-Cys disulfide engineering pairs (`|Δseq| >= 6`, `CB–CB` `3.0–5.5 Å`) were catalogued.
+
+## 2. Key Deterministic Findings
+
+- **Model Confidence (pLDDT):** Mean pLDDT = **`{s['mean_plddt']}`** | Median pLDDT = `{s['median_plddt']}` | Residues `>= 70`: `{s['pct_residues_plddt_ge_70']}%`.
+{af3_line}- **Secondary Structure Content:** Alpha-Helix **`{s.get('helix_pct', 0.0)}%`** | Beta-Sheet **`{s.get('sheet_pct', 0.0)}%`** | Coil/Loop **`{s.get('coil_pct', 0.0)}%`**.
+- **Discontinuous B-Cell Surface Patches (ElliPro-style):** **`{db_sum.get('patch_count', 0)}`** conformational patches covering `{db_sum.get('total_patch_residues', 0)}` exposed residues (Top patch mean PI = `{db_sum.get('top_patch_score', 0.0)}`, size = `{db_sum.get('top_patch_size', 0)}` residues).
+- **Disulfide Engineering Candidates:** **`{ds_sum.get('candidate_pairs_count', 0)}`** non-adjacent residue pairs (`{ds_sum.get('ideal_pairs_count', 0)}` `IDEAL` geometry).
+- **Steric Clashes (CA–CA `< 2.0 Å`):** `{s['ca_steric_clashes']}`.
+
+| Ramachandran Region | Residue Count | Percentage (%) | Benchmark / Note |
+| :--- | :---: | :---: | :--- |
+| **Most Favoured Regions [A, B, L]** | **{s['most_favoured_count']}** | **{s['most_favoured_pct']}%** | Good-quality target `>= 90.0%` |
+| Additional Allowed Regions [a, b, l, p] | {s['additional_allowed_count']} | {s['additional_allowed_pct']}% | Combined Favoured + Allowed = **{s['favoured_plus_allowed_pct']}%** |
+| Generously Allowed Regions [~a, ~b, ~l, ~p] | {s['generously_allowed_count']} | {s['generously_allowed_pct']}% | — |
+| Disallowed Regions [XX] (Outliers) | {s['disallowed_count']} | {s['disallowed_pct']}% | Lower is better (`< 5.0%`) |
+| *Number of non-Glycine & non-Proline residues (Denominator)* | *{s['non_gly_non_pro_evaluated']}* | *100.0%* | *Standard non-Gly/non-Pro denominator* |
+| *End-residues (excl. Gly and Pro)* | *{s['end_residues']}* | *—* | *Excluded from % denominator* |
+| *Glycine residues (shown as triangles)* | *{s['glycine_residues']}* | *—* | *Excluded from % denominator* |
+| *Proline residues* | *{s['proline_residues']}* | *—* | *Excluded from % denominator* |
+| **Total number of residues** | **{s['total_residues']}** | **—** | — |
+
+## 3. QC Assessment & Transparency Notes
+
+- **Status:** `{metrics_payload['status']}` (`qc_status`: `{metrics_payload['qc_status']}`).
+{warn_md}
+
+### Output Files (Handoff to Step 2.6 — TLR4 Molecular Docking)
+
+- Docking-ready 3D PDB structure: `structures/step2_5_final_vaccine.pdb`
+- Per-residue Ramachandran & pLDDT table: `tables/step2_5_ramachandran_residues.csv`
+- Ramachandran & secondary structure summary: `tables/step2_5_structure_summary.csv`
+- Discontinuous conformational B-cell patches: `tables/step2_5_discontinuous_bcell.csv`
+- Disulfide engineering candidate pairs: `tables/step2_5_disulfide_candidates.csv`
+- 300 DPI Ramachandran & pLDDT figure: `figures/step2_5_structure_validation.png`
+- Final selected construct architecture map (PNG & SVG): `figures/step2_5_final_construct_map.png`, `figures/step2_5_final_construct_map.svg`
+"""
+    summary_path.write_text(md_text, encoding="utf-8")
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Step 2.5: Tertiary 3D Structure Prediction/Ingestion & Ramachandran Validation."
+    )
+    parser.add_argument("--run-dir", required=True, help="Active run directory (e.g. results/GSE52778_run).")
+    parser.add_argument(
+        "--eligible-fasta",
+        default=None,
+        help="Optional override path to step2_4_eligible_constructs.fasta.",
+    )
+    parser.add_argument(
+        "--construct-id",
+        default=None,
+        help="Optional construct ID to validate (default: top-ranked construct in eligible FASTA).",
+    )
+    parser.add_argument(
+        "--export-af3",
+        action="store_true",
+        help="Option 1a: Export AlphaFold 3 JSON & FASTA for free web server submission, then exit.",
+    )
+    parser.add_argument(
+        "--structure-file",
+        default=None,
+        help="Option 1b: Path to downloaded AlphaFold 3 (.cif/.mmcif) or ColabFold/Robetta (.pdb) 3D model.",
+    )
+    parser.add_argument(
+        "--use-esmfold",
+        action="store_true",
+        help="Option 2: Predict 3D structure automatically via zero-key Meta ESMFold API (only for <= 400 aa).",
+    )
+    parser.add_argument(
+        "--min-favoured-pct",
+        type=float,
+        default=85.0,
+        help="Minimum Ramachandran Most Favoured % for PASS status (default: 85.0; >=90% ideal).",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=180,
+        help="HTTP timeout in seconds for ESMFold API (default: 180).",
+    )
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    run_dir = Path(args.run_dir)
+    tables_dir = run_dir / "tables"
+    seqs_dir = run_dir / "sequences"
+    structures_dir = run_dir / "structures"
+    metrics_dir = run_dir / "metrics"
+    figs_dir = run_dir / "figures"
+
+    for d in (tables_dir, seqs_dir, structures_dir, metrics_dir, figs_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    eligible_fasta = Path(args.eligible_fasta) if args.eligible_fasta else (seqs_dir / "step2_4_eligible_constructs.fasta")
+    cid, adj_name, seq = load_eligible_construct(eligible_fasta, args.construct_id)
+
+    # Mode 1a: Export AlphaFold 3 / ColabFold inputs
+    if args.export_af3:
+        af3_json, fasta_out = export_af3_inputs(structures_dir, cid, adj_name, seq)
+        print(f"[Step 2.5] Exported AlphaFold 3 Server JSON -> {af3_json}")
+        print(f"[Step 2.5] Exported clean FASTA -> {fasta_out}")
+        print(f"[Step 2.5] Construct: {cid} ({adj_name}, {len(seq)} aa)")
+        print("[Step 2.5] Free Zero-Key 3D Prediction Servers (Globally Accessible):")
+        print("  1. AlphaFold 3 Server (Recommended): https://alphafoldserver.com")
+        print("     -> Upload JSON or paste sequence, download ZIP, and pass fold_*_model_0.cif to --structure-file")
+        print("  2. ColabFold (AlphaFold2 on Google Colab): https://colab.research.google.com/github/sokrypton/ColabFold/blob/main/AlphaFold2.ipynb")
+        return 0
+
+    final_pdb_path = structures_dir / "step2_5_final_vaccine.pdb"
+
+    # Mode 2: Zero-Key ESMFold API (strictly <= 400 aa)
+    if args.use_esmfold and not args.structure_file:
+        if len(seq) > ESMFOLD_MAX_LEN:
+            af3_json, fasta_out = export_af3_inputs(structures_dir, cid, adj_name, seq)
+            print(
+                f"[Step 2.5] Construct {cid} is {len(seq)} aa (> {ESMFOLD_MAX_LEN} aa ESMFold API limit). "
+                f"Automatically exported AlphaFold 3 inputs -> {af3_json} & {fasta_out}. "
+                "Please fold on https://alphafoldserver.com and rerun with --structure-file <path_to_model_0.cif>.",
+                flush=True,
+            )
+            return 2
+        print(f"[Step 2.5] Predicting 3D structure via Meta ESMFold API ({cid}, {len(seq)} aa)...", flush=True)
+        raw_esm_pdb = structures_dir / f"{cid}_esmfold_raw.pdb"
+        fetch_esmfold_pdb(seq, raw_esm_pdb, timeout=args.timeout)
+        structure_input = raw_esm_pdb
+        source_label = "Option 2: Meta ESMFold Public API (Zero-Key)"
+    elif args.structure_file:
+        structure_input = Path(args.structure_file)
+        source_label = f"Option 1: External 3D Server ({structure_input.name})"
+    else:
+        raise ValueError(
+            "Provide --structure-file <path_to_cif_or_pdb> (Option 1), --export-af3 (to export AlphaFold 3 inputs), "
+            "or --use-esmfold (Option 2, <= 400 aa)."
+        )
+
+    structure_input, af3_confidences = resolve_structure_input(structure_input, structures_dir)
+    print(f"[Step 2.5] Parsing 3D structure & converting to docking-ready PDB -> {final_pdb_path} ...", flush=True)
+    model, src_fmt = parse_and_convert_structure(structure_input, final_pdb_path)
+
+    print("[Step 2.5] Running backbone dihedral Ramachandran, SASA patch & disulfide scans...", flush=True)
+    residue_rows, stats = analyze_structure_ramachandran_and_plddt(model)
+    patch_rows, patch_summary = predict_discontinuous_bcell_patches(model)
+    disulfide_rows, disulfide_summary = scan_disulfide_candidates(model)
+
+    residues_csv = tables_dir / "step2_5_ramachandran_residues.csv"
+    summary_csv = tables_dir / "step2_5_structure_summary.csv"
+    discont_csv = tables_dir / "step2_5_discontinuous_bcell.csv"
+    disulfide_csv = tables_dir / "step2_5_disulfide_candidates.csv"
+    fig_path = figs_dir / "step2_5_structure_validation.png"
+    construct_map_png = figs_dir / "step2_5_final_construct_map.png"
+    construct_map_svg = figs_dir / "step2_5_final_construct_map.svg"
+    metrics_path = metrics_dir / "step2_5_metrics.json"
+    summary_md_path = metrics_dir / "step2_5_summary.md"
+    components = load_construct_architecture_blocks(run_dir, cid, adj_name, seq)
+    construct_evaluation = load_step2_4_construct_metrics(tables_dir, cid)
+
+    write_csv(residues_csv, residue_rows)
+    write_csv(
+        summary_csv,
+        [
+            {
+                "construct_id": cid,
+                "adjuvant_name": adj_name,
+                "structure_source": source_label,
+                "input_format": src_fmt,
+                **stats,
+            }
+        ],
+    )
+    if patch_rows:
+        write_csv(discont_csv, patch_rows)
+    else:
+        with discont_csv.open("w", newline="", encoding="utf-8") as fh:
+            csv.writer(fh).writerow(["patch_id", "residue_count", "mean_protrusion_index", "max_protrusion_index", "mean_sasa_a2", "residues"])
+    if disulfide_rows:
+        write_csv(disulfide_csv, disulfide_rows)
+    else:
+        with disulfide_csv.open("w", newline="", encoding="utf-8") as fh:
+            csv.writer(fh).writerow(["pair_id", "res1", "res2", "seq_separation", "ca_ca_dist_a", "cb_cb_dist_a", "geometry_grade"])
+
+    generate_structure_validation_figure(fig_path, cid, adj_name, residue_rows, stats)
+    generate_final_construct_map_figure(
+        construct_map_png,
+        construct_map_svg,
+        cid,
+        adj_name,
+        seq,
+        components,
+        construct_evaluation,
+        stats,
+    )
+
+    warnings_list: List[str] = []
+    if stats["mean_plddt"] < 70.0:
+        warnings_list.append(
+            f"Low mean pLDDT ({stats['mean_plddt']} < 70.0; only {stats['pct_residues_plddt_ge_70']}% residues >= 70), "
+            "typical of flexible multi-epitope linker regions."
+        )
+    if af3_confidences:
+        ptm_val = af3_confidences.get("ptm")
+        frac_dis = af3_confidences.get("fraction_disordered")
+        if ptm_val is not None and float(ptm_val) < 0.50:
+            warnings_list.append(f"Low AlphaFold 3 global pTM ({ptm_val} < 0.50); interpret global domain packing cautiously.")
+        if frac_dis is not None and float(frac_dis) > 0.30:
+            warnings_list.append(f"High AlphaFold 3 predicted disordered fraction ({frac_dis} > 0.30).")
+    if stats["most_favoured_pct"] < args.min_favoured_pct:
+        warnings_list.append(
+            f"Ramachandran Most Favoured % ({stats['most_favoured_pct']}%) is below threshold ({args.min_favoured_pct}%)."
+        )
+    if stats["ca_steric_clashes"] > 0:
+        warnings_list.append(f"Detected {stats['ca_steric_clashes']} non-adjacent CA-CA steric clash(es) (< 2.0 A).")
+
+    qc_pass = stats["most_favoured_pct"] >= args.min_favoured_pct and stats["favoured_plus_allowed_pct"] >= 95.0
+    run_status = "PASS" if qc_pass else "WARN"
+
+    metrics_payload = {
+        "step": "2.5_structure_validation",
+        "step_name": "Tertiary 3D Structure & Ramachandran Validation",
+        "status": run_status,
+        "qc_status": run_status,
+        "construct_id": cid,
+        "adjuvant_name": adj_name,
+        "input_structure_file": str(structure_input),
+        "parameters": {
+            "structure_source": source_label,
+            "input_format": src_fmt,
+            "ramachandran_standard": (
+                "Backbone Dihedral Ramachandran Validation "
+                "(4-region non-Gly/non-Pro classification; Laskowski et al., 1993)"
+            ),
+            "min_favoured_pct": args.min_favoured_pct,
+        },
+        "ramachandran_stats": stats,
+        "discontinuous_bcell_summary": patch_summary,
+        "disulfide_engineering_summary": disulfide_summary,
+        "construct_architecture": {
+            "length_aa": len(seq),
+            "component_count": sum(1 for block in components if block["component_type"] != "Linker"),
+            "linker_segment_count": sum(1 for block in components if block["component_type"] == "Linker"),
+            "source": (
+                "tables/step2_3_construct_components.csv"
+                if (tables_dir / "step2_3_construct_components.csv").exists()
+                else "sequence and Step 2.3 architecture metadata"
+            ),
+        },
+        "outputs": {
+            "tables": [
+                str(summary_csv),
+                str(residues_csv),
+                str(discont_csv),
+                str(disulfide_csv),
+            ],
+            "figures": [str(fig_path), str(construct_map_png)],
+            "final_vaccine_pdb": str(final_pdb_path),
+            "structure_summary_csv": str(summary_csv),
+            "ramachandran_residues_csv": str(residues_csv),
+            "discontinuous_bcell_csv": str(discont_csv),
+            "disulfide_candidates_csv": str(disulfide_csv),
+            "summary_figure": str(fig_path),
+            "final_construct_map_png": str(construct_map_png),
+            "final_construct_map_svg": str(construct_map_svg),
+            "summary_markdown": str(summary_md_path),
+        },
+        "warnings": warnings_list,
+    }
+    if af3_confidences is not None:
+        metrics_payload["af3_confidences"] = af3_confidences
+
+    metrics_path.write_text(json.dumps(metrics_payload, indent=2), encoding="utf-8")
+    update_figure_captions_json(figs_dir, fig_path.name, metrics_payload)
+    write_step_summary_markdown(summary_md_path, metrics_payload)
+
+    print(
+        f"[Step 2.5] Completed ({run_status}). {cid}: Most Favoured = {stats['most_favoured_pct']}%, "
+        f"Favoured+Allowed = {stats['favoured_plus_allowed_pct']}%, Disallowed = {stats['disallowed_pct']}%, "
+        f"Mean pLDDT = {stats['mean_plddt']} | PDB -> {final_pdb_path}",
+        flush=True,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

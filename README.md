@@ -56,6 +56,19 @@ results/<run_name>/
 
 ---
 
+## Stage 2 Epitope Prediction Overview
+
+| Step | Script | Peer-Reviewed Methods & Outputs |
+| :--- | :--- | :--- |
+| **2.1a** | `06_ectodomain_extraction.py` | UniProt topology and extracellular ectodomain extraction |
+| **2.1b** | `07_vital_tissue_safety.py` | Human Protein Atlas and GTEx vital-tissue safety audit |
+| **2.1c** | `08_antigen_screening.py` | Parent ectodomain antigenicity, allergenicity, and toxicity screening |
+| **2.2a** | `09_epitope_prediction.py` | Official IEDB Next-Generation API: MHC-I / MHC-II EL predictions with IEDB human reference allele panels and rank-based prioritization, plus BepiPred-3.0 linear B-cell candidates |
+
+Step 2.2a preserves all API-scored peptide rows for inspection and separately exports prioritized candidates. HLA alleles represent the **host**, not necessarily the antigen's source organism; for population-specific work, select a justified allele set and evaluate population coverage. B-cell peptide windows are script-derived candidates, not experimentally validated epitopes.
+
+---
+
 ## Quick Install & Agent Integration (1-Command Setup)
 
 No manual cloning required. Install this skill directly into your AI coding agent using the universal **Agent Skills CLI** (requires Node.js):

@@ -1,0 +1,1192 @@
+#!/usr/bin/env python3
+"""
+Step 2.3: Dynamic Multi-Epitope Subunit Vaccine (MESV) Construct Assembly & Domain Architecture.
+
+Zero-hardcoding modular design:
+- Reads shortlisted vaccine epitopes from `<run_dir>/tables/step2_2c_master_selected_epitopes.csv`
+  (or `--master-csv <path>`).
+- Accepts 1 or more adjuvants dynamically via `--adjuvant` (repeatable) or `--adjuvants-file`
+  (JSON/CSV), supporting:
+    * Official UniProtKB accessions (live-fetched from `rest.uniprot.org/uniprotkb/{acc}.json`,
+      automatically extracting the mature functional chain by stripping Signal/Propeptide
+      unless `--full-adjuvant-seq` is set), OR
+    * Researcher-supplied raw amino acid sequences (`SEQ:<sequence>`).
+- Assembles N-to-C vaccine constructs with configurable linkers (`EAAAK`, `AAY`, `GPGPG`, `KK`),
+  block ordering (`CTL,HTL,BCELL`), optional universal helper epitope (`PADRE`, ON by default),
+  and optional C-terminal 6xHis tag (OFF by default; reserved for in-silico cloning).
+- Validates sequence integrity (standard 20 amino acids, 100% epitope retention, exact coordinate
+  accounting) and writes FASTA, architecture & component coordinate CSVs, a 300 DPI domain
+  schematic figure, updated `figures/captions.json`, `metrics/step2_3_metrics.json`, and
+  `metrics/step2_3_summary.md`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import gzip
+import json
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+try:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.patches as patches
+    import matplotlib.pyplot as plt
+except Exception:  # pragma: no cover
+    plt = None
+    patches = None
+
+
+UNIPROT_ENTRY_URL = "https://rest.uniprot.org/uniprotkb/{accession}.json"
+VALID_AA_RE = re.compile(r"^[ACDEFGHIKLMNPQRSTVWY]+$")
+UNIPROT_ACC_RE = re.compile(
+    r"^(?:[OPQ][0-9][A-Z0-9]{3}[0-9]|[A-NR-Z][0-9](?:[A-Z][A-Z0-9]{2}[0-9]){1,2})$",
+    re.IGNORECASE,
+)
+
+DEFAULT_PADRE_SEQ = "AKFVAAWTLKAAA"
+DEFAULT_HIS_TAG_SEQ = "HHHHHH"
+
+
+@dataclass
+class AdjuvantSpec:
+    label: str
+    source_type: str  # "uniprot" | "raw_sequence"
+    uniprot_id: str
+    sequence: str
+    region_note: str
+    organism: str
+    rationale: str
+
+
+@dataclass
+class EpitopeRecord:
+    selection_order: int
+    epitope_type: str  # MHC-I | MHC-II | Linear-B-cell
+    epitope: str
+    gene_symbol: str
+    uniprot_accession: str
+
+
+@dataclass
+class ConstructSegment:
+    construct_id: str
+    segment_index: int
+    component_type: str  # Adjuvant | Linker | PADRE | MHC-I | MHC-II | Linear-B-cell | Tag
+    component_name: str
+    sequence: str
+    start_pos: int  # 1-based inclusive
+    end_pos: int  # 1-based inclusive
+    length_aa: int
+
+
+def _clean_aa(seq: str, field_name: str) -> str:
+    cleaned = re.sub(r"\s+", "", str(seq or "")).upper()
+    if not cleaned:
+        raise ValueError(f"{field_name} cannot be empty.")
+    if not VALID_AA_RE.match(cleaned):
+        invalid = sorted(set(re.findall(r"[^ACDEFGHIKLMNPQRSTVWY]", cleaned)))
+        raise ValueError(f"{field_name} contains non-standard amino acid characters: {invalid}")
+    return cleaned
+
+
+def _fetch_json(url: str, timeout: int = 60, retries: int = 3) -> Dict[str, Any]:
+    last_err: Optional[Exception] = None
+    for attempt in range(1, retries + 1):
+        try:
+            req = urllib.request.Request(
+                url,
+                headers={"Accept": "application/json", "User-Agent": "mesv-bio-skill/2.3"},
+                method="GET",
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if resp.status == 200:
+                    return json.loads(resp.read().decode("utf-8", errors="replace"))
+                raise RuntimeError(f"HTTP {resp.status} from {url}")
+        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, json.JSONDecodeError, RuntimeError) as exc:
+            last_err = exc
+            if attempt < retries:
+                time.sleep(1.5 * attempt)
+    raise RuntimeError(f"Failed to fetch UniProtKB entry from {url} after {retries} attempts: {last_err}")
+
+
+def run_uniprot_preflight(accession: str, timeout: int = 30) -> None:
+    """Lightweight canary check against official UniProtKB REST API before full adjuvant retrieval."""
+    probe_url = f"https://rest.uniprot.org/uniprotkb/{urllib.parse.quote(accession, safe='')}.json?fields=accession"
+    data = _fetch_json(probe_url, timeout=timeout, retries=2)
+    if str(data.get("primaryAccession") or "").upper() != accession.upper():
+        raise RuntimeError(f"UniProtKB preflight failed for accession '{accession}'.")
+
+
+def _extract_mature_sequence_from_uniprot(
+    entry: Dict[str, Any],
+    keep_full_precursor: bool,
+) -> Tuple[str, str]:
+    """
+    Extracts the mature functional peptide/chain from a UniProtKB JSON entry by stripping
+    Signal and Propeptide regions (or selecting the primary Peptide/Chain feature) unless
+    `keep_full_precursor=True`.
+    """
+    full_seq = _clean_aa(entry.get("sequence", {}).get("value", ""), "UniProt sequence")
+    full_len = len(full_seq)
+    if keep_full_precursor:
+        return full_seq, f"1-{full_len} (full precursor)"
+
+    features = entry.get("features") or []
+    mature_candidates: List[Tuple[int, int, str]] = []
+    strip_end = 0
+
+    for feat in features:
+        ftype = str(feat.get("type") or "").strip()
+        loc = feat.get("location") or {}
+        s_val = (loc.get("start") or {}).get("value")
+        e_val = (loc.get("end") or {}).get("value")
+        if not isinstance(s_val, int) or not isinstance(e_val, int):
+            continue
+        if ftype in {"Signal", "Propeptide"} and s_val <= strip_end + 5:
+            strip_end = max(strip_end, e_val)
+        elif ftype in {"Chain", "Peptide"}:
+            mature_candidates.append((s_val, e_val, ftype))
+
+    if mature_candidates:
+        # Prefer the longest annotated Chain/Peptide feature (typically the mature functional form)
+        mature_candidates.sort(key=lambda x: (-(x[1] - x[0] + 1), x[0]))
+        s_pos, e_pos, ftype = mature_candidates[0]
+        if 1 <= s_pos <= e_pos <= full_len:
+            trimmed = full_seq[s_pos - 1 : e_pos]
+            note = f"{s_pos}-{e_pos} (mature {ftype.lower()})" if (s_pos > 1 or e_pos < full_len) else f"1-{full_len} (full mature chain)"
+            return trimmed, note
+
+    if 0 < strip_end < full_len - 10:
+        trimmed = full_seq[strip_end:]
+        return trimmed, f"{strip_end + 1}-{full_len} (signal/propeptide stripped)"
+
+    return full_seq, f"1-{full_len} (full chain)"
+
+
+def _extract_uniprot_metadata(entry: Dict[str, Any], fallback_label: str) -> Tuple[str, str]:
+    protein_desc = entry.get("proteinDescription") or {}
+    rec_name = (
+        ((protein_desc.get("recommendedName") or {}).get("fullName") or {}).get("value")
+        or ""
+    ).strip()
+    genes = entry.get("genes") or []
+    gene_name = ""
+    if genes and isinstance(genes[0], dict):
+        gene_name = str(((genes[0].get("geneName") or {}).get("value")) or "").strip()
+    organism = str((entry.get("organism") or {}).get("scientificName") or "Unknown").strip()
+    display = fallback_label or gene_name or rec_name or str(entry.get("primaryAccession") or "Adjuvant")
+    return display, organism
+
+
+def resolve_adjuvant_spec(
+    raw_spec: str,
+    cache_dir: Path,
+    keep_full_precursor: bool,
+    timeout: int,
+) -> AdjuvantSpec:
+    """
+    Parses a single adjuvant specification string:
+      - `Label|UniProtID|Biological rationale`
+      - `Label|SEQ:<raw_aa>|Biological rationale`
+      - `UniProtID` (auto-labeled from UniProt)
+      - `SEQ:<raw_aa>`
+    """
+    parts = [p.strip() for p in raw_spec.split("|")]
+    label = ""
+    token = ""
+    rationale = ""
+
+    if len(parts) == 1:
+        token = parts[0]
+    elif len(parts) == 2:
+        label, token = parts[0], parts[1]
+    else:
+        label = parts[0]
+        token = parts[1]
+        rationale = " | ".join(parts[2:]).strip()
+
+    if token.upper().startswith("SEQ:"):
+        seq = _clean_aa(token[4:], f"Adjuvant sequence ({label or 'custom'})")
+        return AdjuvantSpec(
+            label=label or "Custom_Adjuvant",
+            source_type="raw_sequence",
+            uniprot_id="N/A (researcher sequence)",
+            sequence=seq,
+            region_note=f"1-{len(seq)} (researcher-provided)",
+            organism="User-specified",
+            rationale=rationale or "Researcher-provided custom adjuvant sequence.",
+        )
+
+    if UNIPROT_ACC_RE.match(token):
+        acc = token.upper()
+        cache_file = cache_dir / f"uniprot_{acc}.json"
+        if cache_file.exists():
+            entry = json.loads(cache_file.read_text(encoding="utf-8"))
+        else:
+            url = UNIPROT_ENTRY_URL.format(accession=urllib.parse.quote(acc, safe=""))
+            entry = _fetch_json(url, timeout=timeout)
+            cache_file.write_text(json.dumps(entry, indent=2), encoding="utf-8")
+
+        seq, region_note = _extract_mature_sequence_from_uniprot(entry, keep_full_precursor)
+        display_name, organism = _extract_uniprot_metadata(entry, label)
+        return AdjuvantSpec(
+            label=display_name,
+            source_type="uniprot",
+            uniprot_id=acc,
+            sequence=seq,
+            region_note=region_note,
+            organism=organism,
+            rationale=rationale or f"Live-fetched mature adjuvant sequence from UniProtKB ({acc}; {organism}).",
+        )
+
+    # Fallback: if token is a pure amino acid sequence >= 15 aa
+    cleaned = re.sub(r"\s+", "", token).upper()
+    if len(cleaned) >= 15 and VALID_AA_RE.match(cleaned):
+        return AdjuvantSpec(
+            label=label or "Custom_Adjuvant",
+            source_type="raw_sequence",
+            uniprot_id="N/A (researcher sequence)",
+            sequence=cleaned,
+            region_note=f"1-{len(cleaned)} (researcher-provided)",
+            organism="User-specified",
+            rationale=rationale or "Researcher-provided custom adjuvant sequence.",
+        )
+
+    raise ValueError(
+        f"Invalid adjuvant specification '{raw_spec}'. Provide a valid UniProt accession "
+        "(e.g. 'hBD-3|P81534|TLR4/CCR6 DC activator') or raw sequence ('Custom|SEQ:GIINTLQK...|Rationale')."
+    )
+
+
+def load_adjuvants_from_file(file_path: Path) -> List[str]:
+    if not file_path.exists():
+        raise FileNotFoundError(f"Adjuvants specification file not found: {file_path}")
+    specs: List[str] = []
+    if file_path.suffix.lower() == ".json":
+        payload = json.loads(file_path.read_text(encoding="utf-8-sig"))
+        if not isinstance(payload, list):
+            raise ValueError("JSON adjuvants file must contain a list of objects or strings.")
+        for item in payload:
+            if isinstance(item, str):
+                specs.append(item)
+            elif isinstance(item, dict):
+                lbl = str(item.get("label") or item.get("name") or "").strip()
+                uid = str(item.get("uniprot_id") or item.get("accession") or "").strip()
+                seq = str(item.get("sequence") or "").strip()
+                rat = str(item.get("rationale") or item.get("reason") or "").strip()
+                token = f"SEQ:{seq}" if seq and not uid else uid
+                specs.append(f"{lbl}|{token}|{rat}")
+    elif file_path.suffix.lower() == ".csv":
+        with file_path.open("r", newline="", encoding="utf-8-sig") as fh:
+            for row in csv.DictReader(fh):
+                lbl = str(row.get("label") or row.get("name") or "").strip()
+                uid = str(row.get("uniprot_id") or row.get("accession") or "").strip()
+                seq = str(row.get("sequence") or "").strip()
+                rat = str(row.get("rationale") or row.get("reason") or "").strip()
+                token = f"SEQ:{seq}" if seq and not uid else uid
+                if token:
+                    specs.append(f"{lbl}|{token}|{rat}")
+    else:
+        for line in file_path.read_text(encoding="utf-8-sig").splitlines():
+            s = line.strip()
+            if s and not s.startswith("#"):
+                specs.append(s)
+    return specs
+
+
+def load_selected_epitopes(master_csv: Path) -> Dict[str, List[EpitopeRecord]]:
+    if not master_csv.exists():
+        raise FileNotFoundError(
+            f"Step 2.2c master selected epitopes CSV not found: {master_csv}. "
+            "Run scripts/11_epitope_shortlisting.py first."
+        )
+
+    grouped: Dict[str, List[EpitopeRecord]] = {
+        "CTL": [],
+        "HTL": [],
+        "BCELL": [],
+    }
+    with master_csv.open("r", newline="", encoding="utf-8-sig") as fh:
+        for idx, row in enumerate(csv.DictReader(fh), start=1):
+            raw_type = str(row.get("epitope_type") or "").strip()
+            seq = _clean_aa(row.get("epitope") or "", f"Epitope row {idx}")
+            gene = str(row.get("primary_gene_symbol") or row.get("gene_symbols") or "Unknown").strip()
+            acc = str(row.get("primary_uniprot_accession") or "Unknown").strip()
+            order = int(float(row.get("selection_order") or idx))
+
+            low = raw_type.lower()
+            if low in {"mhc-i", "ctl", "mhc_i"}:
+                grouped["CTL"].append(EpitopeRecord(order, "MHC-I", seq, gene, acc))
+            elif low in {"mhc-ii", "htl", "mhc_ii"}:
+                grouped["HTL"].append(EpitopeRecord(order, "MHC-II", seq, gene, acc))
+            elif "b-cell" in low or "bcell" in low or "linear" in low:
+                grouped["BCELL"].append(EpitopeRecord(order, "Linear-B-cell", seq, gene, acc))
+
+    for key in grouped:
+        grouped[key].sort(key=lambda e: e.selection_order)
+    return grouped
+
+
+def parse_block_order(raw_order: str) -> List[str]:
+    aliases = {
+        "CTL": "CTL",
+        "MHC-I": "CTL",
+        "MHCI": "CTL",
+        "HTL": "HTL",
+        "MHC-II": "HTL",
+        "MHCII": "HTL",
+        "BCELL": "BCELL",
+        "B-CELL": "BCELL",
+        "LBL": "BCELL",
+        "LINEAR-B-CELL": "BCELL",
+    }
+    tokens = [t.strip().upper() for t in re.split(r"[,;\->\s]+", raw_order) if t.strip()]
+    order: List[str] = []
+    for t in tokens:
+        mapped = aliases.get(t)
+        if not mapped:
+            raise ValueError(f"Unknown epitope block '{t}' in --block-order. Use CTL, HTL, BCELL.")
+        if mapped not in order:
+            order.append(mapped)
+    if not order:
+        raise ValueError("--block-order cannot be empty.")
+    return order
+
+
+def assemble_single_construct(
+    construct_id: str,
+    adjuvant: AdjuvantSpec,
+    epitopes_by_block: Dict[str, List[EpitopeRecord]],
+    block_order: Sequence[str],
+    adjuvant_linker: str,
+    block_linkers: Dict[str, str],
+    padre_seq: Optional[str],
+    his_tag_seq: Optional[str],
+) -> Tuple[str, List[ConstructSegment]]:
+    """
+    Assembles a complete N-to-C MESV construct and records exact 1-based residue coordinates
+    for every component.
+    """
+    segments: List[ConstructSegment] = []
+    cursor = 1
+
+    def _append(comp_type: str, comp_name: str, seq: str) -> None:
+        nonlocal cursor
+        s_len = len(seq)
+        segments.append(
+            ConstructSegment(
+                construct_id=construct_id,
+                segment_index=len(segments) + 1,
+                component_type=comp_type,
+                component_name=comp_name,
+                sequence=seq,
+                start_pos=cursor,
+                end_pos=cursor + s_len - 1,
+                length_aa=s_len,
+            )
+        )
+        cursor += s_len
+
+    # 1. N-terminal Adjuvant + rigid linker
+    _append("Adjuvant", f"{adjuvant.label} ({adjuvant.uniprot_id})", adjuvant.sequence)
+    _append("Linker", f"Adjuvant Linker ({adjuvant_linker})", adjuvant_linker)
+
+    # 2. Optional PADRE universal T-helper epitope + rigid linker
+    if padre_seq:
+        _append("PADRE", "Universal PADRE Helper Epitope", padre_seq)
+        _append("Linker", f"PADRE Linker ({adjuvant_linker})", adjuvant_linker)
+
+    # 3. Epitope blocks in requested order
+    active_blocks = [b for b in block_order if epitopes_by_block.get(b)]
+    for b_idx, block_key in enumerate(active_blocks):
+        ep_list = epitopes_by_block[block_key]
+        linker = block_linkers[block_key]
+        is_last_block = b_idx == len(active_blocks) - 1
+
+        for e_idx, ep in enumerate(ep_list):
+            _append(ep.epitope_type, f"{ep.epitope} [{ep.gene_symbol}]", ep.epitope)
+            is_last_in_block = e_idx == len(ep_list) - 1
+            if not is_last_in_block or not is_last_block:
+                _append("Linker", f"{block_key} Linker ({linker})", linker)
+
+    # 4. Optional C-terminal His-tag (OFF by default)
+    if his_tag_seq:
+        _append("Tag", f"C-Terminal His-Tag ({his_tag_seq})", his_tag_seq)
+
+    full_seq = "".join(seg.sequence for seg in segments)
+
+    # Strict authenticity & integrity verification
+    _clean_aa(full_seq, f"{construct_id} assembled sequence")
+    if len(full_seq) != cursor - 1:
+        raise RuntimeError(f"Coordinate length mismatch in {construct_id}.")
+    for b_key in active_blocks:
+        for ep in epitopes_by_block[b_key]:
+            if ep.epitope not in full_seq:
+                raise RuntimeError(f"Epitope '{ep.epitope}' missing from assembled {construct_id}.")
+
+    return full_seq, segments
+
+
+def _find_cached_db(data_dir: Path, candidates: Sequence[str]) -> Optional[Path]:
+    for name in candidates:
+        p = data_dir / name
+        if p.exists() and p.stat().st_size > 100:
+            return p
+    return None
+
+
+def _iter_fasta_records(path: Path) -> Iterable[Tuple[str, str]]:
+    opener = gzip.open if path.suffix.lower() == ".gz" else open
+    cur_acc = ""
+    cur_seq: List[str] = []
+    with opener(path, "rt", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            s = line.strip()
+            if not s:
+                continue
+            if s.startswith(">"):
+                if cur_acc and cur_seq:
+                    yield cur_acc, "".join(cur_seq).upper()
+                parts = s[1:].split("|")
+                cur_acc = parts[1].strip().upper() if len(parts) >= 2 else s[1:].split()[0].strip().upper()
+                cur_seq = []
+            else:
+                cur_seq.append(s)
+        if cur_acc and cur_seq:
+            yield cur_acc, "".join(cur_seq).upper()
+
+
+def _scan_peptides_against_fasta(
+    peptides: Set[str],
+    fasta_path: Optional[Path],
+) -> Dict[str, Set[str]]:
+    """
+    Streaming exact-match lookup of a small set of query peptides (8-mers and 9-mers)
+    against a FASTA/FASTA.GZ file. Returns {peptide: {matching_accessions...}}.
+    """
+    hits: Dict[str, Set[str]] = {}
+    if not fasta_path or not peptides:
+        return hits
+
+    by_len: Dict[int, Set[str]] = {}
+    for pep in peptides:
+        by_len.setdefault(len(pep), set()).add(pep)
+
+    lengths = sorted(by_len.keys())
+    for acc, seq in _iter_fasta_records(fasta_path):
+        seq_len = len(seq)
+        for k in lengths:
+            if seq_len < k:
+                continue
+            targets = by_len[k]
+            for i in range(0, seq_len - k + 1):
+                sub = seq[i : i + k]
+                if sub in targets:
+                    hits.setdefault(sub, set()).add(acc)
+    return hits
+
+
+def run_junction_neo_peptide_audit(
+    arch_rows: Sequence[Dict[str, Any]],
+    all_segments: Sequence[ConstructSegment],
+    epitopes_by_block: Dict[str, List[EpitopeRecord]],
+    adjuvants: Sequence[AdjuvantSpec],
+    data_dir: Path,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Dict[str, int]]]:
+    """
+    Extract all 8-mer and 9-mer windows spanning every linker boundary across assembled
+    constructs and scan against local cached UniProtKB Allergen (KW-0020), Toxin (KW-0800),
+    and Human Reviewed Proteome (9606) databases (excluding construct's own parent accessions).
+    """
+    seq_by_cid = {r["construct_id"]: r["construct_sequence"] for r in arch_rows}
+    adj_acc_by_cid = {
+        f"MESV_Construct_{idx}": adj.uniprot_id.upper()
+        for idx, adj in enumerate(adjuvants, start=1)
+        if adj.source_type == "uniprot"
+    }
+    parent_epitope_accs: Set[str] = set()
+    for ep_list in epitopes_by_block.values():
+        for ep in ep_list:
+            if ep.uniprot_accession and ep.uniprot_accession != "Unknown":
+                parent_epitope_accs.add(ep.uniprot_accession.upper())
+
+    windows: List[Dict[str, Any]] = []
+    all_peptides: Set[str] = set()
+
+    for seg in all_segments:
+        if seg.component_type != "Linker":
+            continue
+        cid = seg.construct_id
+        full_seq = seq_by_cid.get(cid, "")
+        n_seq = len(full_seq)
+        # 0-based inclusive linker bounds
+        l_start0 = seg.start_pos - 1
+        l_end0 = seg.end_pos - 1
+
+        seen_win: Set[Tuple[int, int]] = set()
+        for k in (8, 9):
+            w_lo = max(0, l_start0 - (k - 1))
+            w_hi = min(n_seq - k, l_end0)
+            for ws in range(w_lo, w_hi + 1):
+                we = ws + k - 1
+                # Must strictly span linker boundary: overlap linker AND at least 1 flanking residue
+                overlaps_linker = not (we < l_start0 or ws > l_end0)
+                has_flanking = (ws < l_start0) or (we > l_end0)
+                if not (overlaps_linker and has_flanking):
+                    continue
+                if (ws, we) in seen_win:
+                    continue
+                seen_win.add((ws, we))
+                pep = full_seq[ws : we + 1]
+                all_peptides.add(pep)
+                windows.append(
+                    {
+                        "construct_id": cid,
+                        "linker_name": seg.component_name,
+                        "linker_seq": seg.sequence,
+                        "window_len": k,
+                        "start_pos": ws + 1,
+                        "end_pos": we + 1,
+                        "junction_peptide": pep,
+                    }
+                )
+
+    allergen_db = _find_cached_db(
+        data_dir,
+        ["uniprot_reviewed_allergens_kw0020.fasta.gz", "uniprot_reviewed_allergens.fasta.gz", "uniprot_reviewed_allergens.fasta"],
+    )
+    toxin_db = _find_cached_db(
+        data_dir,
+        ["uniprot_reviewed_toxins_kw0800.fasta.gz", "uniprot_reviewed_toxins.fasta.gz", "uniprot_reviewed_toxins.fasta"],
+    )
+    human_db = _find_cached_db(data_dir, ["uniprot_human_reviewed_9606.fasta.gz"])
+
+    allergen_hits = _scan_peptides_against_fasta(all_peptides, allergen_db)
+    toxin_hits = _scan_peptides_against_fasta(all_peptides, toxin_db)
+    human_hits = _scan_peptides_against_fasta(all_peptides, human_db)
+
+    audit_rows: List[Dict[str, Any]] = []
+    summary_by_cid: Dict[str, Dict[str, int]] = {
+        r["construct_id"]: {
+            "total_junction_windows": 0,
+            "junction_allergen_hits": 0,
+            "junction_toxin_hits": 0,
+            "junction_human_mimicry_hits": 0,
+        }
+        for r in arch_rows
+    }
+
+    for w in windows:
+        cid = w["construct_id"]
+        pep = w["junction_peptide"]
+        a_accs = sorted(allergen_hits.get(pep, set()))
+        t_accs = sorted(toxin_hits.get(pep, set()))
+        excl_accs = set(parent_epitope_accs)
+        if cid in adj_acc_by_cid:
+            excl_accs.add(adj_acc_by_cid[cid])
+        h_accs = sorted(acc for acc in human_hits.get(pep, set()) if acc not in excl_accs)
+
+        st = "FAIL" if (a_accs or t_accs) else ("WARN" if h_accs else "PASS")
+        s_dict = summary_by_cid[cid]
+        s_dict["total_junction_windows"] += 1
+        if a_accs:
+            s_dict["junction_allergen_hits"] += 1
+        if t_accs:
+            s_dict["junction_toxin_hits"] += 1
+        if h_accs:
+            s_dict["junction_human_mimicry_hits"] += 1
+
+        audit_rows.append(
+            {
+                **w,
+                "allergen_hit": ";".join(a_accs[:5]) if a_accs else "NONE",
+                "toxin_hit": ";".join(t_accs[:5]) if t_accs else "NONE",
+                "human_mimicry_hit": ";".join(h_accs[:5]) if h_accs else "NONE",
+                "audit_status": st,
+            }
+        )
+
+    return audit_rows, summary_by_cid
+
+
+def write_csv(path: Path, rows: Sequence[Dict[str, Any]]) -> None:
+    if not rows:
+        return
+    fieldnames = list(rows[0].keys())
+    with path.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=fieldnames)
+        writer.writeheader()
+        for r in rows:
+            writer.writerow(r)
+
+
+def write_constructs_fasta(path: Path, arch_rows: Sequence[Dict[str, Any]]) -> None:
+    with path.open("w", encoding="utf-8") as fh:
+        for r in arch_rows:
+            header = (
+                f">{r['construct_id']}|adjuvant={r['adjuvant_name']}|uniprot={r['adjuvant_uniprot_id']}"
+                f"|len={r['total_length_aa']}aa|epitopes={r['total_epitopes']}"
+                f"|padre={r['padre_included']}|histag={r['his_tag_included']}"
+            )
+            seq = r["construct_sequence"]
+            wrapped = "\n".join(seq[i : i + 80] for i in range(0, len(seq), 80))
+            fh.write(f"{header}\n{wrapped}\n")
+
+
+def generate_construct_schematic(
+    fig_path: Path,
+    arch_rows: Sequence[Dict[str, Any]],
+    all_segments: Sequence[ConstructSegment],
+) -> None:
+    if plt is None or patches is None or not arch_rows:
+        return
+
+    n_constructs = len(arch_rows)
+    fig_height = max(4.2, 2.1 + 1.55 * n_constructs)
+    fig, ax = plt.subplots(figsize=(13.8, fig_height), dpi=160)
+
+    color_map = {
+        "Adjuvant": "#7c3aed",
+        "PADRE": "#db2777",
+        "MHC-I": "#0f766e",
+        "MHC-II": "#b45309",
+        "Linear-B-cell": "#1d4ed8",
+        "Linker": "#cbd5e1",
+        "Tag": "#475569",
+    }
+
+    segs_by_construct: Dict[str, List[ConstructSegment]] = {}
+    for seg in all_segments:
+        segs_by_construct.setdefault(seg.construct_id, []).append(seg)
+
+    max_len = max(int(r["total_length_aa"]) for r in arch_rows)
+    bar_h = 0.42
+
+    for row_idx, r in enumerate(arch_rows):
+        cid = r["construct_id"]
+        y_center = n_constructs - 1 - row_idx
+        segs = segs_by_construct.get(cid, [])
+
+        # Merge contiguous epitope+linker runs of the same major domain for clean visual blocks
+        # while drawing Adjuvant, PADRE, CTL block, HTL block, B-Cell block, and Tag distinctly
+        for seg in segs:
+            x0 = seg.start_pos - 1
+            width = seg.length_aa
+            col = color_map.get(seg.component_type, "#94a3b8")
+            edge = "#ffffff" if seg.component_type != "Linker" else "none"
+            rect = patches.Rectangle(
+                (x0, y_center - bar_h / 2),
+                width,
+                bar_h,
+                facecolor=col,
+                edgecolor=edge,
+                linewidth=0.4 if seg.component_type != "Linker" else 0.0,
+            )
+            ax.add_patch(rect)
+
+        # Label each major domain span cleanly above the bar
+        # Compute spans for Adjuvant, PADRE, MHC-I, MHC-II, Linear-B-cell
+        domain_spans: List[Tuple[str, int, int]] = []
+        for dtype, dlabel in [
+            ("Adjuvant", r["adjuvant_name"]),
+            ("PADRE", "PADRE"),
+            ("MHC-I", f"CTL ({r['ctl_count']})"),
+            ("MHC-II", f"HTL ({r['htl_count']})"),
+            ("Linear-B-cell", f"B-Cell ({r['bcell_count']})"),
+            ("Tag", "6xHis"),
+        ]:
+            matching = [s for s in segs if s.component_type == dtype]
+            if matching:
+                domain_spans.append((dlabel, matching[0].start_pos, matching[-1].end_pos))
+
+        for dlabel, d_start, d_end in domain_spans:
+            mid = (d_start + d_end) / 2.0
+            span_w = d_end - d_start + 1
+            if span_w >= max_len * 0.045:
+                ax.text(
+                    mid,
+                    y_center + bar_h / 2 + 0.08,
+                    dlabel,
+                    ha="center",
+                    va="bottom",
+                    fontsize=7.8,
+                    fontweight="semibold",
+                    color="#0f172a",
+                )
+
+        # Total length badge at C-terminus
+        tot_len = int(r["total_length_aa"])
+        ax.text(
+            tot_len + max_len * 0.015,
+            y_center,
+            f"{tot_len} aa",
+            ha="left",
+            va="center",
+            fontsize=8.5,
+            fontweight="bold",
+            color="#0f172a",
+        )
+
+    y_ticks = [n_constructs - 1 - i for i in range(n_constructs)]
+    y_labels = [f"{r['construct_id']}\n({r['adjuvant_name']})" for r in arch_rows]
+    ax.set_yticks(y_ticks)
+    ax.set_yticklabels(y_labels, fontsize=8.8, fontweight="semibold")
+    ax.set_xlim(0, max_len * 1.12)
+    ax.set_ylim(-0.65, n_constructs - 0.15)
+    ax.set_xlabel("Amino Acid Position (N-terminus -> C-terminus)")
+    ax.set_title("Step 2.3: Assembled Multi-Epitope Subunit Vaccine (MESV) Construct Architecture", pad=16)
+    ax.grid(axis="x", linestyle="--", alpha=0.35)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+
+    legend_handles = [
+        patches.Patch(color=color_map["Adjuvant"], label="N-Terminal Adjuvant"),
+        patches.Patch(color=color_map["PADRE"], label="PADRE Helper"),
+        patches.Patch(color=color_map["MHC-I"], label="MHC-I (CTL) Block"),
+        patches.Patch(color=color_map["MHC-II"], label="MHC-II (HTL) Block"),
+        patches.Patch(color=color_map["Linear-B-cell"], label="Linear B-Cell Block"),
+        patches.Patch(color=color_map["Linker"], label="Linkers (EAAAK/AAY/GPGPG/KK)"),
+    ]
+    if any(r["his_tag_included"] == "YES" for r in arch_rows):
+        legend_handles.append(patches.Patch(color=color_map["Tag"], label="C-Terminal His-Tag"))
+
+    ax.legend(
+        handles=legend_handles,
+        loc="upper center",
+        bbox_to_anchor=(0.5, -0.15),
+        ncol=min(4, len(legend_handles)),
+        frameon=True,
+        facecolor="white",
+        edgecolor="#e2e8f0",
+        fontsize=8.2,
+    )
+
+    plt.tight_layout()
+    fig_path.parent.mkdir(parents=True, exist_ok=True)
+    plt.savefig(fig_path, bbox_inches="tight")
+    plt.close(fig)
+
+
+def update_figure_captions_json(
+    figs_dir: Path,
+    fig_filename: str,
+    metrics_payload: Dict[str, Any],
+    arch_rows: Sequence[Dict[str, Any]],
+) -> None:
+    cap_file = figs_dir / "captions.json"
+    captions: Dict[str, str] = {}
+    if cap_file.exists():
+        try:
+            captions = json.loads(cap_file.read_text(encoding="utf-8"))
+        except Exception:
+            captions = {}
+
+    p = metrics_payload["parameters"]
+    c = metrics_payload["counts"]
+    construct_blurbs = ", ".join(
+        f"{r['construct_id']} ({r['adjuvant_name']}: {r['total_length_aa']} aa)"
+        for r in arch_rows
+    )
+    captions[fig_filename] = (
+        f"Step 2.3 Multi-Epitope Subunit Vaccine (MESV) Construct Architecture ({p['assembly_mode']}). "
+        f"Assembled {c['constructs_assembled']} vaccine construct(s) combining {c['ctl_epitopes']} MHC-I (CTL), "
+        f"{c['htl_epitopes']} MHC-II (HTL), and {c['bcell_epitopes']} Linear B-cell epitopes "
+        f"in block order {' -> '.join(p['block_order'])} using linkers "
+        f"Adjuvant={p['adjuvant_linker']}, CTL={p['ctl_linker']}, HTL={p['htl_linker']}, B-Cell={p['bcell_linker']} "
+        f"(PADRE included: {p['include_padre']}; C-terminal His-tag included: {p['add_his_tag']}). "
+        f"Construct lengths: {construct_blurbs}. Each bar scales proportionally from N-terminus to C-terminus "
+        f"for downstream physicochemical, allergenicity/toxicity, and 3D structural selection."
+    )
+    cap_file.write_text(json.dumps(captions, indent=2), encoding="utf-8")
+
+
+def write_step_summary_markdown(
+    summary_path: Path,
+    metrics_payload: Dict[str, Any],
+    arch_rows: Sequence[Dict[str, Any]],
+) -> None:
+    p = metrics_payload["parameters"]
+    c = metrics_payload["counts"]
+
+    table_lines = [
+        "| Construct ID | Adjuvant | UniProt / Source | Mature Region | Adjuvant Len | Total Len (aa) | Epitopes (CTL/HTL/B) | Biological Rationale |",
+        "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |",
+    ]
+    for r in arch_rows:
+        table_lines.append(
+            f"| **{r['construct_id']}** | {r['adjuvant_name']} | `{r['adjuvant_uniprot_id']}` | "
+            f"{r['adjuvant_region']} | {r['adjuvant_length_aa']} | **{r['total_length_aa']}** | "
+            f"{r['ctl_count']} / {r['htl_count']} / {r['bcell_count']} | {r['biological_rationale']} |"
+        )
+    arch_table_md = "\n".join(table_lines)
+
+    j_summary = metrics_payload.get("junction_audit_summary", {})
+    j_lines = []
+    for cid, js in j_summary.items():
+        j_lines.append(
+            f"  - `{cid}`: **{js['total_junction_windows']}** linker-spanning 8/9-mer windows audited "
+            f"(Allergen hits: `{js['junction_allergen_hits']}`, Toxin hits: `{js['junction_toxin_hits']}`, "
+            f"Human mimicry hits: `{js['junction_human_mimicry_hits']}`)"
+        )
+    junction_md = "\n".join(j_lines) if j_lines else "  - Not available"
+
+    md_text = f"""# Step 2.3: Multi-Epitope Subunit Vaccine (MESV) Construct Assembly
+
+- **Status:** `{metrics_payload['status']}` (`qc_status`: `{metrics_payload['qc_status']}`).
+- **Assembly Mode:** `{p['assembly_mode']}`.
+- **Constructs Assembled:** **{c['constructs_assembled']}** vaccine construct(s) ready for downstream physicochemical, safety, and 3D structural evaluation.
+- **Epitope Composition:** **{c['ctl_epitopes']} MHC-I (CTL)** + **{c['htl_epitopes']} MHC-II (HTL)** + **{c['bcell_epitopes']} Linear B-Cell** = **{c['total_input_epitopes']}** shortlisted epitopes (Block Order: `{' -> '.join(p['block_order'])}`).
+- **Linkers & Auxiliary Elements:** Adjuvant/PADRE Linker: `{p['adjuvant_linker']}` | CTL Linker: `{p['ctl_linker']}` | HTL Linker: `{p['htl_linker']}` | B-Cell Linker: `{p['bcell_linker']}` | PADRE (`{p['padre_sequence'] if p['include_padre'] else 'Excluded'}`) | C-Terminal His-Tag: `{p['his_tag_sequence'] if p['add_his_tag'] else 'Excluded (deferred to cloning)'}`.
+
+## Assembled MESV Construct Architecture & Adjuvant Rationale
+
+{arch_table_md}
+
+## Junctional Neo-Peptide & Self-Mimicry Audit
+
+{junction_md}
+
+## Output Files (Handoff to Physicochemical & 3D Validation)
+
+- Assembled constructs FASTA: `sequences/step2_3_mesv_constructs.fasta`
+- Construct architecture summary CSV: `tables/step2_3_construct_architecture.csv`
+- Residue-level component map CSV: `tables/step2_3_construct_components.csv`
+- Junctional neo-peptide audit CSV: `tables/step2_3_junction_audit.csv`
+- Domain architecture schematic: `figures/step2_3_construct_schematic.png`
+"""
+    summary_path.write_text(md_text, encoding="utf-8")
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Step 2.3: Dynamic Multi-Epitope Subunit Vaccine (MESV) Construct Assembly."
+    )
+    parser.add_argument(
+        "--run-dir",
+        required=True,
+        help="Active run directory (e.g. results/GSE52778_run).",
+    )
+    parser.add_argument(
+        "--master-csv",
+        default=None,
+        help="Optional override path to step2_2c_master_selected_epitopes.csv.",
+    )
+    parser.add_argument(
+        "--adjuvant",
+        action="append",
+        default=[],
+        help=(
+            "Repeatable adjuvant specification: 'Label|UniProtID|Biological rationale' "
+            "or 'Label|SEQ:<raw_aa>|Biological rationale' or bare UniProtID."
+        ),
+    )
+    parser.add_argument(
+        "--adjuvants-file",
+        default=None,
+        help="Optional path to .json, .csv, or .txt file listing adjuvant specifications.",
+    )
+    parser.add_argument(
+        "--adjuvant-linker",
+        default="EAAAK",
+        help="Rigid linker separating Adjuvant (and PADRE) from epitope blocks (default: EAAAK).",
+    )
+    parser.add_argument(
+        "--ctl-linker",
+        default="AAY",
+        help="Linker joining MHC-I (CTL) epitopes (default: AAY).",
+    )
+    parser.add_argument(
+        "--htl-linker",
+        default="GPGPG",
+        help="Linker joining MHC-II (HTL) epitopes (default: GPGPG).",
+    )
+    parser.add_argument(
+        "--bcell-linker",
+        default="KK",
+        help="Linker joining Linear B-cell epitopes (default: KK).",
+    )
+    parser.add_argument(
+        "--block-order",
+        default="CTL,HTL,BCELL",
+        help="N-to-C order of epitope blocks (default: CTL,HTL,BCELL).",
+    )
+    parser.add_argument(
+        "--padre-seq",
+        default=DEFAULT_PADRE_SEQ,
+        help=f"Universal Pan HLA-DR helper sequence (default: {DEFAULT_PADRE_SEQ}).",
+    )
+    parser.add_argument(
+        "--no-padre",
+        action="store_true",
+        help="Exclude universal PADRE helper epitope from constructs.",
+    )
+    parser.add_argument(
+        "--add-his-tag",
+        action="store_true",
+        help="Append C-terminal 6xHis purification tag (default: False; deferred to in-silico cloning).",
+    )
+    parser.add_argument(
+        "--his-tag-seq",
+        default=DEFAULT_HIS_TAG_SEQ,
+        help=f"C-terminal purification tag sequence when --add-his-tag is enabled (default: {DEFAULT_HIS_TAG_SEQ}).",
+    )
+    parser.add_argument(
+        "--full-adjuvant-seq",
+        action="store_true",
+        help="Keep full UniProt precursor sequence instead of stripping Signal/Propeptide.",
+    )
+    parser.add_argument(
+        "--mode-label",
+        default="Option 1: Context-Aware Agent-Assisted MESV Assembly",
+        help="Provenance label recorded in metrics/summary (Option 1 vs Option 2).",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=60,
+        help="HTTP timeout in seconds for UniProtKB API requests (default: 60).",
+    )
+    parser.add_argument(
+        "--skip-preflight",
+        action="store_true",
+        help="Skip lightweight UniProtKB REST API preflight check.",
+    )
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    run_dir = Path(args.run_dir)
+    tables_dir = run_dir / "tables"
+    seqs_dir = run_dir / "sequences"
+    metrics_dir = run_dir / "metrics"
+    figs_dir = run_dir / "figures"
+    cache_dir = run_dir / "cache" / "step2_3"
+
+    for d in (tables_dir, seqs_dir, metrics_dir, figs_dir, cache_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    raw_adj_specs: List[str] = list(args.adjuvant or [])
+    if args.adjuvants_file:
+        raw_adj_specs.extend(load_adjuvants_from_file(Path(args.adjuvants_file)))
+
+    if not raw_adj_specs:
+        raise ValueError(
+            "At least one adjuvant must be supplied via --adjuvant or --adjuvants-file. "
+            "No adjuvants are hardcoded in this script."
+        )
+
+    master_csv = Path(args.master_csv) if args.master_csv else (tables_dir / "step2_2c_master_selected_epitopes.csv")
+    epitopes_by_block = load_selected_epitopes(master_csv)
+    total_epitopes = sum(len(v) for v in epitopes_by_block.values())
+    if total_epitopes == 0:
+        raise RuntimeError(f"No valid epitopes found in {master_csv}.")
+
+    block_order = parse_block_order(args.block_order)
+    adj_linker = _clean_aa(args.adjuvant_linker, "--adjuvant-linker")
+    block_linkers = {
+        "CTL": _clean_aa(args.ctl_linker, "--ctl-linker"),
+        "HTL": _clean_aa(args.htl_linker, "--htl-linker"),
+        "BCELL": _clean_aa(args.bcell_linker, "--bcell-linker"),
+    }
+    padre_seq = None if args.no_padre else _clean_aa(args.padre_seq, "--padre-seq")
+    his_tag_seq = _clean_aa(args.his_tag_seq, "--his-tag-seq") if args.add_his_tag else None
+
+    # Preflight check on first UniProt accession if any UniProt-backed adjuvant is requested
+    first_uniprot_acc: Optional[str] = None
+    for spec_str in raw_adj_specs:
+        parts = [p.strip() for p in spec_str.split("|")]
+        tok = parts[0] if len(parts) == 1 else parts[1]
+        if UNIPROT_ACC_RE.match(tok):
+            first_uniprot_acc = tok.upper()
+            break
+
+    if first_uniprot_acc and not args.skip_preflight:
+        print(f"[Step 2.3] Running UniProtKB REST API preflight check ({first_uniprot_acc})...", flush=True)
+        run_uniprot_preflight(first_uniprot_acc, timeout=min(args.timeout, 30))
+        print("[Step 2.3] UniProtKB preflight PASSED.", flush=True)
+
+    adjuvants: List[AdjuvantSpec] = []
+    for spec_str in raw_adj_specs:
+        adj = resolve_adjuvant_spec(
+            raw_spec=spec_str,
+            cache_dir=cache_dir,
+            keep_full_precursor=args.full_adjuvant_seq,
+            timeout=args.timeout,
+        )
+        print(
+            f"[Step 2.3] Loaded adjuvant '{adj.label}' ({adj.uniprot_id}, {len(adj.sequence)} aa, {adj.region_note}).",
+            flush=True,
+        )
+        adjuvants.append(adj)
+
+    arch_rows: List[Dict[str, Any]] = []
+    all_segments: List[ConstructSegment] = []
+
+    for idx, adj in enumerate(adjuvants, start=1):
+        cid = f"MESV_Construct_{idx}"
+        full_seq, segs = assemble_single_construct(
+            construct_id=cid,
+            adjuvant=adj,
+            epitopes_by_block=epitopes_by_block,
+            block_order=block_order,
+            adjuvant_linker=adj_linker,
+            block_linkers=block_linkers,
+            padre_seq=padre_seq,
+            his_tag_seq=his_tag_seq,
+        )
+        all_segments.extend(segs)
+        linker_count = sum(1 for s in segs if s.component_type == "Linker")
+        arch_rows.append(
+            {
+                "construct_id": cid,
+                "adjuvant_name": adj.label,
+                "adjuvant_source": adj.source_type,
+                "adjuvant_uniprot_id": adj.uniprot_id,
+                "adjuvant_organism": adj.organism,
+                "adjuvant_region": adj.region_note,
+                "adjuvant_length_aa": len(adj.sequence),
+                "biological_rationale": adj.rationale,
+                "padre_included": "YES" if padre_seq else "NO",
+                "his_tag_included": "YES" if his_tag_seq else "NO",
+                "block_order": " -> ".join(block_order),
+                "linkers_used": f"Adj={adj_linker}; CTL={block_linkers['CTL']}; HTL={block_linkers['HTL']}; BCell={block_linkers['BCELL']}",
+                "ctl_count": len(epitopes_by_block["CTL"]),
+                "htl_count": len(epitopes_by_block["HTL"]),
+                "bcell_count": len(epitopes_by_block["BCELL"]),
+                "total_epitopes": total_epitopes,
+                "linker_segments_count": linker_count,
+                "total_length_aa": len(full_seq),
+                "construct_sequence": full_seq,
+            }
+        )
+
+    component_rows = [
+        {
+            "construct_id": s.construct_id,
+            "segment_index": s.segment_index,
+            "component_type": s.component_type,
+            "component_name": s.component_name,
+            "start_pos": s.start_pos,
+            "end_pos": s.end_pos,
+            "length_aa": s.length_aa,
+            "sequence": s.sequence,
+        }
+        for s in all_segments
+    ]
+
+    fasta_path = seqs_dir / "step2_3_mesv_constructs.fasta"
+    arch_csv = tables_dir / "step2_3_construct_architecture.csv"
+    comp_csv = tables_dir / "step2_3_construct_components.csv"
+    junction_csv = tables_dir / "step2_3_junction_audit.csv"
+    fig_path = figs_dir / "step2_3_construct_schematic.png"
+    metrics_path = metrics_dir / "step2_3_metrics.json"
+    summary_md_path = metrics_dir / "step2_3_summary.md"
+
+    junction_rows, junction_summary = run_junction_neo_peptide_audit(
+        arch_rows=arch_rows,
+        all_segments=all_segments,
+        epitopes_by_block=epitopes_by_block,
+        adjuvants=adjuvants,
+        data_dir=run_dir / "data",
+    )
+
+    write_constructs_fasta(fasta_path, arch_rows)
+    write_csv(arch_csv, arch_rows)
+    write_csv(comp_csv, component_rows)
+    write_csv(junction_csv, junction_rows)
+    generate_construct_schematic(fig_path, arch_rows, all_segments)
+
+    warnings_list: List[str] = []
+    for cid, js in junction_summary.items():
+        if js["junction_allergen_hits"] > 0 or js["junction_toxin_hits"] > 0:
+            warnings_list.append(
+                f"{cid}: Junctional neo-peptide audit detected {js['junction_allergen_hits']} allergen "
+                f"and {js['junction_toxin_hits']} toxin window hit(s)."
+            )
+
+    run_status = "PASS" if len(arch_rows) >= 1 else "WARN"
+    if len(arch_rows) == 0:
+        warnings_list.append("0 MESV constructs assembled.")
+    metrics_payload = {
+        "step": "2.3_construct_assembly",
+        "step_name": "MESV Construct Assembly & Domain Architecture",
+        "status": run_status,
+        "qc_status": run_status,
+        "input_master_csv": str(master_csv),
+        "parameters": {
+            "assembly_mode": args.mode_label,
+            "adjuvant_linker": adj_linker,
+            "ctl_linker": block_linkers["CTL"],
+            "htl_linker": block_linkers["HTL"],
+            "bcell_linker": block_linkers["BCELL"],
+            "block_order": block_order,
+            "include_padre": padre_seq is not None,
+            "padre_sequence": padre_seq or "",
+            "add_his_tag": his_tag_seq is not None,
+            "his_tag_sequence": his_tag_seq or "",
+            "full_adjuvant_seq": args.full_adjuvant_seq,
+            "uniprot_preflight_passed": bool(first_uniprot_acc and not args.skip_preflight),
+        },
+        "counts": {
+            "constructs_assembled": len(arch_rows),
+            "ctl_epitopes": len(epitopes_by_block["CTL"]),
+            "htl_epitopes": len(epitopes_by_block["HTL"]),
+            "bcell_epitopes": len(epitopes_by_block["BCELL"]),
+            "total_input_epitopes": total_epitopes,
+            "min_construct_length_aa": min(r["total_length_aa"] for r in arch_rows),
+            "max_construct_length_aa": max(r["total_length_aa"] for r in arch_rows),
+        },
+        "construct_summaries": [
+            {
+                "construct_id": r["construct_id"],
+                "adjuvant_name": r["adjuvant_name"],
+                "adjuvant_uniprot_id": r["adjuvant_uniprot_id"],
+                "total_length_aa": r["total_length_aa"],
+            }
+            for r in arch_rows
+        ],
+        "junction_audit_summary": junction_summary,
+        "outputs": {
+            "tables": [
+                str(arch_csv),
+                str(comp_csv),
+                str(junction_csv),
+            ],
+            "figures": [str(fig_path)],
+            "mesv_constructs_fasta": str(fasta_path),
+            "construct_architecture_csv": str(arch_csv),
+            "construct_components_csv": str(comp_csv),
+            "junction_audit_csv": str(junction_csv),
+            "summary_figure": str(fig_path),
+            "summary_markdown": str(summary_md_path),
+        },
+        "warnings": warnings_list,
+    }
+
+    metrics_path.write_text(json.dumps(metrics_payload, indent=2), encoding="utf-8")
+    update_figure_captions_json(figs_dir, fig_path.name, metrics_payload, arch_rows)
+    write_step_summary_markdown(summary_md_path, metrics_payload, arch_rows)
+
+    print(
+        f"[Step 2.3] Completed. Assembled {len(arch_rows)} MESV construct(s) "
+        f"({metrics_payload['counts']['min_construct_length_aa']}–{metrics_payload['counts']['max_construct_length_aa']} aa) "
+        f"| FASTA -> {fasta_path}",
+        flush=True,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
