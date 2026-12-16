@@ -1,6 +1,6 @@
 ---
 name: mesv-bio-skill
-description: Modular pure-Python bioinformatics framework supporting (1) Standalone Bulk RNA-Seq Transcriptomics (Stage 1: GEO fetch, cleaning, QC/PCA, PyDESeq2, UniProt annotation/surfaceome, GO/KEGG/Reactome pathway enrichment), (2) Standalone Reverse Vaccinology / MESV Design (Stage 2: direct from user protein FASTA/UniProt IDs), or (3) Combined End-to-End RNA-Seq to Senolytic/MESV Vaccine Design. Executes deterministically with official API preflight verification, zero hallucination, and separate Stage 1 & Stage 2 interactive HTML dashboards.
+description: "Modular pure-Python bioinformatics framework supporting (1) Standalone Bulk RNA-Seq Transcriptomics (Stage 1: GEO fetch, cleaning, QC/PCA, PyDESeq2, UniProt annotation/surfaceome, GO/KEGG/Reactome pathway enrichment), (2) Standalone Reverse Vaccinology / MESV Design (Stage 2: direct from user protein FASTA/UniProt IDs), or (3) Combined End-to-End RNA-Seq to Senolytic/MESV Vaccine Design. Executes deterministically with official API preflight verification, zero hallucination, and separate Stage 1 & Stage 2 interactive HTML dashboards."
 ---
 
 # `mesv-bio-skill` — Agent Execution & Authenticity Protocol
