@@ -5,6 +5,15 @@ description: "Modular pure-Python bioinformatics framework supporting (1) Standa
 
 # `mesv-bio-skill` — Agent Execution & Authenticity Protocol
 
+## Scope Guardrail (Host-Derived Two-Vaccine Lock)
+> This skill is scoped exclusively to host-derived endogenous antigen vaccines (**Cancer TAA** and **Senolytic**) starting from human bulk RNA-seq (with an optional `host_surfaceome` fallback). Viral, bacterial, or parasitic pathogen vaccines require a separate reverse-vaccinology workflow (no host RNA-seq DEG stage, no HPA normal-tissue safety panel, and strict zero-human-homology filtering). If a user requests a pathogen vaccine, stop before running host pipelines, explain the mismatch clearly, and advise using a dedicated pathogen workflow.
+
+## Stage 1 Agent Orchestration Modes & Contracts
+- **Persistent Run-State & Context-Efficient Resume:** Check progress via `<PYTHON_EXE> scripts/run_state.py --run-dir <run_dir> --status` (reads compact ~15–25 line `run_state.json` / `RUN_PROGRESS.md` without loading large CSVs).
+- **Guided vs. Autopilot Execution (Offer Once After `Step 0.0`):** After `00_fetch_geo.py` completes, summarize detected groups and `candidate_pairing_columns` and ask the user once whether to proceed in **`guided`** mode (pause after each QC/design gate) or **`autopilot`** mode (`run_state.py --set-mode autopilot`, auto-advancing unless a `WARN`/`FAILED`/`STALE` gate triggers). Record explicit overrides with `run_state.py --record-decision`.
+- **Pre-Step Brief & Post-Step Evidence-Grounded Debrief:** Before each Stage 1 step, state the biological goal, exact inputs, and key parameters; after completion, report exact metrics from `step1_*_metrics.json`, any `warnings`/`fallbacks_used`, and next recommended action.
+- **Clean Stage 1 Handoff (`stage1_handoff.json`):** `report_builder.py` / `run_state.py --write-handoff` exports `vaccine_context`, Tier 1/Tier 2/Excluded Tier 3 counts, and `run_state_status` (refusing `"CLEAN"` if any Stage 1 step is `STALE` or `FAILED`).
+
 ## Modular 3-Mode Execution Architecture (MANDATORY)
 This skill is strictly modular. Detect the user's intent from plain language and execute **only** what is requested—with 100% accuracy and zero unauthorized script modifications:
 1. **Mode A — Bulk RNA-Seq Only (Full Stage 1 or Any Single Step):** If the user asks for Bulk RNA-Seq analysis (or a specific step like *"clean counts"*, *"run PCA"*, *"find DEGs"*, *"annotate genes"*, *"run GO/KEGG enrichment"*), execute only the requested Stage 1 step(s) and refresh the **Stage 1 Dashboard** (`pipeline_report.html`).
@@ -119,24 +128,25 @@ Every run MUST use a single `--run-dir` / `--output-dir` (e.g., `results/GSE5277
 <PYTHON_EXE> scripts/00_fetch_geo.py --gse <GSE_ID> --run-dir <run_dir>
 ```
 
-* **API & Multi-Species Verification:** Queries official NCBI GEO (`ftp.ncbi.nlm.nih.gov`) for `{GSE}_series_matrix.txt.gz` and official NCBI RNA-seq raw count matrices (`GRCh38.p13` / `GRCm39`); extracts `!Sample_organism_ch1`, `!Sample_source_name_ch1`, and `!Sample_characteristics_ch1`; maps 13+ model organisms to `(suggested_taxon_id, suggested_gprofiler_organism)`; and inspects multi-group/paired sample structures before saving to `<run_dir>/data/`.
-* **Post-Step:** Inspect `step0_0_metrics.json` (confirm sample groups/covariates with the user if `> 2` groups or paired donors exist), verify auto-generated 3-section `step0_0_summary.md`, and refresh `pipeline_report.html` via `scripts/report_builder.py`.
+* **API & Multi-Species Verification:** Queries official NCBI GEO (`ftp.ncbi.nlm.nih.gov`) for `{GSE}_series_matrix.txt.gz` and official NCBI RNA-seq raw count matrices (`GRCh38.p13` / `GRCm39`); extracts `!Sample_organism_ch1`, `!Sample_source_name_ch1`, and `!Sample_characteristics_ch1`; maps 13+ model organisms to `(suggested_taxon_id, suggested_gprofiler_organism)`; detects `candidate_pairing_columns` (`paired_donors` vs `singleton_donors`); writes `run_manifest.json` + `execution_telemetry`; and updates `run_state.json` (`step0_0`).
+* **Post-Step:** Inspect `step0_0_metrics.json` (confirm sample groups/covariates, vaccine context `--set-context {cancer_taa,senolytic,host_surfaceome}`, and `guided` vs `autopilot` mode), verify auto-generated 3-section `step0_0_summary.md`, and refresh `pipeline_report.html` via `scripts/report_builder.py`.
 
-### Step 1.1: Dynamic RNA-Seq Ingestion, Multi-Group Subsetting & Cleaning
+### Step 1.1: Dynamic RNA-Seq Ingestion, Group-Aware `edgeR::filterByExpr` & Cleaning
 
 ```bash
 <PYTHON_EXE> scripts/01_ingest_clean.py \
   --counts <run_dir>/data/<GSE_ID>_raw_counts.tsv \
   --metadata <run_dir>/data/<GSE_ID>_metadata.csv \
+  [--group-col <condition_col>] [--filter-mode edger|fixed] \
   [--filter-col <col> --keep-values "<val1,val2>" | --exclude-values "<val3>"] \
   [--extract-col-from <src_col> --extract-col-name <new_col> --extract-regex "<pattern_with_group>"] \
-  --min-count 10 --min-samples 2 --run-dir <run_dir>
+  --min-count 10 [--min-total-count 15 --large-n 10 --min-prop 0.7 | --min-samples <N>] [--dry-run] --run-dir <run_dir>
 ```
 
-* **Capabilities & Integrity Checks:** Native multi-group subsetting (`--filter-col` + `--keep-values` / `--exclude-values` logged as `samples_before_subsetting`, `samples_after_subsetting`, `excluded_groups`) and regex covariate extraction (e.g., paired `patient_id` from sample titles) without ad-hoc scripts. Auto-detects `gene_id_format` (`entrez_id`, `ensembl_id`, `gene_symbol`, or `mixed`), enforces strict integer-count, NaN, duplicate-gene, and library-size checks, and exports 300 DPI `.png` + editable `.svg` figures.
-* **QC Gate & Post-Step:** Verify `qc_status == "PASS"` in `step1_1_metrics.json`, confirm 3-section `step1_1_summary.md` matches `step1_1_metrics.json`, and refresh `pipeline_report.html` via `scripts/report_builder.py`.
+* **Capabilities & Integrity Checks:** Uses exact Chen et al. (2016) `edgeR::filterByExpr` (`--filter-mode edger` default: `cpm_cutoff = (min_count / median(lib_size)) * 1e6`, `k = n_min` if `n_min <= large_n` else `large_n + (n_min - large_n) * min_prop`, requiring `CPM >= cpm_cutoff` in `>= ceil(k)` samples AND total counts `>= min_total_count`; passing `--min-samples` or `--filter-mode fixed` switches cleanly to fixed count/sample filtering). Includes pre-flight schema validation, `--dry-run`, multi-group subsetting, regex covariate extraction, `execution_telemetry`, and `run_state.json` (`step1_1`).
+* **QC Gate & Post-Step:** Verify `qc_status == "PASS"` in `step1_1_metrics.json`, inspect `filtering_rule` and `candidate_pairing_columns`, confirm 3-section `step1_1_summary.md`, and refresh `pipeline_report.html`.
 
-### Step 1.2: Exploratory QC (PCA & Within-Group Outlier Detection)
+### Step 1.2: Exploratory QC (PCA, Within-Group Outlier Diagnostics & Separated Correlations)
 
 ```bash
 <PYTHON_EXE> scripts/02_exploratory_qc.py \
@@ -144,32 +154,35 @@ Every run MUST use a single `--run-dir` / `--output-dir` (e.g., `results/GSE5277
   [--z-thresh -3.5] [--min-corr-drop 0.03] [--min-within-r 0.80]
 ```
 
-* **Scientific Standard (Within-Group Statistical QC):** Computes `log2(CPM + 1)`, PCA on top 500 variable genes (Love et al., 2014), and pairwise Pearson correlation. To prevent strong biological case-vs-control separation along PC1 from triggering false technical outlier alarms, MAD Robust Z-Score (`Z < -3.5` with replicate correlation drop `>= 0.03` or `r < 0.80`; Iglewicz & Hoaglin, 1993) is evaluated **within each biological group (`--group-col`)** (falling back to global only if a group has `< 3` samples). Records both `within_group_correlation_stats` and `global_correlation_stats` in `step1_2_metrics.json` and exports 300 DPI `.png` + editable `.svg` PCA and correlation plots.
-* **QC Gate & Post-Step:** Base `qc_status` (`PASS` vs `WARN`) strictly on **within-group** outliers. If `qc_status == "WARN"`, report the flagged within-group sample IDs and ask the user whether to retain or exclude them before Step 1.3. Confirm `step1_2_summary.md` and refresh `pipeline_report.html`.
+* **Scientific Standard & Outlier Diagnostics:** Computes `log2(CPM + 1)`, PCA on top 500 variable genes (Love et al., 2014), and pairwise Pearson correlation, keeping `within_group_median_r` and `within_group_min_r` strictly separated. Any flagged sample is emitted in `flagged_samples_table` (both JSON and `step1_2_summary.md` Markdown table) with deterministic `diagnostic_classification`: `POSSIBLE_LABEL_SWAP`, `LOW_DEPTH_OR_DROPOUT`, or `BIOLOGICAL_HETEROGENEITY_WARN`.
+* **QC Gate & Post-Step:** Base `qc_status` (`PASS` vs `WARN`) strictly on **within-group** outliers. If `qc_status == "WARN"`, present `flagged_samples_table` and confirm retention/exclusion before Step 1.3 (recording decisions via `run_state.py --record-decision`).
 
-### Step 1.3: Differential Expression Analysis (`PyDESeq2`) & Dynamic Gene Symbol Mapping
+### Step 1.3: Differential Expression Analysis (`PyDESeq2` + apeGLM LFC Shrinkage)
 
 ```bash
 <PYTHON_EXE> scripts/03_differential_expression.py \
   --run-dir <run_dir> --condition-col <condition_col> \
   --case "<case_group>" --control "<control_group>" \
+  [--paired-col <donor_col>] [--covariate-cols "<cov1,cov2>"] [--drop-unpaired] [--no-lfc-shrink] \
   [--batch-col <optional_paired_or_batch_col>] [--taxon-id <auto_from_step0_0>] \
   --padj 0.05 --lfc 1.0
 ```
 
-* **Scientific Standard & Dynamic Symbol Resolution:** NB-GLM with Empirical Bayes dispersion shrinkage, Wald test, and BH-FDR (Love et al., 2014; Muzellec et al., 2023), with collision-safe design-formula sanitization for column names and factor levels containing spaces or hyphens. Auto-detects numeric Entrez `GeneID`s or `Ensembl` IDs (stripping `.version` suffixes) and deterministically maps them to official species `gene_symbol`s via **MyGene.info v3 Batch POST API** (cached in `<run_dir>/cache/step1_3_mygene_symbols.json`, zero fabrication: unmapped non-coding/retired IDs retain their original ID cleanly with `symbol_mapping_rate_percent` logged). Labels top upregulated/downregulated genes on 300 DPI `.png` + `.svg` Volcano and MA plots strictly with human-readable `gene_symbol`s, and stores structured `top_5_upregulated` and `top_5_downregulated` records (`gene_id`, `gene_symbol`, `log2FoldChange`, `padj`, `baseMean`) in `step1_3_metrics.json`.
-* **Post-Step:** Inspect `step1_3_metrics.json`, verify 3-section `step1_3_summary.md`, and refresh `pipeline_report.html` via `scripts/report_builder.py`.
+* **Scientific Standard, Pairing Guard & apeGLM Shrinkage:** Places adjustment covariates before the condition of interest (`~ donor + condition`), checks `paired_donors` vs `singleton_donors` (`--drop-unpaired` supported) and design-matrix full rank before fitting (falling back cleanly if rank-deficient), runs `PyDESeq2` Wald test, snapshots `raw_df` before `lfc_shrink()` (Zhu et al., 2019), exports both `log2FoldChange_raw` and `log2FoldChange_shrunk` (retaining `log2FoldChange` alias for Stage 2 compatibility and never overwriting legitimate `NaN` rows), maps IDs via **MyGene.info v3**, and clips `padj` at `1e-300` for `-log10` Volcano plotting.
+* **Post-Step:** Inspect `step1_3_metrics.json` (`lfc_shrinkage`, `pairing_audit`), verify 3-section `step1_3_summary.md`, and refresh `pipeline_report.html`.
 
-### Step 1.4: Target Annotation, Surfaceome Prioritization & FASTA Export
+### Step 1.4: Topology-Aware Surfaceome Prioritization, Composite Ranking & Cached Proteome
 
 ```bash
 <PYTHON_EXE> scripts/04_target_prioritization.py \
   --run-dir <run_dir> --direction up --target-mode surfaceome \
-  [--target-class all|membrane_only|secreted_only] [--taxon-id <auto_from_step0_0>]
+  --vaccine-context cancer_taa|senolytic|host_surfaceome \
+  [--target-class all|membrane_only|secreted_only] [--tier1-only] \
+  [--cache-ttl-days 30] [--refresh-uniprot-cache] [--taxon-id <auto_from_step0_0>]
 ```
 
-* **API & Scientific Standard:** Auto-detects `gene_symbol`, Entrez `GeneID`, or `Ensembl` IDs from `step1_3_significant_degs.csv` (with secondary `Gene_Name` fallback) and maps DEGs to Reviewed (Swiss-Prot) canonical proteins via official **UniProtKB REST API** (`rest.uniprot.org`). Separately quantifies and reports structured `top_5_cell_membrane_targets` and `top_5_secreted_targets` (plus `top_5_prioritized_targets`) in `step1_4_metrics.json`. Supports `--target-class membrane_only` (strict transmembrane/GPI-anchored cell-surface targets), `secreted_only`, or `all` (default). Exports all qualifying FASTA sequences to `<run_dir>/tables/step1_4_target_proteins.fasta` and 300 DPI `.png` + `.svg` localization figures.
-* **Post-Step:** Inspect `step1_4_metrics.json`, verify 3-section `step1_4_summary.md`, and refresh `pipeline_report.html` via `scripts/report_builder.py`.
+* **Topology Tiering, Composite Score & Cache:** Uses local compressed Reviewed Human Swiss-Prot cache (`data/cache/uniprot_human_reviewed_9606.json.gz`, atomic write, 30-day TTL, chunked REST fallback). Enforces strict topology tiers: **Tier 1** (`Transmembrane_Surface` with `TM >= 1` and `>= 1` `Extracellular` topological domain, or `GPI_Surface` via `Lipidation`/`KW-0336`; exports `max_ec_domain_len`), **Tier 2** (`Secreted_Extracellular` with Signal Peptide and `TM == 0`), and **Excluded Tier 3** (`Peripheral_or_Intracellular_Membrane` / `Unconventional_or_Unverified_Secreted` -> `step1_4_excluded_peripheral_membrane.csv`). Ranks candidates by bounded Composite Priority Score (`lfc_norm`, `padj_norm`, `expr_norm`, `tier_weight`), applies informational-only `senolytic` tags (`0` bonus weight + `B2M` caution + `step1_4_senolytic_sasp_tier2.csv`), audits unmapped DEG biotypes (`step1_4_unmapped_degs.csv`), and exports `step1_4_target_proteins.fasta` plus separate Tier 1 and Tier 2 FASTAs.
+* **Post-Step:** Inspect `step1_4_metrics.json`, verify 3-section `step1_4_summary.md`, and refresh `pipeline_report.html` (which writes `stage1_handoff.json`).
 
 ### Step 1.5: Functional & Pathway Enrichment (Expressed-Gene Background ORA)
 

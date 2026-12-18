@@ -33,6 +33,9 @@ from typing import Any, Sequence
 
 import pandas as pd
 
+from run_state import update_step_state, write_stage1_handoff
+from stage1_utils import write_text_atomic
+
 
 def encode_image_b64(img_path: Path) -> str:
     return base64.b64encode(img_path.read_bytes()).decode("ascii")
@@ -183,7 +186,16 @@ def format_structured_item(item: object, parent_is_id: bool = False) -> str:
 
 def flatten_metrics(d: dict[str, Any], prefix: str = "") -> list[tuple[str, str]]:
     """Flatten deterministic metrics JSON into clean cards (excluding raw paths, None, and metadata blocks)."""
-    skip_keys = {"sample_ids", "outputs", "authenticity_note", "warnings", "literature_citations", "dataset_publication"}
+    skip_keys = {
+        "sample_ids",
+        "outputs",
+        "authenticity_note",
+        "warnings",
+        "literature_citations",
+        "dataset_publication",
+        "execution_telemetry",
+        "flagged_samples_table",
+    }
     items: list[tuple[str, str]] = []
 
     for k, v in d.items():
@@ -387,6 +399,12 @@ def _step_headline(step_raw: str, data: dict[str, Any]) -> str:
         return f"{ds.get('total_significant_degs', 0):,} DEGs ({ds.get('upregulated_genes', 0):,} Up / {ds.get('downregulated_genes', 0):,} Down) of {ds.get('total_genes_tested', 0):,} genes"
     if step_raw.startswith("1.4"):
         st = data.get("annotation_stats") or {}
+        if "tier1_surface_count" in st:
+            return (
+                f"{st.get('fasta_sequences_exported', 0):,} exported "
+                f"(Tier1={st.get('tier1_surface_count', 0):,}, Tier2={st.get('tier2_secreted_count', 0):,}, "
+                f"ExcludedT3={st.get('excluded_tier3_peripheral_count', 0):,})"
+            )
         return f"{st.get('fasta_sequences_exported', 0):,} exported ({st.get('cell_membrane_proteins', 0):,} Cell Membrane, {st.get('secreted_extracellular_proteins', 0):,} Secreted)"
     if step_raw.startswith("1.5"):
         es = data.get("enrichment_stats") or {}
@@ -599,6 +617,62 @@ def build_artifacts_box(run_dir: Path, metrics: dict[str, Any]) -> str:
     return f"<div class='artifact-box'><strong>Stage 1 Data, Sequence &amp; Vector Artifacts:</strong><ul>{''.join(links)}</ul></div>"
 
 
+def build_telemetry_box(metrics: dict[str, Any]) -> str:
+    tel = metrics.get("execution_telemetry")
+    if not isinstance(tel, dict) or not tel:
+        return ""
+    elapsed = tel.get("elapsed_seconds", "—")
+    chash = str(tel.get("config_hash") or "")[:12] or "—"
+    fallbacks = tel.get("fallbacks_used") or []
+    fb_txt = ", ".join(html.escape(str(f)) for f in fallbacks) if fallbacks else "None"
+    return (
+        f"<div class='telemetry-bar'><strong>Execution Telemetry:</strong> "
+        f"Elapsed <code>{elapsed}s</code> &nbsp;|&nbsp; Config Hash <code>{html.escape(chash)}</code> "
+        f"&nbsp;|&nbsp; Fallbacks: <code>{fb_txt}</code></div>"
+    )
+
+
+def build_flagged_outliers_box(metrics: dict[str, Any]) -> str:
+    rows = metrics.get("flagged_samples_table")
+    if not isinstance(rows, list) or not rows:
+        return ""
+    diag_cls_map = {
+        "POSSIBLE_LABEL_SWAP": "fail",
+        "LOW_DEPTH_OR_DROPOUT": "warn",
+        "BIOLOGICAL_HETEROGENEITY_WARN": "info",
+    }
+    tr_html = []
+    for r in rows:
+        diag = str(r.get("diagnostic_classification", ""))
+        bcls = diag_cls_map.get(diag, "warn")
+        tr_html.append(
+            f"<tr>"
+            f"<td><code>{html.escape(str(r.get('sample_id', '')))}</code></td>"
+            f"<td>{html.escape(str(r.get('group', '')))}</td>"
+            f"<td>{int(r.get('library_size', 0)):,} ({r.get('library_pct_of_group_median', '—')}%)</td>"
+            f"<td>{int(r.get('detected_genes', 0)):,} ({r.get('detected_pct_of_group_median', '—')}%)</td>"
+            f"<td>{r.get('within_group_median_r', '—')}</td>"
+            f"<td>{r.get('within_group_min_r', '—')}</td>"
+            f"<td>{r.get('robust_z', '—')}</td>"
+            f"<td>{r.get('PC1', '—')}, {r.get('PC2', '—')}, {r.get('PC3', '—')}</td>"
+            f"<td><span class='badge {bcls}'>{html.escape(diag)}</span></td>"
+            f"</tr>"
+        )
+    return f"""
+    <h3>Flagged Outlier Sample Diagnostics</h3>
+    <div class="md-table-wrap">
+      <table class="md-table">
+        <thead>
+          <tr>
+            <th>Sample</th><th>Group</th><th>Library Size (% Grp Med)</th><th>Detected Genes (% Grp Med)</th>
+            <th>Within Median r</th><th>Within Min r</th><th>Robust Z</th><th>PC1, PC2, PC3</th><th>Diagnostic Classification</th>
+          </tr>
+        </thead>
+        <tbody>{''.join(tr_html)}</tbody>
+      </table>
+    </div>"""
+
+
 def build_executive_overview_panel(steps: list[dict[str, Any]]) -> str:
     by_code = {s["code"]: s["metrics"] for s in steps}
 
@@ -802,6 +876,8 @@ def build_html(run_dir: Path, steps: list[dict[str, Any]]) -> tuple[str, dict[st
 
         citations_html = build_citations_box(st["literature"])
         artifacts_html = build_artifacts_box(run_dir, st["metrics"])
+        telemetry_html = build_telemetry_box(st["metrics"])
+        flagged_html = build_flagged_outliers_box(st["metrics"])
 
         kv_rows = flatten_metrics(st["metrics"])
         metrics_cards = "".join(
@@ -871,9 +947,11 @@ def build_html(run_dir: Path, steps: list[dict[str, Any]]) -> tuple[str, dict[st
             f"""
         <section class="tab-panel" id="panel_{idx}">
           <h2>{html.escape(title)} <span class="badge {badge_cls}">{html.escape(badge_text)}</span></h2>
+          {telemetry_html}
           <h3>Authentic Scientific &amp; Manuscript Summary</h3>
           {summary_html}
           {warn_html}
+          {flagged_html}
           {citations_html}
           {artifacts_html}
           <h3>Deterministic Metrics (from metrics/{html.escape(st['metrics_filename'])})</h3>
@@ -897,6 +975,8 @@ def build_html(run_dir: Path, steps: list[dict[str, Any]]) -> tuple[str, dict[st
   .badge.pass {{ background: #dcfce7; color: #166534; }}
   .badge.warn {{ background: #fef3c7; color: #92400e; }}
   .badge.fail {{ background: #fee2e2; color: #991b1b; }}
+  .badge.info {{ background: #dbeafe; color: #1e40af; }}
+  .telemetry-bar {{ background: #f1f5f9; border: 1px solid #cbd5e1; padding: 8px 14px; border-radius: 6px; font-size: 12.5px; margin-bottom: 14px; color: #334155; }}
   .badge-btn {{ border: none; cursor: pointer; }}
   .badge-btn:hover {{ filter: brightness(0.95); }}
   .tabs {{ background: #e2e8f0; padding: 8px 32px 0; display: flex; gap: 6px; flex-wrap: wrap; }}
@@ -1160,12 +1240,23 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / "pipeline_report.html"
     html_doc, stats = build_html(run_dir, steps)
-    out_path.write_text(html_doc, encoding="utf-8")
+    write_text_atomic(out_path, html_doc, encoding="utf-8")
     size_kb = out_path.stat().st_size / 1024.0
+
+    rep_status = "COMPLETED_WITH_WARNINGS" if stats["warnings"] > 0 else "COMPLETED"
+    update_step_state(
+        run_dir,
+        "stage1_report",
+        rep_status,
+        warnings_count=stats["warnings"],
+        metrics_path=str(out_path),
+        note=f"{stats['steps']} steps, {stats['figures']} figures, {stats['tables']} tables",
+    )
+    handoff = write_stage1_handoff(run_dir)
     print(
         f"[Stage 1 Dashboard] Generated ({stats['steps']} steps, {stats['warnings']} warnings, "
         f"{stats['unique_pmids']} verified PMIDs, {stats['figures']} figures, {stats['tables']} tables, "
-        f"{size_kb:,.1f} KB) -> {out_path}"
+        f"{size_kb:,.1f} KB, handoff={handoff['run_state_status']}) -> {out_path}"
     )
     return 0
 

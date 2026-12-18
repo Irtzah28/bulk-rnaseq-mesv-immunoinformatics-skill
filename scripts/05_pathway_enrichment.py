@@ -32,6 +32,13 @@ import numpy as np
 import pandas as pd
 import requests
 
+from run_state import update_step_state
+from stage1_utils import (
+    build_execution_telemetry,
+    utc_now_iso,
+    write_json_atomic,
+)
+
 GPROFILER_URL = "https://biit.cs.ut.ee/gprofiler/api/gost/profile/"
 DEFAULT_SOURCES = ["GO:BP", "GO:MF", "GO:CC", "KEGG", "REAC"]
 
@@ -412,6 +419,9 @@ To characterize the biological pathways driving the `{inp['direction_filter']}`-
 
 
 def main():
+    started_at_utc = utc_now_iso()
+    t0 = time.monotonic()
+
     parser = argparse.ArgumentParser(
         description="Stage 1.5: GO (BP/MF/CC), KEGG & Reactome Pathway Enrichment (g:Profiler)"
     )
@@ -448,7 +458,8 @@ def main():
         d.mkdir(parents=True, exist_ok=True)
 
     organism = resolve_organism(run_dir, args.organism)
-    warnings_list = []
+    warnings_list: list[str] = []
+    fallbacks_used: list[str] = []
     query_genes, input_degs_count, src_path = load_query_genes(run_dir, args.input, args.direction)
     if len(query_genes) < 3:
         sys.exit(f"ERROR: At least 3 valid mapped genes are required for enrichment analysis (found {len(query_genes)}).")
@@ -465,6 +476,7 @@ def main():
             warnings_list.append(
                 "Custom expressed-gene background requested, but Step 1.3 all-genes table was not found; falling back to organism annotated background."
             )
+            fallbacks_used.append("organism_annotated_background_fallback")
 
     domain_scope = "custom_annotated" if background else "annotated"
     bg_label = f"custom_expressed_genes ({len(background):,} genes)" if background else "organism_annotated_genes"
@@ -596,9 +608,20 @@ def main():
     except Exception as exc:
         metrics["warnings"].append(f"Literature grounding skipped: {exc}")
 
+    input_files_list = [src_path] + ([bg_path_used] if bg_path_used else [])
+    metrics["execution_telemetry"] = build_execution_telemetry(
+        started_at_utc=started_at_utc,
+        ended_at_utc=utc_now_iso(),
+        elapsed_seconds=time.monotonic() - t0,
+        cli_args=vars(args),
+        warnings=metrics["warnings"],
+        fallbacks_used=fallbacks_used,
+        input_files=input_files_list,
+    )
+
     metrics_path = metrics_dir / "step1_5_metrics.json"
     summary_path = metrics_dir / "step1_5_summary.md"
-    metrics_path.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+    write_json_atomic(metrics_path, metrics)
     write_step1_5_summary(metrics, summary_path)
     try:
         from literature_grounding import update_summary_with_literature
@@ -606,6 +629,17 @@ def main():
         update_summary_with_literature(summary_path, metrics)
     except Exception:
         pass
+
+    step_status = "COMPLETED_WITH_WARNINGS" if (qc_status == "WARN" or metrics["warnings"]) else "COMPLETED"
+    update_step_state(
+        run_dir,
+        "step1_5",
+        step_status,
+        config_hash=metrics["execution_telemetry"]["config_hash"],
+        warnings_count=len(metrics["warnings"]),
+        metrics_path=str(metrics_path),
+        note=f"{n_total:,} enriched terms (GO:BP={n_bp}, KEGG={n_kegg}, REAC={n_reac})",
+    )
 
     print(
         f"[Step 1.5] Status: {qc_status} | Total Terms: {n_total:,} "

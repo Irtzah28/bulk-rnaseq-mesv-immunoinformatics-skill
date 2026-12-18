@@ -31,6 +31,13 @@ import numpy as np
 import pandas as pd
 import requests
 
+from run_state import update_step_state
+from stage1_utils import (
+    build_execution_telemetry,
+    utc_now_iso,
+    write_json_atomic,
+)
+
 try:
     from pydeseq2.dds import DeseqDataSet
     from pydeseq2.ds import DeseqStats
@@ -321,6 +328,18 @@ def check_batch_confounding(meta_df: pd.DataFrame, condition_col: str, batch_col
     return not bool(batches_spanning_multiple.any())
 
 
+def check_design_full_rank(meta_df: pd.DataFrame, cols: list[str]) -> tuple[bool, int, int]:
+    """Verify design matrix with intercept has full column rank before PyDESeq2 fitting."""
+    X_parts = [np.ones((len(meta_df), 1), dtype=float)]
+    for col in cols:
+        dummies = pd.get_dummies(meta_df[col].astype(str), drop_first=True, dtype=float)
+        if not dummies.empty:
+            X_parts.append(dummies.values)
+    X = np.hstack(X_parts)
+    rank = int(np.linalg.matrix_rank(X))
+    return (rank == X.shape[1]), rank, int(X.shape[1])
+
+
 def merge_captions(fig_dir: Path, new_captions: dict) -> None:
     """Safely merge new figure captions into shared figures/captions.json."""
     cap_path = fig_dir / "captions.json"
@@ -408,9 +427,7 @@ def plot_volcano(
     """Generate 300 DPI PNG + editable SVG Volcano Plot labeled with human-readable Gene Symbols."""
     plt.rcParams["svg.fonttype"] = "none"
     df = res_df.dropna(subset=["log2FoldChange", "padj"]).copy()
-    nonzero_padj = df.loc[df["padj"] > 0, "padj"]
-    min_pos = float(nonzero_padj.min()) if not nonzero_padj.empty else 1e-300
-    safe_padj = df["padj"].clip(lower=min_pos * 0.1)
+    safe_padj = df["padj"].clip(lower=1e-300)
     df["neg_log10_padj"] = -np.log10(safe_padj)
 
     up_mask = (df["padj"] < padj_thresh) & (df["log2FoldChange"] >= lfc_thresh)
@@ -593,13 +610,18 @@ def plot_ma(
 def format_top_deg_records(sub_df: pd.DataFrame, k: int = 5) -> list[dict]:
     records = []
     for gid, row in sub_df.head(k).iterrows():
-        records.append({
+        rec = {
             "gene_id": str(gid),
             "gene_symbol": str(row["gene_symbol"]),
             "log2FoldChange": round(float(row["log2FoldChange"]), 4),
             "padj": float(f"{float(row['padj']):.4e}"),
             "baseMean": round(float(row["baseMean"]), 2),
-        })
+        }
+        if "log2FoldChange_raw" in row and pd.notna(row["log2FoldChange_raw"]):
+            rec["log2FoldChange_raw"] = round(float(row["log2FoldChange_raw"]), 4)
+        if "log2FoldChange_shrunk" in row and pd.notna(row["log2FoldChange_shrunk"]):
+            rec["log2FoldChange_shrunk"] = round(float(row["log2FoldChange_shrunk"]), 4)
+        records.append(rec)
     return records
 
 
@@ -608,11 +630,17 @@ def write_step1_3_summary(metrics: dict, out_path: Path) -> None:
     des = metrics["design"]
     thr = metrics["thresholds"]
     ds = metrics["deg_stats"]
+    lfc_info = metrics.get("lfc_shrinkage") or {}
 
     batch_clause = (
         f" while controlling for paired/batch variation across `{des['batch_levels_count']}` `{des['batch_column']}` levels"
         if des["batch_column"]
         else " under a single-factor generalized linear model"
+    )
+    shrink_clause = (
+        " Effect sizes were stabilized via **apeGLM** LFC shrinkage (`PyDESeq2` `lfc_shrink`; Zhu et al., *Bioinformatics*, 2019), retaining both `log2FoldChange_raw` and `log2FoldChange_shrunk` while keeping Wald `pvalue`/`padj` unchanged."
+        if lfc_info.get("applied")
+        else f" Unshrunk MLE log2 fold changes were retained (`{lfc_info.get('status', 'unshrunk')}`)."
     )
 
     up_bullets = "\n".join(
@@ -630,7 +658,7 @@ def write_step1_3_summary(metrics: dict, out_path: Path) -> None:
     md = f"""# Step 1.3: Differential Gene Expression Analysis (`PyDESeq2`)
 
 ## Scientific Rationale & Method
-Differential gene expression for **`{des['contrast']}`** (`n = {des['case_samples']}` case vs. `n = {des['control_samples']}` reference samples; `{des['total_samples_in_model']}` total modeled samples) was estimated using **`PyDESeq2`** Negative Binomial Generalized Linear Modeling (`{des['formula']}`){batch_clause} with median-of-ratios size-factor normalization, Empirical Bayes dispersion shrinkage, Cook's distance outlier refitting/filtering, independent expression filtering, and two-sided Wald hypothesis testing with Benjamini-Hochberg False Discovery Rate (BH-FDR) control (`padj < {thr['padj_cutoff']}`, `|log2FoldChange| >= {thr['abs_log2fc_cutoff']}`; Love et al., *Genome Biology*, 2014; Muzellec et al., *Bioinformatics*, 2023). Input **`{ds['detected_gene_id_format']}`** identifiers were deterministically mapped to official species Gene Symbols via `{ds['symbol_mapping_source']}` without synthetic fallback names.
+Differential gene expression for **`{des['contrast']}`** (`n = {des['case_samples']}` case vs. `n = {des['control_samples']}` reference samples; `{des['total_samples_in_model']}` total modeled samples) was estimated using **`PyDESeq2`** Negative Binomial Generalized Linear Modeling (`{des['formula']}`){batch_clause} with median-of-ratios size-factor normalization, Empirical Bayes dispersion shrinkage, Cook's distance outlier refitting/filtering, independent expression filtering, and two-sided Wald hypothesis testing with Benjamini-Hochberg False Discovery Rate (BH-FDR) control (`padj < {thr['padj_cutoff']}`, `|log2FoldChange| >= {thr['abs_log2fc_cutoff']}`; Love et al., *Genome Biology*, 2014; Muzellec et al., *Bioinformatics*, 2023).{shrink_clause} Input **`{ds['detected_gene_id_format']}`** identifiers were deterministically mapped to official species Gene Symbols via `{ds['symbol_mapping_source']}` without synthetic fallback names.
 
 ## Key Deterministic Findings
 - **Global Differential Expression Burden:** Out of **`{ds['total_genes_tested']:,}`** tested genes (`{ds['genes_with_valid_padj']:,}` passing independent/Cook's filtering; `{ds['genes_na_padj_filtered']:,}` filtered as `NA` `padj`), **`{ds['total_significant_degs']:,}`** genes reached statistical and biological significance: **`{ds['upregulated_genes']:,}`** upregulated and **`{ds['downregulated_genes']:,}`** downregulated (median significant `|log2FC| = {ds['median_abs_log2fc_significant']}`; range `{ds['min_down_log2fc']}` to `+{ds['max_up_log2fc']}`).
@@ -647,6 +675,9 @@ Differential gene expression for **`{des['contrast']}`** (`n = {des['case_sample
 
 
 def main():
+    started_at_utc = utc_now_iso()
+    t0 = time.monotonic()
+
     parser = argparse.ArgumentParser(
         description="Stage 1.3: Peer-Reviewed Differential Expression Analysis (PyDESeq2) with Official Symbol Mapping"
     )
@@ -657,6 +688,10 @@ def main():
     parser.add_argument("--case", default=None, help="Case/treatment level (auto-detected if omitted)")
     parser.add_argument("--control", default=None, help="Reference/control level (auto-detected if omitted)")
     parser.add_argument("--batch-col", default=None, help="Optional paired donor/batch covariate column (e.g., patient_id, cell_line)")
+    parser.add_argument("--paired-col", default=None, help="Optional paired donor/patient column (placed before condition in design formula)")
+    parser.add_argument("--covariate-cols", default=None, help="Comma-separated additional adjustment covariate columns")
+    parser.add_argument("--drop-unpaired", action="store_true", help="Drop singleton donors lacking paired conditions when --paired-col/--batch-col is set")
+    parser.add_argument("--no-lfc-shrink", action="store_true", help="Disable apeGLM LFC shrinkage and retain raw MLE log2FoldChange")
     parser.add_argument("--taxon-id", type=int, default=None, help="Optional NCBI Taxonomy ID for Gene Symbol lookup (auto-detected if omitted)")
     parser.add_argument("--padj", type=float, default=0.05, help="BH-adjusted p-value threshold (default: 0.05)")
     parser.add_argument("--lfc", type=float, default=1.0, help="Absolute log2FoldChange threshold (default: 1.0)")
@@ -678,7 +713,8 @@ def main():
     if not meta_path.exists():
         sys.exit(f"ERROR: Aligned metadata file not found: {meta_path}")
 
-    warnings_list = []
+    warnings_list: list[str] = []
+    fallbacks_used: list[str] = []
 
     # 1. Load & align counts (samples x genes) and metadata
     counts_raw = pd.read_csv(counts_path, index_col=0)
@@ -695,32 +731,101 @@ def main():
     counts_mat = counts_raw[common_samples].T.round().astype(int)
     meta_df = meta_raw.set_index(sample_col).loc[common_samples].copy()
 
-    # 2. Resolve condition, contrast, and optional batch factor
+    # 2. Resolve condition, contrast, pairing, and adjustment covariates
     cond_col = auto_detect_condition_col(meta_df.reset_index(), sample_col, args.condition_col)
     case_orig, ctrl_orig = auto_detect_contrast(meta_df[cond_col], args.case, args.control)
 
-    design_cols = [cond_col]
-    used_batch_col = None
-    batch_levels_count = 0
-    if args.batch_col:
-        if args.batch_col not in meta_df.columns:
-            warnings_list.append(f"Requested --batch-col '{args.batch_col}' not found in metadata; running single-factor design.")
-        elif args.batch_col == cond_col:
-            warnings_list.append("--batch-col is identical to --condition-col; running single-factor design.")
-        elif meta_df[args.batch_col].nunique(dropna=True) < 2:
-            warnings_list.append(f"--batch-col '{args.batch_col}' has < 2 unique levels; ignoring batch factor.")
-        elif check_batch_confounding(meta_df, cond_col, args.batch_col):
-            warnings_list.append(f"--batch-col '{args.batch_col}' is confounded with '{cond_col}'; ignoring batch factor to prevent rank deficiency.")
-        else:
-            design_cols = [args.batch_col, cond_col]
-            used_batch_col = args.batch_col
-            batch_levels_count = int(meta_df[args.batch_col].nunique(dropna=True))
+    requested_covs: list[str] = []
+    primary_pair_col = args.paired_col or args.batch_col
+    if primary_pair_col:
+        requested_covs.append(primary_pair_col)
+    if args.batch_col and args.batch_col not in requested_covs:
+        requested_covs.append(args.batch_col)
+    if args.covariate_cols:
+        for c in [x.strip() for x in args.covariate_cols.split(",") if x.strip()]:
+            if c not in requested_covs:
+                requested_covs.append(c)
+
+    # Pre-flight pairing audit on primary paired/batch column
+    pairing_audit: dict = {
+        "paired_column": None,
+        "paired_donors": 0,
+        "singleton_donors": 0,
+        "dropped_unpaired_samples": 0,
+    }
+    if primary_pair_col and primary_pair_col in meta_df.columns and primary_pair_col != cond_col:
+        pair_series = meta_df[primary_pair_col].astype(str).str.strip()
+        cond_series = meta_df[cond_col].astype(str).str.strip()
+        ct_pair = pd.crosstab(pair_series, cond_series)
+        paired_levels = set(ct_pair.index[(ct_pair > 0).sum(axis=1) >= 2].tolist())
+        singleton_levels = set(ct_pair.index[(ct_pair > 0).sum(axis=1) < 2].tolist())
+        pairing_audit["paired_column"] = primary_pair_col
+        pairing_audit["paired_donors"] = len(paired_levels)
+        pairing_audit["singleton_donors"] = len(singleton_levels)
+
+        if singleton_levels:
+            if args.drop_unpaired:
+                keep_idx = meta_df.index[pair_series.isin(paired_levels)]
+                sub_meta = meta_df.loc[keep_idx]
+                sub_n_case = int((sub_meta[cond_col].astype(str).str.strip() == case_orig).sum())
+                sub_n_ctrl = int((sub_meta[cond_col].astype(str).str.strip() == ctrl_orig).sum())
+                if sub_n_case >= 2 and sub_n_ctrl >= 2:
+                    dropped_cnt = len(meta_df) - len(sub_meta)
+                    meta_df = sub_meta.copy()
+                    counts_mat = counts_mat.loc[meta_df.index].copy()
+                    common_samples = list(meta_df.index)
+                    pairing_audit["dropped_unpaired_samples"] = dropped_cnt
+                    warnings_list.append(
+                        f"Dropped {dropped_cnt} sample(s) from {len(singleton_levels)} singleton donor(s) in '{primary_pair_col}' (--drop-unpaired)."
+                    )
+                else:
+                    warnings_list.append(
+                        f"--drop-unpaired skipped because remaining replicates ({sub_n_case} vs {sub_n_ctrl}) would be < 2."
+                    )
+            else:
+                warnings_list.append(
+                    f"Paired column '{primary_pair_col}' has {len(paired_levels)} paired donor(s) and "
+                    f"{len(singleton_levels)} singleton donor(s) (pass --drop-unpaired to restrict to paired donors)."
+                )
+
+    valid_adj_cols: list[str] = []
+    for cov in requested_covs:
+        if cov not in meta_df.columns:
+            warnings_list.append(f"Requested covariate '{cov}' not found in metadata; skipping.")
+            continue
+        if cov == cond_col:
+            warnings_list.append(f"Covariate '{cov}' is identical to --condition-col; skipping.")
+            continue
+        if meta_df[cov].nunique(dropna=True) < 2:
+            warnings_list.append(f"Covariate '{cov}' has < 2 unique levels; skipping.")
+            continue
+        if check_batch_confounding(meta_df, cond_col, cov):
+            warnings_list.append(f"Covariate '{cov}' is confounded with '{cond_col}'; skipping to prevent rank deficiency.")
+            fallbacks_used.append(f"dropped_confounded_covariate_{cov}")
+            continue
+        # Verify incremental rank with existing design columns + condition
+        candidate_cols = valid_adj_cols + [cov, cond_col]
+        is_full, _, _ = check_design_full_rank(meta_df, candidate_cols)
+        if not is_full:
+            warnings_list.append(f"Covariate '{cov}' causes rank deficiency in design matrix; skipping.")
+            fallbacks_used.append(f"dropped_rank_deficient_covariate_{cov}")
+            continue
+        valid_adj_cols.append(cov)
+
+    # PyDESeq2 best practice: adjustment covariates placed BEFORE variable of interest
+    design_cols = valid_adj_cols + [cond_col]
+    used_batch_col = valid_adj_cols[0] if valid_adj_cols else None
+    batch_levels_count = int(meta_df[used_batch_col].nunique(dropna=True)) if used_batch_col else 0
 
     meta_clean, col_map, factor_map = sanitize_design_matrix(meta_df, design_cols)
     cond_col_safe = col_map[cond_col]
     safe_design_cols = [col_map[c] for c in design_cols]
     case_clean = factor_map[cond_col][case_orig]
     ctrl_clean = factor_map[cond_col][ctrl_orig]
+
+    # Pin control level as Categorical reference so formulaic/lfc_shrink treats case vs control cleanly
+    cond_levels_ordered = [ctrl_clean] + [v for v in dict.fromkeys(meta_clean[cond_col_safe].tolist()) if v != ctrl_clean]
+    meta_clean[cond_col_safe] = pd.Categorical(meta_clean[cond_col_safe], categories=cond_levels_ordered)
 
     n_case = int((meta_clean[cond_col_safe] == case_clean).sum())
     n_ctrl = int((meta_clean[cond_col_safe] == ctrl_clean).sum())
@@ -730,26 +835,43 @@ def main():
             f"(found {case_orig}: {n_case}, {ctrl_orig}: {n_ctrl})."
         )
 
-    # 3. Fit PyDESeq2 model
+    # 3. Fit PyDESeq2 model (with automatic unadjusted fallback if design still fails rank/fitting)
     display_formula = "~ " + " + ".join(design_cols)
     internal_formula = "~ " + " + ".join(safe_design_cols)
     dds_sig = inspect.signature(DeseqDataSet.__init__).parameters
-    dds_kwargs = {
-        "counts": counts_mat,
-        "metadata": meta_clean[safe_design_cols],
-        "refit_cooks": True,
-        "n_cpus": args.n_cpus,
-    }
-    if "design" in dds_sig:
-        dds_kwargs["design"] = internal_formula
-    else:
-        dds_kwargs["design_factors"] = safe_design_cols
+
+    def _make_dds(m_df: pd.DataFrame, d_cols_safe: list[str], f_str: str) -> DeseqDataSet:
+        kw = {
+            "counts": counts_mat,
+            "metadata": m_df[d_cols_safe],
+            "refit_cooks": True,
+            "n_cpus": args.n_cpus,
+        }
+        if "design" in dds_sig:
+            kw["design"] = f_str
+        else:
+            kw["design_factors"] = d_cols_safe
+        return DeseqDataSet(**kw)
 
     print(f"[Step 1.3] Fitting PyDESeq2 model ({display_formula}) on {len(common_samples)} samples x {counts_mat.shape[1]:,} genes...")
-    dds = DeseqDataSet(**dds_kwargs)
-    dds.deseq2()
+    try:
+        dds = _make_dds(meta_clean, safe_design_cols, internal_formula)
+        dds.deseq2()
+    except Exception as exc:
+        if len(design_cols) > 1:
+            warnings_list.append(f"Adjusted design '{display_formula}' failed ({exc}); falling back to unadjusted '~ {cond_col}'.")
+            fallbacks_used.append("unadjusted_design_fallback")
+            design_cols = [cond_col]
+            used_batch_col = None
+            batch_levels_count = 0
+            display_formula = f"~ {cond_col}"
+            internal_formula = f"~ {cond_col_safe}"
+            dds = _make_dds(meta_clean, [cond_col_safe], internal_formula)
+            dds.deseq2()
+        else:
+            raise
 
-    # 4. Run Wald test for specified contrast
+    # 4. Run Wald test + apeGLM LFC shrinkage (Zhu et al., 2019)
     print(f"[Step 1.3] Running Wald test: {case_orig} vs {ctrl_orig} (reference)...")
     stat_res = DeseqStats(
         dds,
@@ -760,7 +882,44 @@ def main():
         n_cpus=args.n_cpus,
     )
     stat_res.summary()
-    res_df = stat_res.results_df.copy()
+    raw_df = stat_res.results_df.copy()
+    raw_lfc_series = raw_df["log2FoldChange"].copy()
+
+    lfc_shrinkage_info = {
+        "method": "apeglm (Zhu et al., Bioinformatics 2019)",
+        "requested": not args.no_lfc_shrink,
+        "applied": False,
+        "coeff_used": None,
+        "status": "disabled_by_flag" if args.no_lfc_shrink else "pending",
+    }
+
+    if not args.no_lfc_shrink:
+        target_coeff = f"{cond_col_safe}[T.{case_clean}]"
+        avail_coeffs = list(getattr(getattr(stat_res, "LFC", None), "columns", []))
+        coeff_arg = target_coeff if target_coeff in avail_coeffs else None
+        try:
+            stat_res.lfc_shrink(coeff=coeff_arg)
+            shrunk_df = stat_res.results_df.copy()
+            shrunk_lfc_series = shrunk_df["log2FoldChange"].copy()
+            lfc_shrinkage_info["applied"] = True
+            lfc_shrinkage_info["coeff_used"] = coeff_arg or target_coeff
+            lfc_shrinkage_info["status"] = "applied"
+            res_df = raw_df.copy()
+            res_df["log2FoldChange_raw"] = raw_lfc_series
+            res_df["log2FoldChange_shrunk"] = shrunk_lfc_series
+            res_df["log2FoldChange"] = shrunk_lfc_series
+        except Exception as exc:
+            warnings_list.append(f"apeGLM lfc_shrink failed ({exc}); retaining raw MLE log2FoldChange.")
+            fallbacks_used.append("raw_lfc_fallback_shrink_error")
+            lfc_shrinkage_info["status"] = f"fallback_raw ({exc})"
+            res_df = raw_df.copy()
+            res_df["log2FoldChange_raw"] = raw_lfc_series
+            res_df["log2FoldChange_shrunk"] = np.nan
+    else:
+        res_df = raw_df.copy()
+        res_df["log2FoldChange_raw"] = raw_lfc_series
+        res_df["log2FoldChange_shrunk"] = np.nan
+
     res_df.index = res_df.index.astype(str).str.strip()
     res_df.index.name = "gene_id"
 
@@ -838,14 +997,16 @@ def main():
         "scientific_methods": {
             "statistical_model": "Negative Binomial GLM with Empirical Bayes dispersion shrinkage (PyDESeq2)",
             "hypothesis_test": "Two-sided Wald test with Benjamini-Hochberg FDR correction",
+            "lfc_shrinkage": lfc_shrinkage_info["method"],
             "outlier_and_filtering": "Cook's distance outlier refitting/filtering + independent filtering enabled",
             "gene_symbol_annotation": sym_source,
-            "references": "Love et al., Genome Biology (2014); Muzellec et al., Bioinformatics (2023)",
+            "references": "Love et al., Genome Biology (2014); Zhu et al., Bioinformatics (2019); Muzellec et al., Bioinformatics (2023)",
         },
         "design": {
             "formula": display_formula,
             "condition_column": cond_col,
             "batch_column": used_batch_col,
+            "adjustment_covariates": valid_adj_cols,
             "batch_levels_count": batch_levels_count,
             "contrast": f"{case_orig} vs {ctrl_orig}",
             "case_level": case_orig,
@@ -854,6 +1015,8 @@ def main():
             "control_samples": n_ctrl,
             "total_samples_in_model": len(common_samples),
         },
+        "pairing_audit": pairing_audit,
+        "lfc_shrinkage": lfc_shrinkage_info,
         "thresholds": {
             "padj_cutoff": args.padj,
             "abs_log2fc_cutoff": args.lfc,
@@ -896,9 +1059,19 @@ def main():
     except Exception as exc:
         metrics["warnings"].append(f"Literature grounding skipped: {exc}")
 
+    metrics["execution_telemetry"] = build_execution_telemetry(
+        started_at_utc=started_at_utc,
+        ended_at_utc=utc_now_iso(),
+        elapsed_seconds=time.monotonic() - t0,
+        cli_args=vars(args),
+        warnings=metrics["warnings"],
+        fallbacks_used=fallbacks_used,
+        input_files=[counts_path, meta_path],
+    )
+
     metrics_path = metrics_dir / "step1_3_metrics.json"
     summary_path = metrics_dir / "step1_3_summary.md"
-    metrics_path.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+    write_json_atomic(metrics_path, metrics)
     write_step1_3_summary(metrics, summary_path)
     try:
         from literature_grounding import update_summary_with_literature
@@ -906,6 +1079,17 @@ def main():
         update_summary_with_literature(summary_path, metrics)
     except Exception:
         pass
+
+    step_status = "COMPLETED_WITH_WARNINGS" if (qc_status == "WARN" or metrics["warnings"]) else "COMPLETED"
+    update_step_state(
+        run_dir,
+        "step1_3",
+        step_status,
+        config_hash=metrics["execution_telemetry"]["config_hash"],
+        warnings_count=len(metrics["warnings"]),
+        metrics_path=str(metrics_path),
+        note=f"{n_sig:,} DEGs ({n_up:,} Up, {n_down:,} Down), shrink={lfc_shrinkage_info['applied']}",
+    )
 
     print(
         f"[Step 1.3] Status: {qc_status} | DEGs: {n_sig:,} (Up: {n_up:,}, Down: {n_down:,}) "

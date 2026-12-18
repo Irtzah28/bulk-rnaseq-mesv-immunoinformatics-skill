@@ -11,9 +11,19 @@ import gzip
 import json
 import re
 import sys
+import time
 from pathlib import Path
 import pandas as pd
 import requests
+
+from run_state import update_step_state
+from stage1_utils import (
+    build_execution_telemetry,
+    collect_reproducibility_manifest,
+    detect_candidate_pairing_columns,
+    utc_now_iso,
+    write_json_atomic,
+)
 
 
 ORGANISM_MAP = {
@@ -152,12 +162,16 @@ To ensure complete data provenance and reproducibility without manual file curat
 
 
 def main():
+    started_at_utc = utc_now_iso()
+    t0 = time.monotonic()
+
     parser = argparse.ArgumentParser(
         description="Download authentic NCBI GEO RNA-seq raw counts and metadata."
     )
     parser.add_argument("--gse", required=True, help="Official NCBI GEO Series ID (e.g., GSE52778)")
     parser.add_argument("--run-dir", default="results/geo_run", help="Root run directory (5-folder standard)")
     args = parser.parse_args()
+    fallbacks_used: list[str] = []
 
     gse = validate_gse(args.gse)
     run_dir = Path(args.run_dir)
@@ -227,6 +241,8 @@ def main():
         f_out.write(f_in.read())
 
     # 3. Export authentic metrics.json & manuscript-ready step0_0_summary.md into <run_dir>/metrics/
+    candidate_pairing = detect_candidate_pairing_columns(meta_df, "sample_id")
+    warnings_list: list[str] = []
     metrics = {
         "step": "0.0_fetch_geo_dataset",
         "qc_status": "PASS",
@@ -239,6 +255,7 @@ def main():
         "source": f"NCBI GEO Official RNA-Seq Counts ({genome_build}) & Series Matrix",
         "samples_found": len(meta_df),
         "metadata_columns": list(meta_df.columns),
+        "candidate_pairing_columns": candidate_pairing,
         "outputs": {
             "raw_counts_tsv": str(counts_tsv_path),
             "metadata_csv": str(meta_csv_path),
@@ -246,19 +263,29 @@ def main():
             "figures": [],
             "figure_captions": {},
         },
-        "warnings": [],
+        "warnings": warnings_list,
     }
     try:
-        from literature_grounding import attach_step_grounding, update_summary_with_literature
+        from literature_grounding import attach_step_grounding
 
         attach_step_grounding("0.0", metrics, run_dir)
     except Exception as exc:
         metrics["warnings"].append(f"Literature grounding skipped: {exc}")
 
+    metrics["execution_telemetry"] = build_execution_telemetry(
+        started_at_utc=started_at_utc,
+        ended_at_utc=utc_now_iso(),
+        elapsed_seconds=time.monotonic() - t0,
+        cli_args=vars(args),
+        warnings=metrics["warnings"],
+        fallbacks_used=fallbacks_used,
+        input_files=[counts_tsv_path, meta_csv_path],
+    )
+    collect_reproducibility_manifest(run_dir, dataset_id=gse, raw_inputs=[counts_tsv_path, meta_csv_path])
+
     metrics_path = metrics_dir / "step0_0_metrics.json"
     summary_path = metrics_dir / "step0_0_summary.md"
-    with open(metrics_path, "w", encoding="utf-8") as f:
-        json.dump(metrics, f, indent=2)
+    write_json_atomic(metrics_path, metrics)
     write_step0_summary(metrics, meta_df, summary_path)
     try:
         from literature_grounding import update_summary_with_literature
@@ -266,6 +293,17 @@ def main():
         update_summary_with_literature(summary_path, metrics)
     except Exception:
         pass
+
+    step_status = "COMPLETED_WITH_WARNINGS" if metrics["warnings"] else "COMPLETED"
+    update_step_state(
+        run_dir,
+        "step0_0",
+        step_status,
+        config_hash=metrics["execution_telemetry"]["config_hash"],
+        warnings_count=len(metrics["warnings"]),
+        metrics_path=str(metrics_path),
+        note=f"{gse} ({len(meta_df)} samples, {detected_organism or 'Unknown'})",
+    )
 
     print(f"[Step 0.0] SUCCESS! {gse} downloaded ({len(meta_df)} samples).")
     print(f"  - Data:    {data_dir}")

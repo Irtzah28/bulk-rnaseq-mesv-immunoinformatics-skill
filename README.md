@@ -95,14 +95,15 @@ Instead of letting an LLM improvise fragile one-off analysis scripts, this repos
 
 | Step | Script | Peer-Reviewed Methods & Outputs |
 | :--- | :--- | :--- |
-| **0.0** | `00_fetch_geo.py` | Official NCBI GEO Series Matrix & RNA-seq raw counts (`GRCh38.p13` / `GRCm39`), auto-organism detection (`Homo sapiens`, `Mus musculus`, `Rattus norvegicus`), paired/multi-group inspection. |
-| **1.1** | `01_ingest_clean.py` | Dynamic CSV/TSV ingestion, multi-group subsetting (`--filter-col`), regex covariate extraction, sample alignment, low-count filtering, 300 DPI + SVG library size & filtering plots. |
-| **1.2** | `02_exploratory_qc.py` | $\log_2(\text{CPM}+1)$ normalization, SVD PCA on top 500 variable genes (*Love et al., 2014*), Pearson correlation heatmap, within-group MAD Robust Z-Score outlier detection ($Z < -3.5$; *Iglewicz & Hoaglin, 1993*). |
-| **1.3** | `03_differential_expression.py` | `PyDESeq2` Negative Binomial GLM, Empirical Bayes dispersion shrinkage, Wald test, BH-FDR (*Love et al., 2014*; *Muzellec et al., 2023*), `--batch-col` control, MyGene.info v3 symbol mapping, Volcano & MA plots. |
-| **1.4** | `04_target_prioritization.py` | UniProtKB Reviewed (Swiss-Prot) canonical mapping, subcellular localization & TM-helix topology classification (`top_5_cell_membrane_targets` & `top_5_secreted_targets`), Stage 2 FASTA export (`step1_4_target_proteins.fasta`). |
+| **0.0** | `00_fetch_geo.py` | Official NCBI GEO Series Matrix & RNA-seq raw counts (`GRCh38.p13` / `GRCm39`), auto-organism detection, `candidate_pairing_columns`, `run_manifest.json` & `run_state.json`. |
+| **1.1** | `01_ingest_clean.py` | Dynamic CSV/TSV ingestion, group-aware `edgeR::filterByExpr` (*Chen et al., 2016*), `--filter-col` subsetting, regex covariate extraction, `--dry-run`, 300 DPI + SVG plots. |
+| **1.2** | `02_exploratory_qc.py` | $\log_2(\text{CPM}+1)$ normalization, SVD PCA, Pearson correlation, within-group MAD QC ($Z < -3.5$), separated `median_r`/`min_r`, and `flagged_samples_table` diagnostics (`POSSIBLE_LABEL_SWAP`, `LOW_DEPTH_OR_DROPOUT`, `BIOLOGICAL_HETEROGENEITY_WARN`). |
+| **1.3** | `03_differential_expression.py` | `PyDESeq2` NB-GLM + **apeGLM** LFC shrinkage (*Zhu et al., 2019*), `--paired-col` / `--covariate-cols` rank guard, MyGene.info v3 symbol mapping, Volcano & MA plots. |
+| **1.4** | `04_target_prioritization.py` | Local compressed human Swiss-Prot cache (`data/cache/`), strict topology tiers (Tier 1 TM+EC/GPI, Tier 2 SP-Secreted, Excluded Tier 3), bounded Composite Priority Score, `--vaccine-context` (`cancer_taa`, `senolytic`, `host_surfaceome`), unmapped DEG biotype audit, and FASTAs. |
 | **1.5** | `05_pathway_enrichment.py` | Expressed-gene-background ORA (Fisher's Exact + BH-FDR) across `GO:BP`, `GO:MF`, `GO:CC`, `KEGG`, and `Reactome` via official g:Profiler REST API (*Kolberg et al., 2023*) + 300 DPI + SVG bubble plots. |
+| **State** | `run_state.py` / `stage1_utils.py` | Persistent atomic `run_state.json`, `RUN_PROGRESS.md`, `execution_telemetry` + SHA-256 `config_hash` staleness propagation, and `stage1_handoff.json`. |
 | **Lit** | `literature_grounding.py` | Live NCBI E-utilities + Europe PMC grounding (`--stage stage1\|stage2\|all`), gene-symbol disambiguation, `cache/literature/` JSON cache, `figure_captions` & `summary.md` sync. |
-| **UI 1** | `report_builder.py` | Compiles Stage 1 into self-contained `reports/pipeline_report.html` (Tab 0 Overview, Global Warnings Rollup, Verified Literature Citations, sortable/downloadable tables, lightbox, print-to-PDF). |
+| **UI 1** | `report_builder.py` | Compiles Stage 1 into self-contained `reports/pipeline_report.html` (Tab 0 Overview, Global Warnings Rollup, Flagged Outlier Diagnostics, Verified Literature Citations, sortable/downloadable tables, lightbox, print-to-PDF) and emits `stage1_handoff.json`. |
 
 ---
 
@@ -151,6 +152,14 @@ results/<run_name>/
 
 ---
 
+## Network Access, Scope & Data Privacy
+
+- **Host-Derived Two-Vaccine Scope:** Stage 1 supports strictly **Cancer TAA** (`cancer_taa`) and **Senolytic** (`senolytic`) host-derived human bulk RNA-seq vaccine workflows (plus `host_surfaceome` fallback). Viral/bacterial/parasitic pathogen vaccines are out of scope.
+- **Stage 1 External Endpoints:** Stage 1 communicates only with public reference APIs: **NCBI GEO / E-utilities** (`ftp.ncbi.nlm.nih.gov`, `eutils.ncbi.nlm.nih.gov`), **MyGene.info** (`mygene.info`), **UniProtKB** (`rest.uniprot.org`), **g:Profiler** (`biit.cs.ut.ee`), and **Europe PMC** (`www.ebi.ac.uk`).
+- **Local-Only Expression Processing & Proteome Cache:** Private raw count matrices and sample metadata are processed **100% locally** and are never uploaded to external servers. Only public gene IDs/symbols (and optional gene/disease literature queries) are sent to annotation endpoints, while reviewed human Swiss-Prot annotations are cached locally under `data/cache/`.
+
+---
+
 ## Example Plain-Language Prompts
 
 - **Mode A — Stage 1 Only (Bulk RNA-Seq & Surfaceome Discovery):**
@@ -172,6 +181,7 @@ results/<run_name>/
 ├── assets/
 │   └── 3Dmol-min.js                       # Offline-inlined 3Dmol.js library for Tabs 2.5 & 2.6
 ├── data/
+│   ├── cache/                             # Local compressed Swiss-Prot human proteome cache (gitignored)
 │   └── vectors/
 │       └── pET28a.fasta                   # Canonical pET-28a(+) cloning vector sequence
 ├── docs/
@@ -180,15 +190,17 @@ results/<run_name>/
 │   └── mesv-bio-skill-pipline.txt         # Stage 2 design notes
 ├── scripts/
 │   ├── setup_env.py                       # Automated Python 3.10-3.12 .venv bootstrapper
+│   ├── stage1_utils.py                    # Shared Stage 1 telemetry, SHA-256 config_hash & manifest utils
+│   ├── run_state.py                       # Atomic run_state.json, RUN_PROGRESS.md & stage1_handoff.json
 │   ├── literature_grounding.py            # Live NCBI E-utilities & Europe PMC PMID grounding
 │   ├── fetch_external_screening.py        # Batch AllerCatPro 2.0 & IEDB Class-I immunogenicity fetcher
 │   ├── report_builder.py                  # Stage 1 offline interactive dashboard (pipeline_report.html)
 │   ├── stage2_report_builder.py           # Stage 2 offline interactive dashboard (stage2_mesv_report.html)
-│   ├── 00_fetch_geo.py                    # Step 0.0: Multi-species NCBI GEO fetcher
-│   ├── 01_ingest_clean.py                 # Step 1.1: Ingestion, subsetting & filtering
-│   ├── 02_exploratory_qc.py               # Step 1.2: log2(CPM+1), PCA, heatmap & within-group MAD QC
-│   ├── 03_differential_expression.py      # Step 1.3: PyDESeq2 NB-GLM + MyGene symbols + Volcano/MA
-│   ├── 04_target_prioritization.py        # Step 1.4: UniProt Swiss-Prot + Surfaceome FASTA export
+│   ├── 00_fetch_geo.py                    # Step 0.0: Multi-species NCBI GEO fetcher + pairing detection
+│   ├── 01_ingest_clean.py                 # Step 1.1: Ingestion, edgeR::filterByExpr & cleaning
+│   ├── 02_exploratory_qc.py               # Step 1.2: log2(CPM+1), PCA, heatmap & outlier diagnostics
+│   ├── 03_differential_expression.py      # Step 1.3: PyDESeq2 NB-GLM + apeGLM LFC shrink + Volcano/MA
+│   ├── 04_target_prioritization.py        # Step 1.4: Topology-aware surfaceome tiers, priority & FASTAs
 │   ├── 05_pathway_enrichment.py           # Step 1.5: g:Profiler GO/KEGG/Reactome ORA + dotplots
 │   ├── 06_ectodomain_extraction.py        # Step 2.1a: UniProt topology & ectodomain extraction
 │   ├── 07_vital_tissue_safety.py          # Step 2.1b: HPA + GTEx vital-tissue safety audit
@@ -208,5 +220,6 @@ results/<run_name>/
 │   ├── 18_insilico_cloning.py             # Step 2.8: pET-28a(+) cloning, primers & virtual gel
 │   └── 19_immune_simulation.py            # Step 2.9: C-ImmSim prep & PDF curve digitization
 └── tests/
-    └── test_09_epitope_prediction.py      # Unit tests for Step 2.2a epitope prediction
+    ├── test_09_epitope_prediction.py      # Unit tests for Step 2.2a epitope prediction
+    └── test_stage1_upgrade.py             # Regression tests for Stage 1 upgrades & orchestration
 ```

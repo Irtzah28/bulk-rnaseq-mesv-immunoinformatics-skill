@@ -17,14 +17,25 @@ Routes outputs to the 5-folder standard:
 
 import argparse
 import json
+import math
 import re
 import sys
+import time
 from pathlib import Path
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+
+from run_state import update_step_state
+from stage1_utils import (
+    build_execution_telemetry,
+    collect_reproducibility_manifest,
+    detect_candidate_pairing_columns,
+    utc_now_iso,
+    write_json_atomic,
+)
 
 
 def detect_sep(filepath: Path) -> str:
@@ -77,6 +88,92 @@ def find_sample_col(meta_df: pd.DataFrame, user_col: str | None) -> str:
     return meta_df.columns[0]
 
 
+def resolve_group_col(meta_df: pd.DataFrame, sample_col: str, user_col: str | None) -> str | None:
+    """Resolve biological condition/group column for group-aware filterByExpr."""
+    n_samples = len(meta_df)
+    if user_col:
+        if user_col not in meta_df.columns:
+            sys.exit(
+                f"ERROR: Specified --group-col '{user_col}' not found in metadata. "
+                f"Available columns: {list(meta_df.columns)}"
+            )
+        return user_col
+
+    preferred = ["condition", "group", "treatment", "tissue", "status", "disease", "phenotype", "genotype", "dex"]
+    lower_map = {c.lower().strip(): c for c in meta_df.columns if c != sample_col}
+    for cand in preferred:
+        if cand in lower_map:
+            col = lower_map[cand]
+            n_uniq = meta_df[col].nunique(dropna=True)
+            if 2 <= n_uniq <= max(2, n_samples // 2):
+                return col
+
+    for col in meta_df.columns:
+        if col == sample_col or col.lower() in {"title", "patient_id", "donor_id"}:
+            continue
+        n_uniq = meta_df[col].nunique(dropna=True)
+        if 2 <= n_uniq <= max(2, n_samples // 2):
+            return col
+    return None
+
+
+def compute_edger_filter_mask(
+    counts_aligned: pd.DataFrame,
+    meta_aligned: pd.DataFrame,
+    sample_col: str,
+    group_col: str | None,
+    min_count: int = 10,
+    min_total_count: int = 15,
+    large_n: int = 10,
+    min_prop: float = 0.7,
+) -> tuple[pd.Series, dict]:
+    """
+    Exact Chen et al. (2016) F1000Research edgeR::filterByExpr low-count filter:
+      - cpm_cutoff = (min_count / median(lib_size)) * 1e6
+      - n_min = smallest group sample size
+      - k = n_min if n_min <= large_n else large_n + (n_min - large_n) * min_prop
+      - Keep genes with CPM >= cpm_cutoff in >= ceil(k) samples AND total counts >= min_total_count.
+    """
+    lib_sizes = counts_aligned.sum(axis=0).astype(float)
+    med_lib = float(np.median(lib_sizes.values))
+    if med_lib <= 0:
+        sys.exit("ERROR: Median library size is <= 0; cannot compute filterByExpr CPM cutoff.")
+
+    cpm_cutoff = (float(min_count) / med_lib) * 1e6
+    cpm_df = counts_aligned.div(lib_sizes, axis=1) * 1e6
+
+    n_samples = int(counts_aligned.shape[1])
+    if group_col and group_col in meta_aligned.columns:
+        grp_vals = meta_aligned[group_col].astype(str).str.strip()
+        if (grp_vals == "").any():
+            sys.exit(f"ERROR: Empty group labels found in metadata column '{group_col}'.")
+        vc = grp_vals.value_counts()
+        n_min = int(vc.min())
+    else:
+        n_min = n_samples
+
+    k_exact = float(n_min) if n_min <= large_n else float(large_n) + float(n_min - large_n) * float(min_prop)
+    k_ceil = max(1, min(n_samples, int(math.ceil(k_exact))))
+
+    keep_mask = ((cpm_df >= cpm_cutoff).sum(axis=1) >= k_ceil) & (counts_aligned.sum(axis=1) >= min_total_count)
+    rule_info = {
+        "filter_mode": "edger",
+        "method": "Chen et al. (2016) edgeR::filterByExpr",
+        "group_column_used": group_col,
+        "n_min": n_min,
+        "k_exact": round(k_exact, 4),
+        "k_ceil": k_ceil,
+        "cpm_cutoff": round(cpm_cutoff, 6),
+        "median_library_size_pre_filter": int(round(med_lib)),
+        "min_count": int(min_count),
+        "min_total_count": int(min_total_count),
+        "large_n": int(large_n),
+        "min_prop": float(min_prop),
+        "effective_min_samples": k_ceil,
+    }
+    return keep_mask, rule_info
+
+
 def merge_captions(fig_dir: Path, new_captions: dict) -> None:
     """Safely merge new figure captions into shared figures/captions.json."""
     cap_path = fig_dir / "captions.json"
@@ -98,6 +195,7 @@ def generate_figures(
     lib_sizes: pd.Series,
     min_count: int,
     min_samples: int,
+    filter_desc: str = "",
 ) -> tuple[dict, list[str]]:
     plt.rcParams["svg.fonttype"] = "none"
     fig_dir.mkdir(parents=True, exist_ok=True)
@@ -125,9 +223,10 @@ def generate_figures(
             fontweight="bold",
         )
     ax.set_ylabel("Number of Genes", fontsize=10, fontweight="bold")
+    title_rule = filter_desc or f"min_count >= {min_count} in >= {min_samples} samples"
     ax.set_title(
-        f"Gene Filtering Summary (min_count >= {min_count} in >= {min_samples} samples)",
-        fontsize=10.5,
+        f"Gene Filtering Summary ({title_rule})",
+        fontsize=10.0,
         fontweight="bold",
         pad=12,
     )
@@ -144,7 +243,7 @@ def generate_figures(
     captions[fig1_name] = (
         f"Figure 1.1A: Low-count gene filtering summary. Out of {genes_before:,} deduplicated genes, "
         f"{genes_retained:,} ({genes_retained / genes_before * 100:.1f}%) met the expression threshold "
-        f"(counts >= {min_count} in at least {min_samples} samples), while {genes_removed:,} low-count "
+        f"({title_rule}), while {genes_removed:,} low-count "
         f"genes were removed prior to downstream normalization."
     )
 
@@ -191,6 +290,20 @@ def write_step1_1_summary(metrics: dict, out_path: Path) -> None:
     ss = metrics["sample_stats"]
     sub = metrics["subsetting"]
     di = metrics["data_integrity"]
+    fr = metrics.get("filtering_rule") or {}
+
+    if fr.get("filter_mode") == "edger":
+        filter_sentence = (
+            f"group-aware `edgeR::filterByExpr` low-count filtering (Chen et al., *F1000Research*, 2016: "
+            f"`CPM >= {fr['cpm_cutoff']:.4f}` corresponding to `min_count={fr['min_count']}` at median depth "
+            f"`{fr['median_library_size_pre_filter']:,}` in `>= ceil(k)={fr['k_ceil']}` samples "
+            f"[`n_min={fr['n_min']}`, `k={fr['k_exact']}`, `large_n={fr['large_n']}`, `min_prop={fr['min_prop']}`], "
+            f"plus total count `>= {fr['min_total_count']}`)"
+        )
+    else:
+        filter_sentence = (
+            f"low-count filtering (`counts >= {inp['min_count']}` in at least `{inp['min_samples']}` samples)"
+        )
 
     subset_sentence = ""
     if sub["subsetting_applied"]:
@@ -219,7 +332,7 @@ def write_step1_1_summary(metrics: dict, out_path: Path) -> None:
     md = f"""# Step 1.1: RNA-Seq Count Matrix Ingestion, Subsetting & Expression Filtering
 
 ## Scientific Rationale & Method
-Raw gene-level count matrices require rigorous pre-filtering and metadata synchronization prior to Generalized Linear Model (GLM) fitting in order to eliminate unexpressed features, mitigate discrete count sparsity, and reduce the multiple-testing burden (Love et al., *Genome Biology*, 2014). Non-negative integer verification, identifier deduplication, and low-count filtering (`counts >= {inp['min_count']}` in at least `{inp['min_samples']}` samples) were executed deterministically.{subset_sentence}{derived_note}
+Raw gene-level count matrices require rigorous pre-filtering and metadata synchronization prior to Generalized Linear Model (GLM) fitting in order to eliminate unexpressed features, mitigate discrete count sparsity, and reduce the multiple-testing burden (Love et al., *Genome Biology*, 2014). Non-negative integer verification, identifier deduplication, and {filter_sentence} were executed deterministically.{subset_sentence}{derived_note}
 
 ## Key Deterministic Findings
 - **Gene Identifier Format & Retention:** Detected input identifier namespace **`{gs['gene_id_format']}`** (column `{inp['gene_column']}`). From `{gs['initial_rows']:,}` initial rows (`{gs['dropped_invalid_ids']}` invalid IDs dropped; `{gs['duplicate_genes_merged']}` duplicate IDs merged), **`{gs['genes_retained']:,}`** of `{gs['genes_before_filtering']:,}` genes (**`{gs['retention_percent']}%`**) passed expression filtering, while `{gs['genes_removed_low_count']:,}` low-abundance genes were excluded.
@@ -233,6 +346,9 @@ Raw gene-level count matrices require rigorous pre-filtering and metadata synchr
 
 
 def main():
+    started_at_utc = utc_now_iso()
+    t0 = time.monotonic()
+
     parser = argparse.ArgumentParser(
         description="Stage 1.1: Dynamic RNA-Seq Counts & Metadata Ingestion, Subsetting & Cleaning"
     )
@@ -240,14 +356,20 @@ def main():
     parser.add_argument("--metadata", required=True, help="Path to sample metadata (CSV/TSV)")
     parser.add_argument("--gene-col", default=None, help="Gene ID column name (default: first column)")
     parser.add_argument("--sample-col", default=None, help="Sample ID column in metadata (auto-detected if omitted)")
+    parser.add_argument("--group-col", default=None, help="Biological condition column for edgeR filterByExpr (auto-detected if omitted)")
     parser.add_argument("--filter-col", default=None, help="Optional metadata column for multi-group subsetting")
     parser.add_argument("--keep-values", default=None, help="Comma-separated group values in --filter-col to keep")
     parser.add_argument("--exclude-values", default=None, help="Comma-separated group values in --filter-col to exclude")
     parser.add_argument("--extract-col-from", default=None, help="Optional metadata column to extract a covariate from (e.g., title)")
     parser.add_argument("--extract-col-name", default=None, help="Name for the extracted metadata column (e.g., patient_id)")
     parser.add_argument("--extract-regex", default=None, help="Regex with capture group to extract covariate (e.g., '(AMC_\\d+)')")
-    parser.add_argument("--min-count", type=int, default=10, help="Minimum count threshold per gene (default: 10)")
-    parser.add_argument("--min-samples", type=int, default=2, help="Minimum samples meeting --min-count (default: 2)")
+    parser.add_argument("--filter-mode", choices=["edger", "fixed"], default="edger", help="Low-count filter mode: Chen et al. 2016 edgeR::filterByExpr (default) or fixed counts/samples")
+    parser.add_argument("--min-count", type=int, default=10, help="Minimum count threshold (default: 10)")
+    parser.add_argument("--min-total-count", type=int, default=15, help="Minimum total count across samples for edgeR filter (default: 15)")
+    parser.add_argument("--large-n", type=int, default=10, help="edgeR filterByExpr large_n parameter (default: 10)")
+    parser.add_argument("--min-prop", type=float, default=0.7, help="edgeR filterByExpr min_prop parameter for n_min > large_n (default: 0.7)")
+    parser.add_argument("--min-samples", type=int, default=None, help="Explicit fixed sample-count override; triggers fixed mode when supplied")
+    parser.add_argument("--dry-run", action="store_true", help="Run pre-flight schema checks and filtering simulation without writing outputs")
     parser.add_argument("--run-dir", default="results/geo_run", help="Root run directory (5-folder standard)")
     args = parser.parse_args()
 
@@ -257,19 +379,25 @@ def main():
     tables_dir = run_dir / "tables"
     figures_dir = run_dir / "figures"
     metrics_dir = run_dir / "metrics"
-    for d in (tables_dir, figures_dir, metrics_dir):
-        d.mkdir(parents=True, exist_ok=True)
+    if not args.dry_run:
+        for d in (tables_dir, figures_dir, metrics_dir):
+            d.mkdir(parents=True, exist_ok=True)
 
     if not counts_path.exists():
         sys.exit(f"ERROR: Counts file not found: {counts_path}")
     if not meta_path.exists():
         sys.exit(f"ERROR: Metadata file not found: {meta_path}")
 
-    warnings_list = []
+    warnings_list: list[str] = []
+    fallbacks_used: list[str] = []
 
-    # 1. Load counts & metadata
+    # 1. Load counts & metadata + pre-flight schema validation
     counts_raw = pd.read_csv(counts_path, sep=detect_sep(counts_path))
     meta_raw = pd.read_csv(meta_path, sep=detect_sep(meta_path))
+    if counts_raw.shape[1] < 3:
+        sys.exit(f"ERROR: Counts matrix must have >= 1 gene column and >= 2 sample columns (found {counts_raw.shape[1]} columns).")
+    if meta_raw.empty:
+        sys.exit("ERROR: Metadata table is empty.")
     samples_before_subsetting = int(len(meta_raw))
 
     # Optional deterministic regex covariate extraction (e.g. patient_id from title)
@@ -415,14 +543,62 @@ def main():
     counts_aligned = counts_df[common_samples].copy()
     meta_aligned = meta_raw.set_index(sample_col).loc[common_samples].reset_index()
 
-    # 5. Low-count filtering
-    effective_min_samples = min(args.min_samples, len(common_samples))
-    keep_mask = (counts_aligned >= args.min_count).sum(axis=1) >= effective_min_samples
+    # 5. Low-count filtering (Chen et al. 2016 edgeR::filterByExpr default, or fixed override)
+    if args.min_samples is not None or args.filter_mode == "fixed":
+        req_samples = args.min_samples if args.min_samples is not None else 2
+        effective_min_samples = max(1, min(req_samples, len(common_samples)))
+        keep_mask = (counts_aligned >= args.min_count).sum(axis=1) >= effective_min_samples
+        filtering_rule = {
+            "filter_mode": "fixed",
+            "method": "Fixed minimum count in minimum samples",
+            "group_column_used": None,
+            "n_min": len(common_samples),
+            "k_exact": float(effective_min_samples),
+            "k_ceil": effective_min_samples,
+            "cpm_cutoff": None,
+            "median_library_size_pre_filter": int(round(float(np.median(counts_aligned.sum(axis=0))))),
+            "min_count": int(args.min_count),
+            "min_total_count": None,
+            "large_n": None,
+            "min_prop": None,
+            "effective_min_samples": effective_min_samples,
+        }
+        filter_desc = f"fixed: counts >= {args.min_count} in >= {effective_min_samples} samples"
+    else:
+        group_col_used = resolve_group_col(meta_aligned, sample_col, args.group_col or args.filter_col)
+        if not group_col_used:
+            fallbacks_used.append("edger_filterByExpr_ungrouped_n_samples")
+        keep_mask, filtering_rule = compute_edger_filter_mask(
+            counts_aligned=counts_aligned,
+            meta_aligned=meta_aligned,
+            sample_col=sample_col,
+            group_col=group_col_used,
+            min_count=args.min_count,
+            min_total_count=args.min_total_count,
+            large_n=args.large_n,
+            min_prop=args.min_prop,
+        )
+        effective_min_samples = filtering_rule["k_ceil"]
+        filter_desc = (
+            f"edgeR::filterByExpr CPM >= {filtering_rule['cpm_cutoff']:.2f} "
+            f"in >= {effective_min_samples} samples (n_min={filtering_rule['n_min']})"
+        )
+
     counts_filtered = counts_aligned.loc[keep_mask].copy()
 
     genes_after_dedup = len(counts_aligned)
     genes_retained = len(counts_filtered)
     genes_removed_low = genes_after_dedup - genes_retained
+    candidate_pairing = detect_candidate_pairing_columns(
+        meta_aligned, sample_col, filtering_rule.get("group_column_used")
+    )
+
+    if args.dry_run:
+        print(
+            f"[Step 1.1 DRY-RUN] Mode={filtering_rule['filter_mode']} | Samples={len(common_samples)} | "
+            f"Genes={genes_retained:,}/{genes_after_dedup:,} | k_ceil={effective_min_samples}"
+        )
+        return
 
     # 6. Export cleaned CSVs to <run_dir>/tables/
     cleaned_counts_path = tables_dir / "step1_1_cleaned_counts.csv"
@@ -444,6 +620,7 @@ def main():
         lib_sizes,
         args.min_count,
         effective_min_samples,
+        filter_desc=filter_desc,
     )
 
     qc_status = "PASS" if (genes_retained >= 100 and len(common_samples) >= 4) else "WARN"
@@ -465,8 +642,11 @@ def main():
             "sample_column": sample_col,
             "min_count": args.min_count,
             "min_samples": effective_min_samples,
+            "filter_mode": filtering_rule["filter_mode"],
             "derived_metadata_column": derived_col_info,
         },
+        "filtering_rule": filtering_rule,
+        "candidate_pairing_columns": candidate_pairing,
         "subsetting": {
             "subsetting_applied": subsetting_applied,
             "filter_column": args.filter_col,
@@ -518,8 +698,18 @@ def main():
     except Exception as exc:
         metrics["warnings"].append(f"Literature grounding skipped: {exc}")
 
-    with open(metrics_path, "w", encoding="utf-8") as f:
-        json.dump(metrics, f, indent=2)
+    metrics["execution_telemetry"] = build_execution_telemetry(
+        started_at_utc=started_at_utc,
+        ended_at_utc=utc_now_iso(),
+        elapsed_seconds=time.monotonic() - t0,
+        cli_args=vars(args),
+        warnings=metrics["warnings"],
+        fallbacks_used=fallbacks_used,
+        input_files=[counts_path, meta_path],
+    )
+    collect_reproducibility_manifest(run_dir, raw_inputs=[counts_path, meta_path])
+
+    write_json_atomic(metrics_path, metrics)
     write_step1_1_summary(metrics, summary_path)
     try:
         from literature_grounding import update_summary_with_literature
@@ -527,6 +717,17 @@ def main():
         update_summary_with_literature(summary_path, metrics)
     except Exception:
         pass
+
+    step_status = "COMPLETED_WITH_WARNINGS" if (qc_status == "WARN" or metrics["warnings"]) else "COMPLETED"
+    update_step_state(
+        run_dir,
+        "step1_1",
+        step_status,
+        config_hash=metrics["execution_telemetry"]["config_hash"],
+        warnings_count=len(metrics["warnings"]),
+        metrics_path=str(metrics_path),
+        note=f"{filtering_rule['filter_mode']}: {genes_retained:,}/{genes_after_dedup:,} genes, {len(common_samples)} samples",
+    )
 
     print(
         f"[Step 1.1] Status: {qc_status} | Format: {gene_id_format} | "

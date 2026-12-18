@@ -19,6 +19,7 @@ Routes outputs to the 5-folder standard:
 import argparse
 import json
 import sys
+import time
 from pathlib import Path
 import matplotlib
 matplotlib.use("Agg")
@@ -26,6 +27,13 @@ from matplotlib.lines import Line2D
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+
+from run_state import update_step_state
+from stage1_utils import (
+    build_execution_telemetry,
+    utc_now_iso,
+    write_json_atomic,
+)
 
 
 def auto_detect_group_col(meta_df: pd.DataFrame, sample_col: str, user_col: str | None) -> str | None:
@@ -379,14 +387,34 @@ def write_step1_2_summary(metrics: dict, out_path: Path) -> None:
     md = f"""# Step 1.2: Exploratory Transcriptomic QC — PCA & Within-Group Correlation
 
 ## Scientific Rationale & Method
-Unsupervised Principal Component Analysis (PCA) and pairwise sample correlation auditing were performed to verify biological group separation, inspect donor/batch structure, and identify genuine technical outliers before parametric differential expression modeling. Raw counts across `{inp['samples_analyzed']}` samples were library-size normalized via `log2(CPM + 1)`, and SVD-based PCA was computed on the top `{inp['top_variable_genes_used']}` highest-variance genes (Love et al., *Genome Biology*, 2014). To avoid conflating strong biological case-versus-control divergence along PC1 with technical failure, non-parametric Median Absolute Deviation (MAD) Robust Z-scores (`Z < {metrics['parameters']['mad_z_threshold']}`; Iglewicz & Hoaglin, 1993) with a minimum replicate correlation drop threshold (`>= {metrics['parameters']['min_corr_drop']}` or severe `r < {metrics['parameters']['min_within_group_r']}`) were evaluated **within each biological group** (`{inp['group_column'] or 'global'}`).
+Unsupervised Principal Component Analysis (PCA) and pairwise sample correlation auditing were performed to verify biological group separation, inspect donor/batch structure, and identify genuine technical outliers before parametric differential expression modeling. Raw counts across `{inp['samples_analyzed']}` samples were library-size normalized via `log2(CPM + 1)`, and SVD-based PCA was computed on the top `{inp['top_variable_genes_used']}` highest-variance genes (Love et al., *Genome Biology*, 2014). To avoid conflating strong biological case-versus-control divergence along PC1 with technical failure, non-parametric Median Absolute Deviation (MAD) Robust Z-scores (`Z < {metrics['parameters']['mad_z_threshold']}`; Iglewicz & Hoaglin, 1993) with a minimum replicate correlation drop threshold (`>= {metrics['parameters']['min_corr_drop']}` or severe `within_group_mean_r < {metrics['parameters']['min_within_group_r']}`) were evaluated **within each biological group** (`{inp['group_column'] or 'global'}`), keeping `within_group_median_r` and `within_group_min_r` strictly separated.
 
 ## Key Deterministic Findings
 - **Principal Component Variance:** **PC1** captured **`{pca['pc1_variance_percent']}%`**, **PC2** captured **`{pca['pc2_variance_percent']}%`**, and **PC3** captured **`{pca['pc3_variance_percent']}%`** of transcriptomic variance (cumulative PC1 + PC2 = **`{pca['cumulative_pc1_pc2_percent']}%`**).
 - **Within-Group Replicate Correlation & Outlier Audit:**
 {per_grp_block}
 - **Global Cohort Correlation (Inter- + Intra-Group):** Off-diagonal Pearson `r` across all `{inp['samples_analyzed']}` samples ranged from `{glob['min_off_diagonal_r']}` to `{glob['max_off_diagonal_r']}` (median `r = {glob['median_off_diagonal_r']}`).
+"""
 
+    flagged_rows = metrics.get("flagged_samples_table") or []
+    if flagged_rows:
+        tbl_lines = [
+            "",
+            "### Flagged Outlier Sample Diagnostics",
+            "",
+            "| Sample | Group | Lib Size (% Grp Med) | Detected Genes (% Grp Med) | Within Median r | Within Min r | Robust Z | PC1 / PC2 / PC3 | Diagnostic Classification |",
+            "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |",
+        ]
+        for fr in flagged_rows:
+            tbl_lines.append(
+                f"| `{fr['sample_id']}` | {fr['group']} | {fr['library_size']:,} ({fr['library_pct_of_group_median']}%) | "
+                f"{fr['detected_genes']:,} ({fr['detected_pct_of_group_median']}%) | "
+                f"{fr['within_group_median_r']} | {fr['within_group_min_r']} | {fr['robust_z']} | "
+                f"{fr['PC1']}, {fr['PC2']}, {fr['PC3']} | `{fr['diagnostic_classification']}` |"
+            )
+        md += "\n".join(tbl_lines) + "\n"
+
+    md += f"""
 ## QC Assessment & Transparency Notes
 - **QC Status:** `{metrics['qc_status']}` | True within-group outliers flagged: **`{wg['within_group_outlier_count']}`** ({wg_out_str}).
 - **Within-Group vs. Pooled Global Distinction:** In pooled global comparison, {glob_out_str}. Basing `qc_status` strictly on within-group replicate consistency prevents false rejection of heterogeneous disease/treatment samples while transparently surfacing genuine replicate deviations.
@@ -395,6 +423,9 @@ Unsupervised Principal Component Analysis (PCA) and pairwise sample correlation 
 
 
 def main():
+    started_at_utc = utc_now_iso()
+    t0 = time.monotonic()
+
     parser = argparse.ArgumentParser(
         description="Stage 1.2: Exploratory QC, PCA & Within-Group Sample Correlation Analysis"
     )
@@ -424,7 +455,8 @@ def main():
     if not meta_path.exists():
         sys.exit(f"ERROR: Aligned metadata file not found: {meta_path}")
 
-    warnings_list = []
+    warnings_list: list[str] = []
+    fallbacks_used: list[str] = []
 
     # 1. Load cleaned counts & aligned metadata
     counts_df = pd.read_csv(counts_path, index_col=0)
@@ -467,6 +499,10 @@ def main():
     if scores.shape[1] < 2:
         pca_df["PC2"] = 0.0
         explained_pct.append(0.0)
+    if "PC3" not in pca_df.columns:
+        pca_df["PC3"] = 0.0
+    if len(explained_pct) < 3:
+        explained_pct.extend([0.0] * (3 - len(explained_pct)))
 
     for col in meta_df.columns:
         if col != sample_col:
@@ -507,10 +543,14 @@ def main():
             global_flagged.append(s)
 
     # 5B. Within-Group Pearson correlation & MAD Robust Z-Score outlier detection
+    detected_genes_s = (counts_df > 0).sum(axis=0)
     within_mean_corr = {}
+    within_median_corr = {}
+    within_min_corr = {}
     within_z_scores = {}
     within_group_outliers = []
     low_corr_samples = []
+    low_depth_samples = []
     per_group_stats = {}
 
     if group_col:
@@ -519,12 +559,17 @@ def main():
             grp_samples = [
                 s for s in common_samples if str(meta_indexed.loc[s, group_col]) == grp_val
             ]
+            g_med_lib = float(np.median([float(lib_sizes[m]) for m in grp_samples])) or 1.0
+            g_med_det = float(np.median([float(detected_genes_s[m]) for m in grp_samples])) or 1.0
             if len(grp_samples) >= 3:
                 sub_c = corr_df.loc[grp_samples, grp_samples]
                 grp_off = sub_c.values[np.triu_indices(len(grp_samples), k=1)]
                 for s in grp_samples:
                     peers = [x for x in grp_samples if x != s]
-                    within_mean_corr[s] = float(sub_c.loc[s, peers].mean())
+                    peer_rs = sub_c.loc[s, peers].values.astype(float)
+                    within_mean_corr[s] = float(np.mean(peer_rs))
+                    within_median_corr[s] = float(np.median(peer_rs))
+                    within_min_corr[s] = float(np.min(peer_rs))
                 grp_means = np.array([within_mean_corr[s] for s in grp_samples])
                 med_g = float(np.median(grp_means))
                 mad_g = float(np.median(np.abs(grp_means - med_g)))
@@ -536,11 +581,16 @@ def main():
                     within_z_scores[s] = round(float(z_val), 3)
                     is_mad_out = (z_val < args.z_thresh) and ((med_g - r_val) >= args.min_corr_drop)
                     is_low_r = r_val < args.min_within_r
-                    if is_mad_out or is_low_r:
+                    lib_pct_s = (float(lib_sizes[s]) / g_med_lib) * 100.0
+                    det_pct_s = (float(detected_genes_s[s]) / g_med_det) * 100.0
+                    is_depth_dropout = (lib_pct_s < 25.0) or (det_pct_s < 75.0)
+                    if is_mad_out or is_low_r or is_depth_dropout:
                         grp_outliers.append(s)
                         within_group_outliers.append(s)
                     if is_low_r:
                         low_corr_samples.append(s)
+                    if is_depth_dropout:
+                        low_depth_samples.append(s)
 
                 per_group_stats[grp_val] = {
                     "n_samples": len(grp_samples),
@@ -552,6 +602,7 @@ def main():
                 }
             else:
                 # Fallback to global MAD when group has < 3 samples
+                fallbacks_used.append(f"global_mad_fallback_group_{grp_val}")
                 grp_outliers = []
                 if len(grp_samples) == 2:
                     pair_r = float(corr_df.loc[grp_samples[0], grp_samples[1]])
@@ -560,11 +611,16 @@ def main():
                     g_min = g_med = g_max = global_mean_corr[grp_samples[0]]
 
                 for s in grp_samples:
-                    r_val = (
-                        float(corr_df.loc[s, [x for x in grp_samples if x != s]].mean())
-                        if len(grp_samples) == 2
-                        else global_mean_corr[s]
-                    )
+                    if len(grp_samples) == 2:
+                        r_val = float(corr_df.loc[s, [x for x in grp_samples if x != s]].mean())
+                        within_median_corr[s] = r_val
+                        within_min_corr[s] = r_val
+                    else:
+                        r_val = global_mean_corr[s]
+                        others = [c for c in common_samples if c != s]
+                        other_rs = corr_df.loc[s, others].values.astype(float)
+                        within_median_corr[s] = float(np.median(other_rs))
+                        within_min_corr[s] = float(np.min(other_rs))
                     within_mean_corr[s] = r_val
                     within_z_scores[s] = global_z_scores[s]
                     is_mad_out = (global_z_scores[s] < args.z_thresh) and ((g_med_all - global_mean_corr[s]) >= args.min_corr_drop)
@@ -584,18 +640,94 @@ def main():
                     "outliers_flagged": grp_outliers,
                 }
     else:
+        fallbacks_used.append("global_mad_no_group_col")
         for s in common_samples:
-            r_val = global_mean_corr[s]
+            others = [c for c in common_samples if c != s]
+            other_rs = corr_df.loc[s, others].values.astype(float)
+            r_val = float(np.mean(other_rs))
             z_val = global_z_scores[s]
             within_mean_corr[s] = r_val
+            within_median_corr[s] = float(np.median(other_rs))
+            within_min_corr[s] = float(np.min(other_rs))
             within_z_scores[s] = z_val
             if ((z_val < args.z_thresh) and ((g_med_all - r_val) >= args.min_corr_drop)) or (r_val < args.min_within_r):
                 within_group_outliers.append(s)
             if r_val < args.min_within_r:
                 low_corr_samples.append(s)
 
+    # 5C. Diagnostic table for flagged outlier samples
+    pca_indexed = pca_df.set_index("sample_id")
+    flagged_samples_table: list[dict] = []
+
+    if within_group_outliers:
+        grp_to_samples: dict[str, list[str]] = {}
+        if group_col:
+            meta_idx2 = meta_df.set_index(sample_col)
+            for s in common_samples:
+                g = str(meta_idx2.loc[s, group_col])
+                grp_to_samples.setdefault(g, []).append(s)
+        else:
+            grp_to_samples["global"] = list(common_samples)
+
+        for s in within_group_outliers:
+            s_grp = (
+                str(meta_df.set_index(sample_col).loc[s, group_col])
+                if group_col
+                else "global"
+            )
+            g_members = grp_to_samples.get(s_grp, [s])
+            g_med_lib = float(np.median([float(lib_sizes[m]) for m in g_members])) or 1.0
+            g_med_det = float(np.median([float(detected_genes_s[m]) for m in g_members])) or 1.0
+            lib_sz = int(lib_sizes[s])
+            det_g = int(detected_genes_s[s])
+            lib_pct = round((lib_sz / g_med_lib) * 100.0, 2)
+            det_pct = round((det_g / g_med_det) * 100.0, 2)
+
+            pc_vec = pca_indexed.loc[s, ["PC1", "PC2", "PC3"]].values.astype(float)
+            own_peers = [m for m in g_members if m != s] or g_members
+            own_centroid = pca_indexed.loc[own_peers, ["PC1", "PC2", "PC3"]].values.astype(float).mean(axis=0)
+            own_dist = float(np.linalg.norm(pc_vec - own_centroid))
+
+            closer_other = False
+            if len(grp_to_samples) >= 2:
+                for og, omems in grp_to_samples.items():
+                    if og == s_grp or not omems:
+                        continue
+                    o_centroid = pca_indexed.loc[omems, ["PC1", "PC2", "PC3"]].values.astype(float).mean(axis=0)
+                    o_dist = float(np.linalg.norm(pc_vec - o_centroid))
+                    if o_dist < own_dist:
+                        closer_other = True
+                        break
+
+            if closer_other:
+                diag_cls = "POSSIBLE_LABEL_SWAP"
+            elif lib_pct < 25.0 or det_pct < 75.0:
+                diag_cls = "LOW_DEPTH_OR_DROPOUT"
+            else:
+                diag_cls = "BIOLOGICAL_HETEROGENEITY_WARN"
+
+            flagged_samples_table.append(
+                {
+                    "sample_id": s,
+                    "group": s_grp,
+                    "library_size": lib_sz,
+                    "library_pct_of_group_median": lib_pct,
+                    "detected_genes": det_g,
+                    "detected_pct_of_group_median": det_pct,
+                    "within_group_median_r": round(within_median_corr[s], 4),
+                    "within_group_min_r": round(within_min_corr[s], 4),
+                    "robust_z": within_z_scores[s],
+                    "PC1": round(float(pc_vec[0]), 4),
+                    "PC2": round(float(pc_vec[1]), 4),
+                    "PC3": round(float(pc_vec[2]), 4),
+                    "diagnostic_classification": diag_cls,
+                }
+            )
+
     # Enrich PCA coordinate table with exact per-sample QC metrics
     pca_df["within_group_mean_r"] = [round(within_mean_corr[s], 4) for s in common_samples]
+    pca_df["within_group_median_r"] = [round(within_median_corr[s], 4) for s in common_samples]
+    pca_df["within_group_min_r"] = [round(within_min_corr[s], 4) for s in common_samples]
     pca_df["within_group_mad_z"] = [within_z_scores[s] for s in common_samples]
     pca_df["global_mean_r"] = [round(global_mean_corr[s], 4) for s in common_samples]
     pca_df["global_mad_z"] = [global_z_scores[s] for s in common_samples]
@@ -603,12 +735,13 @@ def main():
 
     if within_group_outliers:
         detail = [
-            f"{s} (within_r={within_mean_corr[s]:.4f}, Z={within_z_scores[s]})"
-            for s in within_group_outliers
+            f"{fr['sample_id']} (median_r={fr['within_group_median_r']:.4f}, min_r={fr['within_group_min_r']:.4f}, "
+            f"Z={fr['robust_z']}, diag={fr['diagnostic_classification']})"
+            for fr in flagged_samples_table
         ]
         warnings_list.append(
-            f"Within-group QC flagged {len(within_group_outliers)} potential technical/biological outlier sample(s) "
-            f"(MAD Z < {args.z_thresh} & drop >= {args.min_corr_drop}, or r < {args.min_within_r}): {', '.join(detail)}"
+            f"Within-group QC flagged {len(within_group_outliers)} potential outlier sample(s) "
+            f"(MAD Z < {args.z_thresh} & drop >= {args.min_corr_drop}, or mean_r < {args.min_within_r}): {', '.join(detail)}"
         )
 
     # 6. Export tables to <run_dir>/tables/
@@ -685,6 +818,7 @@ def main():
             "severe_low_correlation_samples": low_corr_samples,
             "per_group": per_group_stats,
         },
+        "flagged_samples_table": flagged_samples_table,
         "global_correlation_stats": {
             "min_off_diagonal_r": round(min_corr, 4),
             "median_off_diagonal_r": round(median_corr, 4),
@@ -718,9 +852,19 @@ def main():
     except Exception as exc:
         metrics["warnings"].append(f"Literature grounding skipped: {exc}")
 
+    metrics["execution_telemetry"] = build_execution_telemetry(
+        started_at_utc=started_at_utc,
+        ended_at_utc=utc_now_iso(),
+        elapsed_seconds=time.monotonic() - t0,
+        cli_args=vars(args),
+        warnings=metrics["warnings"],
+        fallbacks_used=fallbacks_used,
+        input_files=[counts_path, meta_path],
+    )
+
     metrics_path = metrics_dir / "step1_2_metrics.json"
     summary_path = metrics_dir / "step1_2_summary.md"
-    metrics_path.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+    write_json_atomic(metrics_path, metrics)
     write_step1_2_summary(metrics, summary_path)
     try:
         from literature_grounding import update_summary_with_literature
@@ -728,6 +872,17 @@ def main():
         update_summary_with_literature(summary_path, metrics)
     except Exception:
         pass
+
+    step_status = "COMPLETED_WITH_WARNINGS" if (qc_status == "WARN" or metrics["warnings"]) else "COMPLETED"
+    update_step_state(
+        run_dir,
+        "step1_2",
+        step_status,
+        config_hash=metrics["execution_telemetry"]["config_hash"],
+        warnings_count=len(metrics["warnings"]),
+        metrics_path=str(metrics_path),
+        note=f"PC1+PC2={metrics['pca_stats']['cumulative_pc1_pc2_percent']}%, outliers={len(within_group_outliers)}",
+    )
 
     print(f"[Step 1.2] Status: {qc_status} | PC1: {explained_pct[0]}%, PC2: {explained_pct[1]}%")
     print(
