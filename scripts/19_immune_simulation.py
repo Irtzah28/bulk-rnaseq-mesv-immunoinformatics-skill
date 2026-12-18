@@ -184,6 +184,15 @@ def recommend_host_hla(run_dir: Path) -> Dict[str, List[str]]:
     return rec
 
 
+CIMMSIM_CENTRAL_TOLERANCE_CAVEAT = (
+    "Human self-antigen central-tolerance caveat: C-ImmSim models generic foreign-antigen clonal "
+    "expansion and does not simulate thymic negative selection or peripheral Treg tolerance against "
+    "endogenous human self-proteins. In-vivo immunogenicity of human-derived senescent surfaceome "
+    "epitopes depends on breaking peripheral tolerance (adjuvant co-stimulation + neo-epitope/cryptic "
+    "presentation) and must be validated experimentally."
+)
+
+
 def run_phase1_prepare(
     run_dir: Path,
     cid: str,
@@ -237,13 +246,40 @@ python scripts/19_immune_simulation.py --run-dir {run_dir} --sim-volume {sim_vol
 """
     guide_path.write_text(guide_text, encoding="utf-8")
 
-    print(f"[Step 2.9 — Phase 1] C-ImmSim inputs ready for {cid} ({adj_name}, {len(seq)} aa):")
-    print(f"  - FASTA: {fasta_path}")
-    print(f"  - Guide: {guide_path}")
+    metrics_dir = run_dir / "metrics"
+    metrics_dir.mkdir(parents=True, exist_ok=True)
+    bundle_path = metrics_dir / "step2_9_submission_bundle.json"
+    bundle_payload = {
+        "step": "2.9_immune_simulation_prepare",
+        "construct_id": cid,
+        "adjuvant_name": adj_name,
+        "sequence_length_aa": len(seq),
+        "cimmsim_url": CIMMSIM_URL,
+        "mature_fasta": str(fasta_path),
+        "parameter_sheet": str(guide_path),
+        "host_hla": hla,
+        "b5801_guard_active": "B5801" not in set(hla.get("HLA-B", [])),
+        "simulation_parameters": {
+            "dose_steps": dose_steps,
+            "sim_steps": sim_steps,
+            "sim_volume_uL": sim_volume,
+            "random_seed": random_seed,
+            "ag_inject": ag_inject,
+            "adjuvant_qty": adjuvant_qty,
+        },
+        "central_tolerance_caveat": CIMMSIM_CENTRAL_TOLERANCE_CAVEAT,
+        "ingest_command": f"python scripts/19_immune_simulation.py --run-dir {run_dir} --sim-volume {sim_volume} --ingest-results <PATH_TO_CIMMSIM_RESULTS>",
+    }
+    bundle_path.write_text(json.dumps(bundle_payload, indent=2), encoding="utf-8")
+
+    print(f"[Step 2.9 - Phase 1] C-ImmSim inputs ready for {cid} ({adj_name}, {len(seq)} aa):")
+    print(f"  - FASTA:  {fasta_path}")
+    print(f"  - Guide:  {guide_path}")
+    print(f"  - Bundle: {bundle_path}")
     print(f"  - Server: {CIMMSIM_URL}")
     print(f"  - Host HLA: HLA-A={hla['HLA-A']} | HLA-B={hla['HLA-B']} | HLA-DR={hla['HLA-DR']}")
     print(f"  - Params: doses={dose_steps}, steps={sim_steps}, vol={sim_volume}uL, seed={random_seed}, Ag={ag_inject}, Adj={adjuvant_qty} (Vaccine no LPS)")
-    print("[Step 2.9 — Phase 1] PAUSED: Submit on C-ImmSim and re-run with --cimmsim-results <path>.")
+    print("[Step 2.9 - Phase 1] PAUSED: Submit on C-ImmSim and re-run with --ingest-results <path>.")
     return 0
 
 
@@ -1098,7 +1134,7 @@ def run_phase2_ingest(
             dose_days=dose_days,
             nrows=2,
             ncols=3,
-            suptitle=f"C-ImmSim Adaptive & Cytokine Immune Response — {meta_sub}",
+            suptitle=f"C-ImmSim Adaptive & Cytokine Immune Response - {meta_sub}",
             fig_png=fig_png,
             fig_svg=fig_svg,
         )
@@ -1109,7 +1145,7 @@ def run_phase2_ingest(
             dose_days=dose_days,
             nrows=2,
             ncols=2,
-            suptitle=f"C-ImmSim Innate Immunity & Epithelial Dynamics — {meta_sub}",
+            suptitle=f"C-ImmSim Innate Immunity & Epithelial Dynamics - {meta_sub}",
             fig_png=innate_png,
             fig_svg=innate_svg,
         )
@@ -1239,6 +1275,7 @@ def run_phase2_ingest(
         "adjuvant_name": adj_name,
         "ingestion_mode": ingestion_mode,
         "ingested_panels": all_ingested_panels,
+        "central_tolerance_caveat": CIMMSIM_CENTRAL_TOLERANCE_CAVEAT,
         "parameters": params_dict,
         "immune_metrics": immune_metrics,
         "warnings": warnings,
@@ -1294,6 +1331,7 @@ def run_phase2_ingest(
 - **Status:** `PASS` (`qc_status`: `PASS` | `{len(all_ingested_panels)}` panels: `A–F` adaptive/cytokines, `G–J` innate/epithelial).
 - **Warnings:**
 {warnings_md}
+- **Central-Tolerance Caveat:** {CIMMSIM_CENTRAL_TOLERANCE_CAVEAT}
 - **Zero-Fabrication Note:** All plotted trajectories and numeric summaries derive strictly from the archived C-ImmSim report (`immune_sim/step2_9_cimmsim_report.pdf`).
 
 ### Output Files
@@ -1312,8 +1350,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Step 2.9: C-ImmSim Immune Simulation (2-Phase Interactive Workflow).")
     parser.add_argument("--run-dir", required=True, help="Active run directory (e.g. results/GSE52778_run).")
     parser.add_argument("--construct-id", default=None, help="Optional construct ID override.")
-    parser.add_argument("--prepare-simulation", action="store_true", help="Phase 1: Export mature FASTA and submission guide.")
-    parser.add_argument("--cimmsim-results", default=None, help="Phase 2: Path to authentic C-ImmSim results (.zip, .tar.gz, folder, or .pdf).")
+    parser.add_argument("--prepare-simulation", action="store_true", help="Phase 1: Export mature FASTA, parameter sheet, and submission bundle.")
+    parser.add_argument("--ingest-results", "--cimmsim-results", dest="cimmsim_results", default=None, help="Phase 2: Path to authentic C-ImmSim results (.zip, .tar.gz, folder, or .pdf).")
     parser.add_argument("--dose-steps", default="1,84,168", help="Injection steps (default: 1,84,168).")
     parser.add_argument("--sim-steps", type=int, default=1050, help="Total simulation steps (default: 1050).")
     parser.add_argument("--sim-volume", type=int, default=50, help="Simulation volume in uL (default: 50).")

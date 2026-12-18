@@ -263,7 +263,19 @@ def run_fao_who_allergen_screen(
 
 def export_external_template(passed_df: pd.DataFrame, template_path: Path, fasta_path: Path) -> None:
     """Export a clean CSV template for Option 2 (VaxiJen v2.0 / AllerTOP v2.0 / ToxinPred)."""
+    seg_col = (
+        passed_df["segment_id"].fillna("").astype(str).str.strip()
+        if "segment_id" in passed_df.columns
+        else passed_df["uniprot_id"].astype(str).str.strip()
+    )
+    pg_col = (
+        passed_df["parent_gene"].fillna("").astype(str).str.strip()
+        if "parent_gene" in passed_df.columns
+        else passed_df["gene"].fillna("").astype(str).str.strip()
+    )
     tmpl = pd.DataFrame({
+        "segment_id": seg_col,
+        "parent_gene": pg_col,
         "uniprot_id": passed_df["uniprot_id"].astype(str).str.strip(),
         "gene": passed_df["gene"].fillna("").astype(str).str.strip(),
         "ectodomain_len": passed_df["ectodomain_len"].astype(int),
@@ -306,7 +318,7 @@ def plot_screening_overview(
 
     plot_df = plot_df.sort_values(score_col, ascending=True).tail(30)
     labels = [
-        f"{r['gene'] or r['uniprot_id']} ({r['allergen_verdict']} | {r['toxicity_verdict']})"
+        f"{(r['segment_id'] if 'segment_id' in plot_df.columns and pd.notna(r.get('segment_id')) and str(r.get('segment_id')).strip() else (r['gene'] or r['uniprot_id']))} ({r['allergen_verdict']} | {r['toxicity_verdict']})"
         for _, r in plot_df.iterrows()
     ]
     scores = plot_df[score_col].astype(float).values
@@ -420,16 +432,43 @@ def main():
         export_external_template(passed_df, tmpl_path, safe_fasta)
         return
 
+    # Resolve FASTA keyed by segment_id first (<GENE>_EC1, <GENE>_EC2, ...) with uniprot_id fallback
     fasta_map: dict[str, tuple[str, str]] = {}
     for rec in SeqIO.parse(str(safe_fasta), "fasta"):
-        uid = rec.description.split("|")[0].strip()
-        fasta_map[uid] = (rec.description, str(rec.seq))
+        parts = [p.strip() for p in rec.description.split("|")]
+        first_tok = parts[0] if parts else rec.id.strip()
+        if first_tok:
+            fasta_map[first_tok] = (rec.description, str(rec.seq))
+        if len(parts) >= 2 and parts[1]:
+            fasta_map.setdefault(parts[1], (rec.description, str(rec.seq)))
 
-    fasta_entries: list[tuple[str, str]] = [
-        (str(r["uniprot_id"]).strip(), fasta_map[str(r["uniprot_id"]).strip()][1])
-        for _, r in passed_df.iterrows()
-        if str(r["uniprot_id"]).strip() in fasta_map
-    ]
+    def _row_keys(r: pd.Series) -> tuple[str, str, str, str, str | None]:
+        uid = str(r.get("uniprot_id", "")).strip()
+        pg = (
+            str(r.get("parent_gene", "")).strip()
+            if ("parent_gene" in passed_df.columns and pd.notna(r.get("parent_gene")))
+            else ""
+        )
+        gene = str(r.get("gene", "")).strip() if pd.notna(r.get("gene")) else pg
+        if not pg:
+            pg = gene or uid
+        if not gene:
+            gene = pg
+        seg_id = (
+            str(r.get("segment_id", "")).strip()
+            if ("segment_id" in passed_df.columns and pd.notna(r.get("segment_id")))
+            else ""
+        )
+        if not seg_id:
+            seg_id = uid
+        fkey = seg_id if seg_id in fasta_map else (uid if uid in fasta_map else None)
+        return seg_id, pg, gene, uid, fkey
+
+    fasta_entries: list[tuple[str, str]] = []
+    for _, r in passed_df.iterrows():
+        seg_id, _, _, _, fkey = _row_keys(r)
+        if fkey is not None:
+            fasta_entries.append((seg_id, fasta_map[fkey][1]))
 
     warnings_list: list[str] = [str(w).strip() for w in (args.external_warning or []) if str(w).strip()]
     rows: list[dict[str, Any]] = []
@@ -474,6 +513,15 @@ def main():
             sys.exit(f"ERROR: External scores CSV not found: {ext_path}")
         ext_csv_path_str = str(ext_path)
         ext_df = pd.read_csv(ext_path)
+        ext_lookup_seg: dict[str, dict[str, Any]] = {}
+        if "segment_id" in ext_df.columns:
+            ext_df["segment_id_key"] = ext_df["segment_id"].fillna("").astype(str).str.strip().str.upper()
+            ext_lookup_seg = (
+                ext_df[ext_df["segment_id_key"] != ""]
+                .drop_duplicates(subset=["segment_id_key"])
+                .set_index("segment_id_key")
+                .to_dict(orient="index")
+            )
         ext_df["uniprot_id"] = ext_df["uniprot_id"].astype(str).str.strip().str.upper()
         ext_lookup = ext_df.drop_duplicates(subset=["uniprot_id"]).set_index("uniprot_id").to_dict(orient="index")
 
@@ -496,12 +544,11 @@ def main():
         plot_score_label = "External / Hybrid Antigenicity Score"
 
         for _, r in passed_df.iterrows():
-            uid = str(r["uniprot_id"]).strip()
-            gene = str(r.get("gene", "")).strip() if pd.notna(r.get("gene")) else ""
-            seq = fasta_map[uid][1] if uid in fasta_map else ""
+            seg_id, parent_gene, gene, uid, fkey = _row_keys(r)
+            seq = fasta_map[fkey][1] if fkey is not None else ""
             kt_mean, kt_peak = compute_kolaskar_tongaonkar(seq)
 
-            ext = ext_lookup.get(uid.upper())
+            ext = ext_lookup_seg.get(seg_id.upper()) or ext_lookup.get(uid.upper())
             v_score = np.nan
             ant_verdict = "UNVERIFIED"
             all_score = np.nan
@@ -571,18 +618,20 @@ def main():
                     ant_verdict = "Antigen" if kt_mean >= args.kt_threshold else "Non-Antigen"
                     used_ant_methods.add("Kolaskar & Tongaonkar (1990) [Local Fallback]")
                 if all_verdict == "UNVERIFIED":
-                    if algpred_res is not None and uid in algpred_res:
-                        all_score, all_verdict = algpred_res[uid]
+                    if algpred_res is not None and (seg_id in algpred_res or uid in algpred_res):
+                        all_score, all_verdict = algpred_res.get(seg_id) or algpred_res[uid]
                         all_detail = f"AlgPred 2.0 RF local fallback score={all_score} (cutoff<{args.algpred_threshold})"
-                    elif fao_res is not None and uid in fao_res:
-                        all_score = fao_res[uid]["allergen_score"]
-                        all_verdict = fao_res[uid]["allergen_verdict"]
-                        all_detail = f"{fao_res[uid]['allergen_match_detail']} [Local Fallback]"
+                    elif fao_res is not None and (seg_id in fao_res or uid in fao_res):
+                        fao_hit = fao_res.get(seg_id) or fao_res[uid]
+                        all_score = fao_hit["allergen_score"]
+                        all_verdict = fao_hit["allergen_verdict"]
+                        all_detail = f"{fao_hit['allergen_match_detail']} [Local Fallback]"
                     used_alg_methods.add(local_alg_eng)
                 if tox_verdict in {"NOT_EVALUATED", "UNVERIFIED"}:
-                    if tox_raw_res is not None and uid in tox_raw_res:
-                        tox_verdict = "Toxin" if tox_raw_res[uid]["allergen_verdict"] == "Allergen" else "Non-Toxin"
-                        tox_detail = f"{tox_raw_res[uid]['allergen_match_detail']} [Local Fallback]"
+                    if tox_raw_res is not None and (seg_id in tox_raw_res or uid in tox_raw_res):
+                        tox_hit = tox_raw_res.get(seg_id) or tox_raw_res[uid]
+                        tox_verdict = "Toxin" if tox_hit["allergen_verdict"] == "Allergen" else "Non-Toxin"
+                        tox_detail = f"{tox_hit['allergen_match_detail']} [Local Fallback]"
                     used_tox_methods.add(local_tox_eng)
             elif not ext:
                 warnings_list.append(f"{gene or uid}: Missing from external scores CSV ({ext_path.name}).")
@@ -598,6 +647,8 @@ def main():
 
             status = "PASS" if not reasons else "FAIL"
             row_dict = {
+                "segment_id": seg_id,
+                "parent_gene": parent_gene,
                 "uniprot_id": uid,
                 "gene": gene,
                 "ensembl_gene_id": str(r.get("ensembl_gene_id", "")),
@@ -620,9 +671,12 @@ def main():
                 row_dict["glyc_shield_flag"] = r.get("glyc_shield_flag")
             rows.append(row_dict)
 
-            if status == "PASS" and uid in fasta_map:
-                orig_hdr, orig_seq = fasta_map[uid]
-                new_hdr = f"{orig_hdr}|ext_ant={v_score}|allergen={all_verdict}|toxin={tox_verdict}"
+            if status == "PASS" and fkey is not None:
+                orig_hdr, orig_seq = fasta_map[fkey]
+                hdr_base = orig_hdr if orig_hdr.startswith(seg_id) else f"{seg_id}|{orig_hdr}"
+                if "parent_gene=" not in hdr_base:
+                    hdr_base = f"{hdr_base}|parent_gene={parent_gene}"
+                new_hdr = f"{hdr_base}|ext_ant={v_score}|allergen={all_verdict}|toxin={tox_verdict}"
                 passed_fasta_entries.append((new_hdr, orig_seq))
 
         antigen_engine = " + ".join(sorted(used_ant_methods)) if used_ant_methods else "External Antigenicity Server"
@@ -648,32 +702,33 @@ def main():
         algpred_res, fao_res, tox_raw_res, allergen_engine, toxicity_engine = _run_local_safety_dbs()
 
         for _, r in passed_df.iterrows():
-            uid = str(r["uniprot_id"]).strip()
-            gene = str(r.get("gene", "")).strip() if pd.notna(r.get("gene")) else ""
-            seq = fasta_map[uid][1] if uid in fasta_map else ""
+            seg_id, parent_gene, gene, uid, fkey = _row_keys(r)
+            seq = fasta_map[fkey][1] if fkey is not None else ""
             kt_mean, kt_peak = compute_kolaskar_tongaonkar(seq)
             ant_verdict = "Antigen" if kt_mean >= args.kt_threshold else "Non-Antigen"
 
-            if algpred_res is not None and uid in algpred_res:
-                all_score, all_verdict = algpred_res[uid]
+            if algpred_res is not None and (seg_id in algpred_res or uid in algpred_res):
+                all_score, all_verdict = algpred_res.get(seg_id) or algpred_res[uid]
                 all_detail = f"AlgPred 2.0 RF score={all_score} (cutoff<{args.algpred_threshold})"
-            elif fao_res is not None and uid in fao_res:
-                all_score = fao_res[uid]["allergen_score"]
-                all_verdict = fao_res[uid]["allergen_verdict"]
-                all_detail = fao_res[uid]["allergen_match_detail"]
+            elif fao_res is not None and (seg_id in fao_res or uid in fao_res):
+                fao_hit = fao_res.get(seg_id) or fao_res[uid]
+                all_score = fao_hit["allergen_score"]
+                all_verdict = fao_hit["allergen_verdict"]
+                all_detail = fao_hit["allergen_match_detail"]
             else:
                 all_score = np.nan
                 all_verdict = "UNVERIFIED"
                 all_detail = "Allergenicity unverified"
-                warnings_list.append(f"{gene or uid}: Allergenicity unverified.")
+                warnings_list.append(f"{seg_id} ({gene or uid}): Allergenicity unverified.")
 
-            if uid in tox_raw_res:
-                tox_verdict = "Toxin" if tox_raw_res[uid]["allergen_verdict"] == "Allergen" else "Non-Toxin"
-                tox_detail = tox_raw_res[uid]["allergen_match_detail"]
+            if seg_id in tox_raw_res or uid in tox_raw_res:
+                tox_hit = tox_raw_res.get(seg_id) or tox_raw_res[uid]
+                tox_verdict = "Toxin" if tox_hit["allergen_verdict"] == "Allergen" else "Non-Toxin"
+                tox_detail = tox_hit["allergen_match_detail"]
             else:
                 tox_verdict = "UNVERIFIED"
                 tox_detail = "Toxicity unverified"
-                warnings_list.append(f"{gene or uid}: Toxicity unverified.")
+                warnings_list.append(f"{seg_id} ({gene or uid}): Toxicity unverified.")
 
             reasons = []
             if ant_verdict != "Antigen":
@@ -685,6 +740,8 @@ def main():
 
             status = "PASS" if not reasons else "FAIL"
             row_dict = {
+                "segment_id": seg_id,
+                "parent_gene": parent_gene,
                 "uniprot_id": uid,
                 "gene": gene,
                 "ensembl_gene_id": str(r.get("ensembl_gene_id", "")),
@@ -709,9 +766,12 @@ def main():
                 row_dict["glyc_shield_flag"] = r.get("glyc_shield_flag")
             rows.append(row_dict)
 
-            if status == "PASS" and uid in fasta_map:
-                orig_hdr, orig_seq = fasta_map[uid]
-                new_hdr = f"{orig_hdr}|kt1990={kt_mean}|allergen={all_verdict}|toxin={tox_verdict}"
+            if status == "PASS" and fkey is not None:
+                orig_hdr, orig_seq = fasta_map[fkey]
+                hdr_base = orig_hdr if orig_hdr.startswith(seg_id) else f"{seg_id}|{orig_hdr}"
+                if "parent_gene=" not in hdr_base:
+                    hdr_base = f"{hdr_base}|parent_gene={parent_gene}"
+                new_hdr = f"{hdr_base}|kt1990={kt_mean}|allergen={all_verdict}|toxin={tox_verdict}"
                 passed_fasta_entries.append((new_hdr, orig_seq))
 
     # Export CSV & Screened Antigens FASTA

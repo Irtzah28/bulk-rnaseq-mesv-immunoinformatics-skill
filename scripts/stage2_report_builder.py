@@ -17,6 +17,7 @@ Features:
 
 import argparse
 import base64
+import csv
 import html
 import json
 import mimetypes
@@ -376,9 +377,11 @@ def _step_headline(step_raw: str, data: dict[str, Any]) -> str:
     if step_raw.startswith("2.1a"):
         return f"{c.get('input_unique_proteins', '—')} targets → {c.get('ectodomains_extracted', '—')} ectodomains"
     if step_raw.startswith("2.1b"):
-        return f"{c.get('input_ectodomains', '—')} ectodomains → {c.get('safe_targets_passed', '—')} safe targets"
+        t2_hi = c.get("high_mucosal_risk_caution_count", 0)
+        t2_ca = c.get("caution_mucosal_offtarget_count", 0)
+        return f"{c.get('input_ectodomains', '—')} ectodomains -> {c.get('safe_targets_passed', '—')} safe (Tier-2 mucosal: {t2_hi} high, {t2_ca} caution)"
     if step_raw.startswith("2.1c"):
-        return f"{c.get('input_safe_ectodomains', '—')} safe → {c.get('screened_antigens_passed', '—')} screened antigens"
+        return f"{c.get('input_safe_ectodomains', '—')} safe -> {c.get('screened_antigens_passed', '—')} screened antigens"
     if step_raw.startswith("2.1d"):
         tb = data.get("tier_breakdown") or {}
         return (
@@ -386,9 +389,9 @@ def _step_headline(step_raw: str, data: dict[str, Any]) -> str:
             f"(T1={tb.get('Tier_1_High_Confidence', 0)}, T2={tb.get('Tier_2_Moderate_Emerging', 0)}, T3={tb.get('Tier_3_Limited_Evidence', 0)})"
         )
     if step_raw.startswith("2.2a"):
-        return f"{c.get('total_raw_hits', 0):,} hits → {c.get('total_unique_epitopes', 0):,} unique epitopes"
+        return f"{c.get('total_raw_hits', 0):,} hits -> {c.get('total_unique_epitopes', 0):,} unique epitopes"
     if step_raw.startswith("2.2b"):
-        return f"{c.get('input_unique_epitopes', 0):,} unique → {c.get('final_passed_total', 0):,} passed epitopes"
+        return f"{c.get('input_unique_epitopes', 0):,} unique -> {c.get('final_passed_total', 0):,} passed (NEAR_SELF_CAUTION={c.get('near_self_caution_count', 0)})"
     if step_raw.startswith("2.2c"):
         return (
             f"{c.get('total_selected_epitopes', '—')} shortlisted "
@@ -401,28 +404,29 @@ def _step_headline(step_raw: str, data: dict[str, Any]) -> str:
             f"(CI {wc.get('class_i_coverage_pct', '—')}% / CII {wc.get('class_ii_coverage_pct', '—')}%)"
         )
     if step_raw.startswith("2.3"):
-        return f"{c.get('constructs_assembled', '—')} MESV constructs ({c.get('min_construct_length_aa', '—')}–{c.get('max_construct_length_aa', '—')} aa)"
+        return f"{c.get('constructs_assembled', '—')} MESV constructs ({c.get('min_construct_length_aa', '—')}-{c.get('max_construct_length_aa', '—')} aa)"
     if step_raw.startswith("2.4"):
         top = data.get("top_ranked_construct") or {}
         return (
             f"{c.get('exported_for_step2_5', '—')}/{c.get('total_constructs_evaluated', '—')} eligible | "
-            f"Winner {top.get('construct_id', '—')} ({top.get('solubility_class', '—')}, {top.get('solubility_score', '—')})"
+            f"Winner {top.get('construct_id', '—')} ({top.get('overall_status', '—')}, unpCys={top.get('estimated_unpaired_cys', '—')}, jHits={top.get('junction_total_hits', '—')})"
         )
     if step_raw.startswith("2.5"):
         rs = data.get("ramachandran_stats") or {}
-        return f"Ramachandran favoured {rs.get('most_favoured_pct', '—')}% | Clashes {rs.get('ca_steric_clashes', '—')}"
+        return f"fold_status={data.get('fold_status', '—')} | dock={data.get('docking_permitted', '—')} | Fav {rs.get('most_favoured_pct', '—')}%"
     if step_raw.startswith("2.6b"):
         ns = data.get("nma_stats") or {}
-        return f"λ₁={ns.get('lowest_eigenvalue', '—')} | Rec B-factor r={ns.get('receptor_bfactor_pearson_r', '—')}"
+        return f"[{data.get('nma_mode', 'complex')}] λ₁={ns.get('lowest_eigenvalue', '—')} | Rec B-factor r={ns.get('receptor_bfactor_pearson_r', '—')}"
     if step_raw.startswith("2.6"):
         ds = data.get("docking_stats") or {}
         return f"{ds.get('interface_residue_pairs', '—')} pairs | BSA {ds.get('bsa_angstrom2', '—')} Å² | ΔG {ds.get('delta_g_kcal_mol', '—')} kcal/mol"
     if step_raw.startswith("2.7"):
         cs = data.get("codon_stats") or {}
-        return f"{cs.get('optimized_length_bp', '—')} bp | CAI {cs.get('optimized_cai', '—')} | GC {cs.get('optimized_gc_pct', '—')}%"
+        return f"[{data.get('cai_mode', cs.get('cai_mode', '—'))}] {cs.get('optimized_length_bp', '—')} bp | CAI {cs.get('optimized_cai', '—')} | rare={data.get('rare_codon_fraction', cs.get('rare_codon_fraction', '—'))}"
     if step_raw.startswith("2.8"):
         cls = data.get("cloning_stats") or {}
-        return f"{cls.get('vector_name', '—')} {cls.get('recombinant_plasmid_bp', '—'):,} bp ({cls.get('enzyme_5p', '—')} / {cls.get('enzyme_3p', '—')})"
+        nc = data.get("ncoi_residue2_check") or {}
+        return f"{cls.get('vector_name', '—')} {cls.get('recombinant_plasmid_bp', '—'):,} bp (NcoI_res2_ok={nc.get('ncoi_compatible_residue2', '—')})"
     if step_raw.startswith("2.9"):
         im = data.get("immune_metrics") or {}
         return f"Th1/Th2 {im.get('th1_th2_ratio', '—')} | IgM peak {(im.get('IgM') or {}).get('peak', '—')} | IgG1 peak {(im.get('IgG1') or {}).get('peak', '—')}"
@@ -664,7 +668,82 @@ def build_step2_6_3d_viewer_block(run_dir: Path, data: dict[str, Any], tab_idx: 
     """
 
 
-def build_executive_overview_panel(step_records: list[dict[str, Any]]) -> str:
+def build_step_highlights_box(step_raw: str, data: dict[str, Any], run_dir: Path) -> str:
+    """Render structured Batch 2B/2C highlights (safety flags, 2.1d dossier, fold/license, CAI, NcoI, tolerance)."""
+    items: list[str] = []
+    c = data.get("counts") or {}
+
+    if step_raw.startswith("2.1b"):
+        t2_hi = c.get("high_mucosal_risk_caution_count", 0)
+        t2_ca = c.get("caution_mucosal_offtarget_count", 0)
+        items.append(f"<li><strong>Tier-2 Mucosal/Endocrine Safety Flags:</strong> High risk = <code>{t2_hi}</code>, Caution off-target = <code>{t2_ca}</code></li>")
+    elif step_raw.startswith("2.1d"):
+        dossier_p = run_dir / "tables" / "step2_1d_target_selection_dossier.csv"
+        if not dossier_p.exists():
+            dossier_p = run_dir / "tables" / "step2_1d_target_dossier.csv"
+        if not dossier_p.exists():
+            dossier_p = run_dir / "tables" / "step2_1d_curated_targets.csv"
+        if dossier_p.exists():
+            with dossier_p.open("r", newline="", encoding="utf-8-sig") as fh:
+                d_rows = list(csv.DictReader(fh))
+            rec = [r for r in d_rows if str(r.get("dossier_decision") or r.get("curation_decision") or r.get("status") or "").upper() in {"EXPORT_PRIORITY", "PASS", "RECOMMENDED", "INCLUDE"}]
+            excl = [r for r in d_rows if r not in rec]
+            rec_lbls = ", ".join(f"{r.get('gene') or r.get('parent_gene')} (PMIDs: {r.get('top_pmids') or r.get('verified_pmids') or r.get('pmids') or '-'})" for r in rec[:12]) or "None"
+            excl_lbls = ", ".join(f"{r.get('gene') or r.get('parent_gene')} [{r.get('dossier_rationale') or r.get('curation_reason') or r.get('exclusion_reason') or '-'}]" for r in excl[:12]) or "None"
+            items.append(f"<li><strong>Recommended Targets ({len(rec)}):</strong> {html.escape(rec_lbls)}</li>")
+            items.append(f"<li><strong>Excluded / Cautioned Targets ({len(excl)}):</strong> {html.escape(excl_lbls)}</li>")
+    elif step_raw.startswith("2.2b"):
+        items.append(f"<li><strong>NEAR_SELF_CAUTION Count:</strong> <code>{c.get('near_self_caution_count', 0)}</code></li>")
+    elif step_raw.startswith("2.2c"):
+        m22d = run_dir / "metrics" / "step2_2d_metrics.json"
+        if m22d.exists():
+            try:
+                wc = json.loads(m22d.read_text(encoding="utf-8")).get("world_coverage") or {}
+                items.append(
+                    f"<li><strong>Estimated World HLA Coverage:</strong> Combined = <code>{wc.get('combined_coverage_pct', '-')}%</code> "
+                    f"(Class I = <code>{wc.get('class_i_coverage_pct', '-')}%</code>, Class II = <code>{wc.get('class_ii_coverage_pct', '-')}%</code>)</li>"
+                )
+            except Exception:
+                pass
+    elif step_raw.startswith("2.4"):
+        top = data.get("top_ranked_construct") or {}
+        items.append(
+            f"<li><strong>Top Construct Cys &amp; Junction Status:</strong> <code>total_cys={top.get('total_cys_count', '-')}</code>, "
+            f"<code>estimated_unpaired_cys={top.get('estimated_unpaired_cys', '-')}</code> (<code>{top.get('cys_aggregation_flag', '-')}</code>), "
+            f"<code>junction_total_hits={top.get('junction_total_hits', '-')}</code>, <code>overall_status={top.get('overall_status', '-')}</code></li>"
+        )
+    elif step_raw.startswith("2.5"):
+        items.append(
+            f"<li><strong>4-Tier Fold &amp; License Gate:</strong> <code>fold_status={data.get('fold_status', '-')}</code>, "
+            f"<code>structure_source={data.get('structure_source', '-')}</code>, "
+            f"<code>docking_permitted={data.get('docking_permitted', '-')}</code></li>"
+        )
+    elif step_raw.startswith("2.7"):
+        cs = data.get("codon_stats") or {}
+        items.append(
+            f"<li><strong>Harmonized Codon Metrics:</strong> <code>cai_mode={data.get('cai_mode', cs.get('cai_mode', '-'))}</code>, "
+            f"<code>CAI={data.get('cai', cs.get('optimized_cai', '-'))}</code>, "
+            f"<code>rare_codon_fraction={data.get('rare_codon_fraction', cs.get('rare_codon_fraction', '-'))}</code></li>"
+        )
+    elif step_raw.startswith("2.8"):
+        nc = data.get("ncoi_residue2_check") or {}
+        items.append(
+            f"<li><strong>NcoI Residue-2 Check:</strong> residue-2 = <code>{nc.get('residue2_aa', '-')}</code>, "
+            f"<code>ncoi_compatible_residue2={nc.get('ncoi_compatible_residue2', '-')}</code>"
+            + (f" (Alternatives: <code>{', '.join(nc.get('recommended_alternatives') or [])}</code>)" if nc.get("recommended_alternatives") else "")
+            + "</li>"
+        )
+    elif step_raw.startswith("2.9"):
+        cav = data.get("central_tolerance_caveat")
+        if cav:
+            items.append(f"<li><strong>Central-Tolerance Caveat:</strong> {html.escape(str(cav))}</li>")
+
+    if not items:
+        return ""
+    return f'<div class="summary-box"><strong>Stage 2 Verification Highlights:</strong><ul>{"".join(items)}</ul></div>'
+
+
+def build_executive_overview_panel(step_records: list[dict[str, Any]], run_state_banner: str = "") -> str:
     """Build Tab 0 Executive Overview with Master KPI Cards, Attrition Funnel, and Warnings Rollup."""
     by_prefix: dict[str, dict[str, Any]] = {}
     for rec in step_records:
@@ -773,6 +852,7 @@ def build_executive_overview_panel(step_records: list[dict[str, Any]]) -> str:
     return f"""
     <section class="tab-panel active" id="panel_0">
       <h2>Executive Overview &amp; End-to-End Attrition Funnel <span class="badge pass">{len(step_records)} Steps Compiled</span></h2>
+      {run_state_banner}
       <h3>Master Stage 2 KPI Summary</h3>
       <div class="kpi-grid">{kpi_cards_html}</div>
       <h3>End-to-End Attrition Funnel</h3>
@@ -975,10 +1055,12 @@ def build_stage2_dashboard(run_dir: Path, max_preview_rows: int = 200) -> Path:
                 total_tables += 1
                 tbl_blocks.append(build_table_block(tpath, f"s2_tbl_{idx}_{t_idx}", max_preview_rows))
 
+        highlights_html = build_step_highlights_box(step_raw, data, run_dir)
         panel = f"""
         <section class="tab-panel" id="panel_{idx}">
           <h2>{html.escape(title)} <span class="badge {badge_cls}">{html.escape(badge_text)}</span></h2>
           <h3>Authentic Scientific Summary</h3>
+          {highlights_html}
           {summary_html}
           {warn_html}
           {citations_html}
@@ -992,7 +1074,30 @@ def build_stage2_dashboard(run_dir: Path, max_preview_rows: int = 200) -> Path:
         """
         tab_panels.append(panel)
 
-    overview_panel = build_executive_overview_panel(step_records)
+    run_state_banner = ""
+    run_state_path = run_dir / "run_state.json"
+    if run_state_path.exists():
+        try:
+            rs_data = json.loads(run_state_path.read_text(encoding="utf-8"))
+            rs_steps = rs_data.get("steps") or {}
+            decisions_txt = " ".join(str(d.get("decision") or "") for d in (rs_data.get("decisions") or [])).lower()
+            bad_steps = [
+                f"{sk} ({(rs_steps.get(sk) or {}).get('status')})"
+                for sk, sv in rs_steps.items()
+                if sk.startswith("step2_") and (sv or {}).get("status") in {"STALE", "FAILED"}
+                and f"waive {sk}".lower() not in decisions_txt
+            ]
+            if bad_steps:
+                run_state_banner = (
+                    '<div class="warn-box"><strong>Run-State Integrity Warning:</strong> '
+                    'The following required Stage 2 step(s) are <code>STALE</code> or <code>FAILED</code> in '
+                    f'<code>run_state.json</code>: <code>{html.escape(", ".join(bad_steps))}</code>. '
+                    'Re-run stale/failed steps or record an explicit waiver in <code>run_state.py</code>.</div>'
+                )
+        except Exception:
+            pass
+
+    overview_panel = build_executive_overview_panel(step_records, run_state_banner=run_state_banner)
     tab_panels.insert(0, overview_panel)
     total_warnings = sum(len(r["warnings"]) for r in step_records)
     unique_s2_pmids: set[str] = set()
@@ -1503,6 +1608,20 @@ document.addEventListener('DOMContentLoaded', initTables);
 
     out_path = reports_dir / "stage2_mesv_report.html"
     out_path.write_text(html_doc, encoding="utf-8")
+    try:
+        from run_state import update_step_state
+
+        total_warns = sum(len(r["warnings"]) for r in step_records)
+        update_step_state(
+            run_dir,
+            "stage2_report",
+            "COMPLETED_WITH_WARNINGS" if (total_warns > 0 or run_state_banner) else "COMPLETED",
+            warnings_count=total_warns,
+            metrics_path=str(out_path),
+            note=f"Compiled {len(metric_files)} Stage 2 steps",
+        )
+    except Exception:
+        pass
     size_kb = out_path.stat().st_size / 1024.0
     print(
         f"[Stage 2 Dashboard] Generated ({len(metric_files)} steps, {total_warnings} warnings, "

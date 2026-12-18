@@ -331,6 +331,80 @@ def compute_kt_antigenicity(seq: str) -> float:
     return round(sum(vals) / max(1, len(vals)), 4)
 
 
+def compute_cys_profile(seq: str, adjuvant_name: str, adjuvant_uniprot_id: str) -> Tuple[int, int, str]:
+    """
+    Compute total_cys_count and estimated_unpaired_cys (excluding hBD-3's 3 canonical
+    disulfide pairs = 6 Cys), flagging >4 as WARN and >8 as HIGH_AGGREGATION_RISK.
+    """
+    total_cys = seq.upper().count("C")
+    is_hbd3 = ("hbd-3" in adjuvant_name.lower()) or ("hbd3" in adjuvant_name.lower()) or (adjuvant_uniprot_id.strip().upper() == "P81534")
+    paired_cys = 6 if (is_hbd3 and total_cys >= 6) else 0
+    unpaired_cys = max(0, total_cys - paired_cys)
+    if unpaired_cys > 8:
+        flag = "HIGH_AGGREGATION_RISK"
+    elif unpaired_cys > 4:
+        flag = "WARN"
+    else:
+        flag = "OK"
+    return total_cys, unpaired_cys, flag
+
+
+def load_bcell_block_sequences(components_csv: Path) -> Dict[str, str]:
+    """Extract concatenated Linear-B-cell epitope sequences per construct_id."""
+    if not components_csv.exists():
+        return {}
+    by_cid: Dict[str, List[str]] = {}
+    with components_csv.open("r", newline="", encoding="utf-8-sig") as fh:
+        for row in csv.DictReader(fh):
+            cid = str(row.get("construct_id") or "").strip()
+            ctype = str(row.get("component_type") or "").strip().lower()
+            seq = str(row.get("sequence") or "").strip().upper()
+            if cid and seq and ("b-cell" in ctype or "bcell" in ctype or ctype == "linear-b-cell"):
+                by_cid.setdefault(cid, []).append(seq)
+    return {cid: "".join(seqs) for cid, seqs in by_cid.items() if seqs}
+
+
+def load_junction_hits_by_construct(
+    metrics_23_path: Path,
+    junction_csv_path: Path,
+) -> Dict[str, Dict[str, int]]:
+    """Load unresolved junction allergen/toxin/human-self-match hit counts per construct_id."""
+    out: Dict[str, Dict[str, int]] = {}
+    if metrics_23_path.exists():
+        try:
+            m23 = json.loads(metrics_23_path.read_text(encoding="utf-8"))
+            j_sum = m23.get("junction_audit_summary") or {}
+            for cid, js in j_sum.items():
+                alg = int(js.get("junction_allergen_hits", 0))
+                tox = int(js.get("junction_toxin_hits", 0))
+                hum = int(js.get("junction_human_mimicry_hits", 0))
+                out[cid] = {
+                    "allergen_hits": alg,
+                    "toxin_hits": tox,
+                    "human_mimicry_hits": hum,
+                    "total_hits": alg + tox + hum,
+                }
+            if out:
+                return out
+        except Exception:
+            pass
+    if junction_csv_path.exists():
+        with junction_csv_path.open("r", newline="", encoding="utf-8-sig") as fh:
+            for row in csv.DictReader(fh):
+                cid = str(row.get("construct_id") or "").strip()
+                if not cid:
+                    continue
+                d = out.setdefault(cid, {"allergen_hits": 0, "toxin_hits": 0, "human_mimicry_hits": 0, "total_hits": 0})
+                if str(row.get("allergen_hit") or "NONE").strip().upper() != "NONE":
+                    d["allergen_hits"] += 1
+                if str(row.get("toxin_hit") or "NONE").strip().upper() != "NONE":
+                    d["toxin_hits"] += 1
+                if str(row.get("human_mimicry_hit") or "NONE").strip().upper() != "NONE":
+                    d["human_mimicry_hits"] += 1
+                d["total_hits"] = d["allergen_hits"] + d["toxin_hits"] + d["human_mimicry_hits"]
+    return out
+
+
 def compute_protparam(seq: str) -> Dict[str, Any]:
     if ProteinAnalysis is None:
         raise ImportError(
@@ -466,33 +540,43 @@ def load_external_scores(csv_path: Path) -> Dict[str, Dict[str, str]]:
 def compute_composite_score(row: Dict[str, Any], max_instability: float) -> float:
     """
     Transparent developability & immunogenicity ranking score in [0, 1] for comparing
-    constructs that passed Gate 1 (higher is better):
-      - 35% Stability margin (Instability Index below 40)
-      - 25% Hydrophilicity / Solubility (GRAVY < 0)
-      - 20% Thermostability (Aliphatic Index, 50–110 scale)
-      - 20% Antigenicity score (normalized)
+    constructs (higher is better):
+      - 25% Stability margin (Instability Index < 40)
+      - 20% Hydrophilicity (negative GRAVY)
+      - 20% Recombinant Solubility proxy
+      - 15% Unpaired Cysteine safety (0-4 optimal, >4 WARN, >8 HIGH_AGGREGATION_RISK)
+      - 10% Junction cleanliness (0 unresolved junction hits)
+      - 10% B-cell Antigenicity score
     """
     inst = float(row["instability_index"])
     gravy = float(row["gravy"])
-    aliph = float(row["aliphatic_index"])
+    sol = float(row.get("solubility_score", 0.5))
     antig = float(row["antigenicity_score"])
+    unpaired_cys = int(row.get("estimated_unpaired_cys", 0))
+    j_hits = int(row.get("junction_total_hits", 0))
 
     # Stability: 1.0 at <=20, 0.5 at 40, 0.0 at >=60
     s_stab = max(0.0, min(1.0, (60.0 - inst) / 40.0))
-    # Solubility: 1.0 at <= -0.5, 0.5 at 0.0, 0.0 at >= +0.5
+    # Hydrophilicity: 1.0 at <= -0.5, 0.5 at 0.0, 0.0 at >= +0.5
     s_grav = max(0.0, min(1.0, (0.5 - gravy) / 1.0))
-    # Thermostability: 0.0 at 40, 1.0 at >= 100
-    s_alip = max(0.0, min(1.0, (aliph - 40.0) / 60.0))
+    # Solubility proxy
+    s_sol = max(0.0, min(1.0, sol))
+    # Unpaired Cys: 1.0 at <=4, 0.5 at 5-8, 0.0 at >8
+    s_cys = 1.0 if unpaired_cys <= 4 else (0.5 if unpaired_cys <= 8 else 0.0)
+    # Junction hits: 1.0 if 0 hits, else 0.0
+    s_junc = 1.0 if j_hits == 0 else max(0.0, 1.0 - 0.25 * j_hits)
+
     # Antigenicity: handles both Kolaskar-Tongaonkar (~0.9-1.3) and VaxiJen (~0.3-1.2)
     if any(k in str(row.get("antigenicity_method", "")).lower() for k in ("vaxijen", "vaxigen")):
         s_anti = max(0.0, min(1.0, antig / 1.0))
     else:
         s_anti = max(0.0, min(1.0, (antig - 0.85) / 0.35))
 
-    score = 0.35 * s_stab + 0.25 * s_grav + 0.20 * s_alip + 0.20 * s_anti
-    # Apply small tie-break penalty if instability exceeds threshold
+    score = 0.25 * s_stab + 0.20 * s_grav + 0.20 * s_sol + 0.15 * s_cys + 0.10 * s_junc + 0.10 * s_anti
     if inst >= max_instability:
         score *= 0.85
+    if unpaired_cys > 8:
+        score *= 0.80
     return round(score, 4)
 
 
@@ -555,7 +639,7 @@ def generate_evaluation_figure(
     axes[0, 0].bar(x, ii_vals, color=bar_colors, width=0.52, edgecolor="#ffffff")
     axes[0, 0].axhline(max_instability, color="#dc2626", linestyle="--", linewidth=1.3, label=f"Stability Cutoff (< {max_instability})")
     for i, v in enumerate(ii_vals):
-        axes[0, 0].text(i, v + max(1.2, max(ii_vals) * 0.03), f"{v:.2f}", ha="center", va="bottom", fontsize=8.5, fontweight="semibold")
+        axes[0, 0].text(i, v + max(1.2, max(ii_vals) * 0.03), f"{v:.2f}", ha="center", va="bottom", fontsize=8.5, fontweight="bold")
     axes[0, 0].set_ylim(0, max(max(ii_vals) * 1.22, max_instability * 1.25))
     axes[0, 0].set_xticks(x)
     axes[0, 0].set_xticklabels(labels, fontsize=8.5)
@@ -577,7 +661,7 @@ def generate_evaluation_figure(
         offset = 0.04 * g_span if v >= 0 else -0.04 * g_span
         sol_sc = rows[i].get("solubility_score", "")
         lbl = f"{v:+.3f}\n(Sol={sol_sc:.2f})" if sol_sc != "" else f"{v:+.3f}"
-        axes[0, 1].text(i, v + offset, lbl, ha="center", va=va, fontsize=7.8, fontweight="semibold")
+        axes[0, 1].text(i, v + offset, lbl, ha="center", va=va, fontsize=7.8, fontweight="bold")
     axes[0, 1].set_xticks(x)
     axes[0, 1].set_xticklabels(labels, fontsize=8.5)
     axes[0, 1].set_ylabel("GRAVY Score")
@@ -590,7 +674,7 @@ def generate_evaluation_figure(
     axes[1, 0].bar(x, ai_vals, color="#1d4ed8", width=0.52, alpha=0.88, edgecolor="#ffffff")
     axes[1, 0].axhline(65.0, color="#64748b", linestyle=":", linewidth=1.2, label="Thermostability Ref (65.0)")
     for i, v in enumerate(ai_vals):
-        axes[1, 0].text(i, v + max(1.5, max(ai_vals) * 0.025), f"{v:.1f}", ha="center", va="bottom", fontsize=8.5, fontweight="semibold")
+        axes[1, 0].text(i, v + max(1.5, max(ai_vals) * 0.025), f"{v:.1f}", ha="center", va="bottom", fontsize=8.5, fontweight="bold")
     axes[1, 0].set_ylim(0, max(max(ai_vals) * 1.22, 85.0))
     axes[1, 0].set_xticks(x)
     axes[1, 0].set_xticklabels(labels, fontsize=8.5)
@@ -604,12 +688,12 @@ def generate_evaluation_figure(
     axes[1, 1].bar(x, an_vals, color=bar_colors, width=0.52, edgecolor="#ffffff")
     axes[1, 1].axhline(antig_threshold, color="#0f766e", linestyle="--", linewidth=1.3, label=f"Antigenicity Cutoff (>= {antig_threshold})")
     for i, v in enumerate(an_vals):
-        axes[1, 1].text(i, v + max(0.02, max(an_vals) * 0.025), f"{v:.4f}", ha="center", va="bottom", fontsize=8.5, fontweight="semibold")
+        axes[1, 1].text(i, v + max(0.02, max(an_vals) * 0.025), f"{v:.4f}", ha="center", va="bottom", fontsize=8.5, fontweight="bold")
     axes[1, 1].set_ylim(0, max(max(an_vals) * 1.25, antig_threshold * 1.30))
     axes[1, 1].set_xticks(x)
     axes[1, 1].set_xticklabels(labels, fontsize=8.5)
     axes[1, 1].set_ylabel("Antigenicity Score")
-    axes[1, 1].set_title("D. Whole-Construct Antigenicity (Gate 1)")
+    axes[1, 1].set_title("D. B-Cell Block Antigenicity (Gate 1)")
     axes[1, 1].legend(frameon=True, facecolor="white", edgecolor="#e2e8f0", fontsize=8.0, loc="upper right")
     axes[1, 1].grid(axis="y", linestyle="--", alpha=0.35)
 
@@ -798,6 +882,11 @@ def main() -> int:
 
     constructs = load_constructs(fasta_path, arch_csv)
     seq_map = {c.construct_id: c.sequence for c in constructs}
+    bcell_seq_map = load_bcell_block_sequences(tables_dir / "step2_3_construct_components.csv")
+    junction_hits_map = load_junction_hits_by_construct(
+        metrics_dir / "step2_3_metrics.json",
+        tables_dir / "step2_3_junction_audit.csv",
+    )
 
     if args.export_template:
         tpl_path = tables_dir / "step2_4_external_template.csv"
@@ -909,9 +998,11 @@ def main() -> int:
                     f"Missing external antigenicity_score for {c.construct_id}. "
                     "Fill the CSV or pass --fill-missing-local."
                 )
-            antig_score = compute_kt_antigenicity(c.sequence)
+            bcell_seq = bcell_seq_map.get(c.construct_id, "")
+            kt_target_seq = bcell_seq if bcell_seq else c.sequence
+            antig_score = compute_kt_antigenicity(kt_target_seq)
             antig_status = "PASS" if antig_score >= args.kt_threshold else "FAIL"
-            antig_method = "Kolaskar-Tongaonkar (1990)"
+            antig_method = "Kolaskar-Tongaonkar (1990) [B-cell block]" if bcell_seq else "Kolaskar-Tongaonkar (1990) [Full construct fallback]"
         else:
             if antig_status is None:
                 antig_status = "PASS" if antig_score >= args.vaxijen_threshold else "FAIL"
@@ -928,11 +1019,16 @@ def main() -> int:
         stability_status = "STABLE" if inst_val < args.max_instability else "UNSTABLE"
         solubility_status = "HYDROPHILIC" if gravy_val < args.max_gravy else "HYDROPHOBIC"
         sol_score, sol_class = predict_recombinant_solubility(c.sequence, pp)
+        total_cys, unpaired_cys, cys_flag = compute_cys_profile(c.sequence, c.adjuvant_name, c.adjuvant_uniprot_id)
+
+        j_info = junction_hits_map.get(c.construct_id, {"allergen_hits": 0, "toxin_hits": 0, "human_mimicry_hits": 0, "total_hits": 0})
+        j_self_hits = j_info["human_mimicry_hits"]
+        j_total_hits = j_info["total_hits"]
 
         gate1_pass = (alg_status == "PASS") and (tox_status == "PASS") and (antig_status == "PASS")
         gate2_pass = (inst_val < args.max_instability) and (gravy_val < args.max_gravy)
 
-        if gate1_pass and gate2_pass:
+        if gate1_pass and gate2_pass and j_total_hits == 0:
             overall_status = "PASS"
         elif gate1_pass:
             overall_status = "CONDITIONAL"
@@ -950,6 +1046,10 @@ def main() -> int:
             notes.append(f"Instability Index >= {args.max_instability} ({inst_val})")
         if gravy_val >= args.max_gravy:
             notes.append(f"Hydrophobic GRAVY >= {args.max_gravy} ({gravy_val})")
+        if cys_flag != "OK":
+            notes.append(f"Unpaired Cys={unpaired_cys} ({cys_flag})")
+        if j_total_hits > 0:
+            notes.append(f"Unresolved junction hits={j_total_hits} (self-match={j_self_hits})")
 
         row: Dict[str, Any] = {
             "construct_rank": 0,
@@ -961,6 +1061,11 @@ def main() -> int:
             "theoretical_pi": pi_val,
             "neg_charged_residues": pp["neg_charged_residues"],
             "pos_charged_residues": pp["pos_charged_residues"],
+            "total_cys_count": total_cys,
+            "estimated_unpaired_cys": unpaired_cys,
+            "cys_aggregation_flag": cys_flag,
+            "junction_self_match_hits": j_self_hits,
+            "junction_total_hits": j_total_hits,
             "extinction_coeff_reduced": pp["extinction_coeff_reduced"],
             "extinction_coeff_oxidized": pp["extinction_coeff_oxidized"],
             "instability_index": inst_val,
@@ -995,6 +1100,10 @@ def main() -> int:
     evaluated_rows.sort(
         key=lambda r: (
             status_priority.get(r["overall_status"], 9),
+            0 if int(r["junction_total_hits"]) == 0 else 1,
+            0 if float(r["instability_index"]) < args.max_instability else 1,
+            0 if float(r["gravy"]) < args.max_gravy else 1,
+            0 if int(r["estimated_unpaired_cys"]) <= 4 else (1 if int(r["estimated_unpaired_cys"]) <= 8 else 2),
             -float(r["developability_score"]),
             float(r["instability_index"]),
             r["construct_id"],
@@ -1114,6 +1223,11 @@ def main() -> int:
             "gravy": top_row["gravy"],
             "solubility_score": top_row["solubility_score"],
             "solubility_class": top_row["solubility_class"],
+            "total_cys_count": top_row["total_cys_count"],
+            "estimated_unpaired_cys": top_row["estimated_unpaired_cys"],
+            "cys_aggregation_flag": top_row["cys_aggregation_flag"],
+            "junction_self_match_hits": top_row["junction_self_match_hits"],
+            "junction_total_hits": top_row["junction_total_hits"],
             "antigenicity_score": top_row["antigenicity_score"],
             "developability_score": top_row["developability_score"],
         },

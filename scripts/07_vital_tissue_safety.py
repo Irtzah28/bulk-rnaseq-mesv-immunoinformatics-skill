@@ -55,6 +55,34 @@ VITAL_ORGAN_LABELS = {
     "bone marrow": "Bone Marrow",
 }
 
+TIER2_ORGANS = [
+    "stomach",
+    "duodenum",
+    "small intestine",
+    "colon",
+    "rectum",
+    "gallbladder",
+    "pancreas",
+    "thyroid gland",
+    "salivary gland",
+    "esophagus",
+    "skin",
+]
+TIER2_ORGAN_LABELS = {
+    "stomach": "Stomach",
+    "duodenum": "Duodenum",
+    "small intestine": "Small Intestine",
+    "colon": "Colon",
+    "rectum": "Rectum",
+    "gallbladder": "Gallbladder",
+    "pancreas": "Pancreas",
+    "thyroid gland": "Thyroid Gland",
+    "salivary gland": "Salivary Gland",
+    "esophagus": "Esophagus",
+    "skin": "Skin",
+}
+ALL_MONITORED_ORGANS = VITAL_ORGANS + TIER2_ORGANS
+
 
 def download_and_cache(url: str, dest_path: Path, label: str, retries: int = 3) -> Path:
     """Download official HPA zip dataset once into <run_dir>/data/ and reuse if cached."""
@@ -94,13 +122,13 @@ def read_tsv_from_zip(zip_path: Path) -> pd.DataFrame:
 
 def build_tissue_lookup(df: pd.DataFrame) -> tuple[dict[str, dict[str, float]], dict[str, dict[str, float]]]:
     """
-    Build fast O(1) lookup dicts for the 6 critical vital organs:
+    Build fast O(1) lookup dicts for all Tier-1 vital + Tier-2 mucosal/endocrine organs:
       by_ensg[ENSG...] = {organ: nTPM}
       by_gene[SYMBOL]  = {organ: nTPM}
     """
     df = df.copy()
     df["Tissue_norm"] = df["Tissue"].astype(str).str.strip().str.lower()
-    sub = df[df["Tissue_norm"].isin(VITAL_ORGANS)].copy()
+    sub = df[df["Tissue_norm"].isin(ALL_MONITORED_ORGANS)].copy()
     sub["Gene_clean"] = sub["Gene"].astype(str).str.strip().str.split(".").str[0]
     sub["Symbol_clean"] = sub["Gene name"].astype(str).str.strip().str.upper()
     sub["nTPM"] = pd.to_numeric(sub["nTPM"], errors="coerce")
@@ -151,16 +179,24 @@ def plot_vital_tissue_heatmap(df: pd.DataFrame, out_path: Path) -> bool:
     if plot_df.empty:
         return False
 
-    # Sort SAFE first, then ascending max_vital_ntpm; cap at top 35 for crisp legibility
-    tier_rank = {"SAFE": 0, "CAUTION": 1, "UNSAFE": 2, "UNVERIFIED_ABSENT": 3, "UNVERIFIED": 3}
-    plot_df["_rank"] = plot_df["safety_tier"].map(tier_rank).fillna(4)
+    # Sort SAFE first, then mucosal cautions, CAUTION, UNSAFE; cap at top 35 for crisp legibility
+    tier_rank = {
+        "SAFE": 0,
+        "CAUTION_MUCOSAL_OFFTARGET": 1,
+        "HIGH_MUCOSAL_RISK_CAUTION": 2,
+        "CAUTION": 3,
+        "UNSAFE": 4,
+        "UNVERIFIED_ABSENT": 5,
+        "UNVERIFIED": 5,
+    }
+    plot_df["_rank"] = plot_df["safety_tier"].map(tier_rank).fillna(6)
     plot_df = plot_df.sort_values(["_rank", "max_vital_ntpm"], ascending=[True, True]).head(35)
 
     mat = plot_df[organ_cols].values.astype(float)
     mat_log = np.log2(np.where(np.isnan(mat), np.nan, mat + 1.0))
 
     labels = [
-        f"{r['gene'] or r['uniprot_id']} ({r['safety_tier']})"
+        f"{r.get('segment_id') or r['gene'] or r['uniprot_id']} ({r['safety_tier']})"
         for _, r in plot_df.iterrows()
     ]
     col_labels = [VITAL_ORGAN_LABELS[o] for o in VITAL_ORGANS]
@@ -207,20 +243,29 @@ def plot_safety_tier_summary(
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.6, 5.2), dpi=300)
 
-    # Panel A: Safety Tier Bar Chart
-    tiers = ["SAFE", "CAUTION", "UNSAFE", "UNVERIFIED_ABSENT"]
-    tier_colors = ["#10b981", "#f59e0b", "#ef4444", "#94a3b8"]
+    # Panel A: Safety Tier Bar Chart (Two-Tier Vital + Mucosal)
+    tiers = [
+        "SAFE",
+        "CAUTION_MUCOSAL_OFFTARGET",
+        "HIGH_MUCOSAL_RISK_CAUTION",
+        "CAUTION",
+        "UNSAFE",
+        "UNVERIFIED_ABSENT",
+    ]
+    short_labels = ["SAFE", "MUC_WARN", "HIGH_MUC", "CAUTION", "UNSAFE", "UNVERIFIED"]
+    tier_colors = ["#10b981", "#fbbf24", "#ea580c", "#f59e0b", "#ef4444", "#94a3b8"]
     counts = [int((df["safety_tier"] == t).sum()) for t in tiers]
 
-    bars = ax1.bar(tiers, counts, color=tier_colors, edgecolor="#0f172a", width=0.56)
+    bars = ax1.bar(short_labels, counts, color=tier_colors, edgecolor="#0f172a", width=0.58)
     for bar, cnt in zip(bars, counts):
         ax1.text(
             bar.get_x() + bar.get_width() / 2.0,
             bar.get_height() + max(0.2, max(counts) * 0.03),
-            str(cnt), ha="center", va="bottom", fontsize=10, fontweight="bold",
+            str(cnt), ha="center", va="bottom", fontsize=9.5, fontweight="bold",
         )
+    ax1.set_xticklabels(short_labels, fontsize=8.0, rotation=18, ha="right")
     ax1.set_ylabel("Candidate Ectodomain Count", fontsize=10, fontweight="bold")
-    ax1.set_title("A. Vital-Tissue Safety Classification (HPA+GTEx)", fontsize=11, fontweight="bold", pad=10)
+    ax1.set_title("A. Two-Tier Safety Classification (HPA+GTEx)", fontsize=11, fontweight="bold", pad=10)
     ax1.set_ylim(0, max(counts) * 1.2 + 1)
     ax1.spines["top"].set_visible(False)
     ax1.spines["right"].set_visible(False)
@@ -230,7 +275,15 @@ def plot_safety_tier_summary(
     if not valid.empty:
         x_vals = np.log10(valid["max_vital_ntpm"].astype(float) + 1.0)
         y_vals = np.log10(valid["max_immune_ntpm"].fillna(0.0).astype(float) + 1.0)
-        color_map = {"SAFE": "#10b981", "CAUTION": "#f59e0b", "UNSAFE": "#ef4444", "UNVERIFIED_ABSENT": "#94a3b8", "UNVERIFIED": "#94a3b8"}
+        color_map = {
+            "SAFE": "#10b981",
+            "CAUTION_MUCOSAL_OFFTARGET": "#fbbf24",
+            "HIGH_MUCOSAL_RISK_CAUTION": "#ea580c",
+            "CAUTION": "#f59e0b",
+            "UNSAFE": "#ef4444",
+            "UNVERIFIED_ABSENT": "#94a3b8",
+            "UNVERIFIED": "#94a3b8",
+        }
 
         for tier in tiers:
             mask = valid["safety_tier"] == tier
@@ -241,8 +294,8 @@ def plot_safety_tier_summary(
                     label=tier, alpha=0.88, zorder=3,
                 )
 
-        # Deterministic non-overlapping label placement with leader lines for SAFE targets
-        safe_sub = valid[valid["safety_tier"] == "SAFE"].copy()
+        # Deterministic non-overlapping label placement with leader lines for SAFE / Tier-1-safe targets
+        safe_sub = valid[valid["safety_tier"].isin({"SAFE", "CAUTION_MUCOSAL_OFFTARGET", "HIGH_MUCOSAL_RISK_CAUTION"})].copy()
         safe_sub["_x"] = np.log10(safe_sub["max_vital_ntpm"].astype(float) + 1.0)
         safe_sub["_y"] = np.log10(safe_sub["max_immune_ntpm"].fillna(0.0).astype(float) + 1.0)
         safe_sub = safe_sub.sort_values(["_x", "_y"]).head(18)
@@ -328,6 +381,9 @@ def main():
     parser.add_argument("--caution-vital-ntpm", type=float, default=50.0, help="UNSAFE cutoff for max vital-organ nTPM (default: 50.0)")
     parser.add_argument("--allow-caution", action="store_true", help="Include CAUTION targets in safe ectodomain FASTA")
     parser.add_argument("--exclude-high-immune", action="store_true", help="Also exclude targets with high healthy immune-cell expression (>=50 nTPM)")
+    parser.add_argument("--mucosal-caution-ntpm", type=float, default=25.0, help="Tier-2 mucosal/endocrine CAUTION threshold (default: 25.0 nTPM)")
+    parser.add_argument("--mucosal-high-ntpm", type=float, default=100.0, help="Tier-2 mucosal/endocrine HIGH_MUCOSAL_RISK_CAUTION threshold (default: 100.0 nTPM)")
+    parser.add_argument("--exclude-high-mucosal", action="store_true", help="Exclude HIGH_MUCOSAL_RISK_CAUTION targets from safe FASTA")
     args = parser.parse_args()
 
     run_dir = Path(args.run_dir)
@@ -352,11 +408,11 @@ def main():
     if passed_df.empty:
         sys.exit("ERROR: 0 passed ectodomains in step2_1a_ectodomains.csv.")
 
-    # Map UniProt ID -> (header, seq) from Step 2.1a FASTA
+    # Map segment_id (or UniProt ID for legacy inputs) -> (header, seq) from Step 2.1a FASTA
     fasta_map: dict[str, tuple[str, str]] = {}
     for rec in SeqIO.parse(str(ecto_fasta), "fasta"):
-        uid = rec.description.split("|")[0].strip()
-        fasta_map[uid] = (rec.description, str(rec.seq))
+        first_tok = rec.description.split("|")[0].strip()
+        fasta_map[first_tok] = (rec.description, str(rec.seq))
 
     # 2. Download & Parse Official HPA Consensus Datasets
     tissue_zip = download_and_cache(
@@ -383,12 +439,29 @@ def main():
 
     for _, r in passed_df.iterrows():
         uid = str(r.get("uniprot_id", "")).strip()
-        gene = str(r.get("gene", "")).strip() if pd.notna(r.get("gene")) else ""
+        parent_gene = (
+            str(r.get("parent_gene", "")).strip()
+            if ("parent_gene" in passed_df.columns and pd.notna(r.get("parent_gene")))
+            else ""
+        )
+        gene = str(r.get("gene", "")).strip() if pd.notna(r.get("gene")) else parent_gene
+        if not parent_gene:
+            parent_gene = gene or uid
+        seg_id = (
+            str(r.get("segment_id", "")).strip()
+            if ("segment_id" in passed_df.columns and pd.notna(r.get("segment_id")))
+            else uid
+        )
+        ecto_coords = (
+            str(r.get("ectodomain_coords", "")).strip()
+            if ("ectodomain_coords" in passed_df.columns and pd.notna(r.get("ectodomain_coords")))
+            else ""
+        )
         ensg = str(r.get("ensembl_gene_id", "")).strip() if pd.notna(r.get("ensembl_gene_id")) else ""
         ensg_clean = ensg.split(".")[0] if ensg else ""
-        gene_upper = gene.upper()
+        gene_upper = (parent_gene or gene).upper()
 
-        # Vital-tissue lookup (Ensembl primary, HGNC symbol fallback)
+        # Vital-tissue + Tier-2 mucosal lookup (Ensembl primary, HGNC symbol fallback)
         t_map = tissue_by_ensg.get(ensg_clean) or tissue_by_gene.get(gene_upper)
         t_source = (
             "HPA_GTEX_ENSG" if ensg_clean in tissue_by_ensg
@@ -399,19 +472,24 @@ def main():
         i_map = immune_by_ensg.get(ensg_clean) or immune_by_gene.get(gene_upper)
 
         row: dict[str, Any] = {
+            "segment_id": seg_id,
+            "parent_gene": parent_gene,
             "uniprot_id": uid,
-            "gene": gene,
+            "gene": gene or parent_gene,
             "ensembl_gene_id": ensg_clean,
+            "ectodomain_coords": ecto_coords,
             "ectodomain_len": int(r.get("ectodomain_len", 0)),
             "hpa_tissue_source": t_source,
             "max_vital_ntpm": np.nan,
             "highest_vital_organ": "",
+            "tier2_max_ntpm": np.nan,
+            "tier2_max_organ": "",
             "safety_tier": "UNVERIFIED_ABSENT",
             "max_immune_ntpm": np.nan,
             "highest_immune_cell": "",
             "immune_expression_flag": "UNVERIFIED",
-            "hpa_tissue_url": f"https://www.proteinatlas.org/{ensg_clean}-{gene}/tissue" if ensg_clean else "",
-            "hpa_immune_url": f"https://www.proteinatlas.org/{ensg_clean}-{gene}/immune+cell" if ensg_clean else "",
+            "hpa_tissue_url": f"https://www.proteinatlas.org/{ensg_clean}-{parent_gene}/tissue" if ensg_clean else "",
+            "hpa_immune_url": f"https://www.proteinatlas.org/{ensg_clean}-{parent_gene}/immune+cell" if ensg_clean else "",
             "status": "FAIL",
             "reason": "",
         }
@@ -424,21 +502,44 @@ def main():
 
         if t_map:
             present = {org: t_map[org] for org in VITAL_ORGANS if org in t_map}
+            present_t2 = {org: t_map[org] for org in TIER2_ORGANS if org in t_map}
+            if present_t2:
+                top_t2 = max(present_t2, key=present_t2.get)
+                max_t2 = round(present_t2[top_t2], 2)
+                row["tier2_max_ntpm"] = max_t2
+                row["tier2_max_organ"] = TIER2_ORGAN_LABELS[top_t2]
+            else:
+                max_t2 = None
+
             if present:
                 top_org = max(present, key=present.get)
                 max_v = round(present[top_org], 2)
                 row["max_vital_ntpm"] = max_v
                 row["highest_vital_organ"] = VITAL_ORGAN_LABELS[top_org]
                 if max_v < args.max_vital_ntpm:
-                    row["safety_tier"] = "SAFE"
+                    # Tier-1 vital passed; enforce explicit Tier-2 mucosal/endocrine gate (BIO-S2-01)
+                    if max_t2 is not None and max_t2 >= args.mucosal_high_ntpm:
+                        row["safety_tier"] = "HIGH_MUCOSAL_RISK_CAUTION"
+                        warnings_list.append(
+                            f"{seg_id} ({uid}): Tier-1 vital SAFE (max={max_v} nTPM) but HIGH Tier-2 mucosal/endocrine expression "
+                            f"in {row['tier2_max_organ']} ({max_t2} nTPM >= {args.mucosal_high_ntpm})."
+                        )
+                    elif max_t2 is not None and max_t2 >= args.mucosal_caution_ntpm:
+                        row["safety_tier"] = "CAUTION_MUCOSAL_OFFTARGET"
+                        warnings_list.append(
+                            f"{seg_id} ({uid}): Tier-1 vital SAFE (max={max_v} nTPM) with elevated Tier-2 mucosal/endocrine expression "
+                            f"in {row['tier2_max_organ']} ({max_t2} nTPM >= {args.mucosal_caution_ntpm})."
+                        )
+                    else:
+                        row["safety_tier"] = "SAFE"
                 elif max_v < args.caution_vital_ntpm:
                     row["safety_tier"] = "CAUTION"
                 else:
                     row["safety_tier"] = "UNSAFE"
             else:
-                warnings_list.append(f"{gene or uid}: Missing all 6 vital organs in HPA consensus TSV (UNVERIFIED_ABSENT).")
+                warnings_list.append(f"{seg_id} ({uid}): Missing all 6 vital organs in HPA consensus TSV (UNVERIFIED_ABSENT).")
         else:
-            warnings_list.append(f"{gene or uid}: Absent from official HPA+GTEx consensus TSV (UNVERIFIED_ABSENT).")
+            warnings_list.append(f"{seg_id} ({uid}): Absent from official HPA+GTEx consensus TSV (UNVERIFIED_ABSENT).")
 
         if i_map:
             top_cell = max(i_map, key=i_map.get)
@@ -465,6 +566,11 @@ def main():
                 f"Moderate vital-organ expression ({row['highest_vital_organ']}: {row['max_vital_ntpm']} nTPM; use --allow-caution to include)"
             )
 
+        if args.exclude_high_mucosal and row["safety_tier"] == "HIGH_MUCOSAL_RISK_CAUTION":
+            reasons.append(
+                f"High Tier-2 mucosal/endocrine expression ({row['tier2_max_organ']}: {row['tier2_max_ntpm']} nTPM >= {args.mucosal_high_ntpm})"
+            )
+
         if args.exclude_high_immune and row["immune_expression_flag"] == "HIGH_IMMUNE":
             reasons.append(
                 f"High healthy immune-cell expression ({row['highest_immune_cell']}: {row['max_immune_ntpm']} nTPM)"
@@ -472,19 +578,19 @@ def main():
 
         if not reasons:
             row["status"] = "PASS"
+            note_parts = [f"Tier-1 vital max={row['max_vital_ntpm']} nTPM ({row['safety_tier']})"]
+            if row["safety_tier"] in {"HIGH_MUCOSAL_RISK_CAUTION", "CAUTION_MUCOSAL_OFFTARGET"}:
+                note_parts.append(f"Tier-2 mucosal/endocrine={row['tier2_max_organ']}:{row['tier2_max_ntpm']} nTPM")
             if row["immune_expression_flag"] == "HIGH_IMMUNE":
-                row["reason"] = (
-                    f"Vital-organ SAFE (max={row['max_vital_ntpm']} nTPM); "
-                    f"NOTE: high immune expression in {row['highest_immune_cell']} ({row['max_immune_ntpm']} nTPM) — flag for selectivity assay"
-                )
-            else:
-                row["reason"] = f"Passed vital-tissue safety filter (max={row['max_vital_ntpm']} nTPM)"
+                note_parts.append(f"high immune={row['highest_immune_cell']}:{row['max_immune_ntpm']} nTPM - selectivity assay required")
+            row["reason"] = " | ".join(note_parts)
 
-            if uid in fasta_map:
-                orig_hdr, seq = fasta_map[uid]
+            fasta_key = seg_id if seg_id in fasta_map else (uid if uid in fasta_map else None)
+            if fasta_key:
+                orig_hdr, seq = fasta_map[fasta_key]
                 new_hdr = (
                     f"{orig_hdr}|safety={row['safety_tier']}|"
-                    f"max_vital_ntpm={row['max_vital_ntpm']}|immune={row['immune_expression_flag']}"
+                    f"max_vital_ntpm={row['max_vital_ntpm']}|tier2_max={row['tier2_max_organ']}:{row['tier2_max_ntpm']}|immune={row['immune_expression_flag']}"
                 )
                 safe_fasta_entries.append((new_hdr, seq))
         else:
@@ -538,6 +644,8 @@ def main():
     n_passed = len(safe_fasta_entries)
     safety_counts = audit_df["safety_tier"].value_counts().to_dict() if not audit_df.empty else {}
     immune_counts = audit_df["immune_expression_flag"].value_counts().to_dict() if not audit_df.empty else {}
+    mucosal_high_rows = audit_df[audit_df["safety_tier"] == "HIGH_MUCOSAL_RISK_CAUTION"]
+    mucosal_caut_rows = audit_df[audit_df["safety_tier"] == "CAUTION_MUCOSAL_OFFTARGET"]
     qc_status = "PASS" if n_passed >= 1 else "WARN"
     if n_passed == 0:
         warnings_list.append(
@@ -547,7 +655,7 @@ def main():
     metrics = {
         "step": "2.1b_vital_tissue_safety",
         "qc_status": qc_status,
-        "authenticity_note": "Deterministically computed by 07_vital_tissue_safety.py using official HPA+GTEx consensus TSVs. Do not manually edit.",
+        "authenticity_note": "Deterministically computed by 07_vital_tissue_safety.py using official HPA+GTEx consensus TSVs (Tier-1 vital + Tier-2 mucosal/endocrine). Do not manually edit.",
         "data_sources": {
             "vital_tissues": "Human Protein Atlas + GTEx Consensus (rna_tissue_consensus.tsv.zip)",
             "immune_cells": "Human Protein Atlas Blood/Immune-Cell Atlas (rna_immune_cell.tsv.zip)",
@@ -555,17 +663,43 @@ def main():
         "parameters": {
             "max_vital_ntpm_safe": args.max_vital_ntpm,
             "caution_vital_ntpm_unsafe": args.caution_vital_ntpm,
+            "mucosal_caution_ntpm": args.mucosal_caution_ntpm,
+            "mucosal_high_ntpm": args.mucosal_high_ntpm,
             "allow_caution": args.allow_caution,
             "exclude_high_immune": args.exclude_high_immune,
+            "exclude_high_mucosal": args.exclude_high_mucosal,
         },
         "counts": {
             "input_ectodomains": len(audit_df),
             "safe_targets_passed": n_passed,
+            "high_mucosal_risk_caution_count": int(len(mucosal_high_rows)),
+            "caution_mucosal_offtarget_count": int(len(mucosal_caut_rows)),
             "safe_with_high_immune_flag": int(
                 ((audit_df["status"] == "PASS") & (audit_df["immune_expression_flag"] == "HIGH_IMMUNE")).sum()
             ),
         },
         "safety_breakdown": safety_counts,
+        "tier2_mucosal_summary": {
+            "tier2_organs_monitored": TIER2_ORGANS,
+            "high_mucosal_risk_caution_targets": [
+                {
+                    "segment_id": str(r["segment_id"]),
+                    "gene": str(r["gene"]),
+                    "tier2_max_organ": str(r["tier2_max_organ"]),
+                    "tier2_max_ntpm": float(r["tier2_max_ntpm"]),
+                }
+                for _, r in mucosal_high_rows.iterrows()
+            ],
+            "caution_mucosal_offtarget_targets": [
+                {
+                    "segment_id": str(r["segment_id"]),
+                    "gene": str(r["gene"]),
+                    "tier2_max_organ": str(r["tier2_max_organ"]),
+                    "tier2_max_ntpm": float(r["tier2_max_ntpm"]),
+                }
+                for _, r in mucosal_caut_rows.iterrows()
+            ],
+        },
         "immune_breakdown": immune_counts,
         "outputs": {
             "vital_tissue_safety_csv": str(csv_path),
@@ -573,7 +707,7 @@ def main():
             "tables": [str(csv_path)],
             "figures": fig_list,
         },
-        "warnings": warnings_list,
+        "warnings": sorted(set(warnings_list)),
     }
 
     metrics_path = metrics_dir / "step2_1b_metrics.json"

@@ -150,6 +150,8 @@ def parse_uniprot_topology(entry: dict[str, Any], full_seq: str, min_ecto_len: i
         "topology_class": topo_class,
         "tm_count": tm_count,
         "segments": extracted_segments,
+        "uniprot_glyc_positions": uniprot_glyc_positions,
+        "excluded_positions": excluded_positions,
         "uniprot_glyc_in_ecto": uniprot_glyc_in_ecto,
         "tm_sp_overlap_aa": tm_sp_overlap_aa,
     }
@@ -165,8 +167,9 @@ def plot_ectodomain_overview(df: pd.DataFrame, out_path: Path) -> bool:
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.0, 4.8), dpi=300)
 
-    # Panel A: Topology Class Breakdown
-    topo_counts = df["topology_class"].value_counts()
+    # Panel A: Protein-level Topology Class Breakdown (deduplicate multi-segment parents)
+    prot_df = df.drop_duplicates(subset=["uniprot_id", "parent_gene"]) if "parent_gene" in df.columns else df
+    topo_counts = prot_df["topology_class"].value_counts()
     colors = ["#2563eb", "#7c3aed", "#059669", "#d97706", "#64748b", "#dc2626"]
     bars = ax1.barh(
         topo_counts.index[::-1],
@@ -181,16 +184,19 @@ def plot_ectodomain_overview(df: pd.DataFrame, out_path: Path) -> bool:
             bar.get_y() + bar.get_height() / 2.0,
             str(cnt), va="center", ha="left", fontsize=9.5, fontweight="bold",
         )
-    ax1.set_xlabel("Protein Count", fontsize=10, fontweight="bold")
+    ax1.set_xlabel("Parent Protein Count", fontsize=10, fontweight="bold")
     ax1.set_title("A. UniProtKB Membrane Topology Breakdown", fontsize=11, fontweight="bold", pad=10)
     ax1.set_xlim(0, max(topo_counts.values) * 1.2 + 1)
     ax1.spines["top"].set_visible(False)
     ax1.spines["right"].set_visible(False)
 
-    # Panel B: Passed Ectodomain Lengths & Glycosylation Shielding
+    # Panel B: Passed Ectodomain Segment Lengths & Glycosylation Shielding
     passed = df[df["status"] == "PASS"].sort_values("ectodomain_len", ascending=True).tail(25)
     if not passed.empty:
-        labels = [f"{r['gene'] or r['uniprot_id']}" for _, r in passed.iterrows()]
+        labels = [
+            f"{r.get('segment_id') or r['gene'] or r['uniprot_id']} ({r['ectodomain_coords']})"
+            for _, r in passed.iterrows()
+        ]
         bar_colors = ["#ef4444" if flag else "#10b981" for flag in passed["glyc_shield_flag"]]
         ax2.barh(labels, passed["ectodomain_len"], color=bar_colors, edgecolor="#0f172a", height=0.62)
         for i, (_, r) in enumerate(passed.iterrows()):
@@ -199,7 +205,7 @@ def plot_ectodomain_overview(df: pd.DataFrame, out_path: Path) -> bool:
                 i, f"{int(r['ectodomain_len'])} aa ({int(r['nglyc_motif_count'])} N-glyc)",
                 va="center", ha="left", fontsize=8,
             )
-        ax2.set_xlim(0, passed["ectodomain_len"].max() * 1.38 + 20)
+        ax2.set_xlim(0, passed["ectodomain_len"].max() * 1.42 + 20)
         from matplotlib.patches import Patch
         ax2.legend(
             handles=[
@@ -211,8 +217,8 @@ def plot_ectodomain_overview(df: pd.DataFrame, out_path: Path) -> bool:
     else:
         ax2.text(0.5, 0.5, "No passed ectodomains to display", ha="center", va="center", transform=ax2.transAxes)
 
-    ax2.set_xlabel("Extracted Ectodomain Length (aa)", fontsize=10, fontweight="bold")
-    ax2.set_title("B. Passed Extracellular Ectodomains", fontsize=11, fontweight="bold", pad=10)
+    ax2.set_xlabel("Extracted Ectodomain Segment Length (aa)", fontsize=10, fontweight="bold")
+    ax2.set_title("B. Independent Extracellular Segments (No Concatenation)", fontsize=11, fontweight="bold", pad=10)
     ax2.spines["top"].set_visible(False)
     ax2.spines["right"].set_visible(False)
 
@@ -269,6 +275,7 @@ def main():
     seen_seqs: set[str] = set()
     rows: list[dict[str, Any]] = []
     passed_fasta: list[tuple[str, str]] = []
+    input_proteins_count = 0
 
     for rec in input_records:
         raw_seq = rec["seq"].strip().upper().rstrip("*")
@@ -278,19 +285,33 @@ def main():
         if raw_seq in seen_seqs:
             continue
         seen_seqs.add(raw_seq)
+        input_proteins_count += 1
 
         non_std = sum(1 for aa in raw_seq if aa not in STANDARD_AA)
         non_std_frac = non_std / len(raw_seq) if raw_seq else 1.0
         qc_pass = len(raw_seq) >= 30 and non_std_frac <= 0.05
 
-        row: dict[str, Any] = {
-            "uniprot_id": uid or "CUSTOM",
+        hdr_parts = [p.strip() for p in header.split("|") if p.strip()]
+        fallback_gene = (
+            hdr_parts[1]
+            if (len(hdr_parts) >= 2 and hdr_parts[0] == uid and "=" not in hdr_parts[1])
+            else (hdr_parts[0].split()[0] if hdr_parts else "")
+        )
+
+        base_row: dict[str, Any] = {
+            "segment_id": f"{fallback_gene or uid or 'CUSTOM'}_EC0",
+            "parent_gene": fallback_gene or uid or "CUSTOM",
             "gene": "",
+            "uniprot_id": uid or "CUSTOM",
             "ensembl_gene_id": "",
             "full_len": len(raw_seq),
             "qc_pass": qc_pass,
             "topology_class": "Unknown",
             "tm_count": 0,
+            "segment_index": 0,
+            "segment_count": 0,
+            "segment_start": 0,
+            "segment_end": 0,
             "ectodomain_coords": "",
             "ectodomain_len": 0,
             "tm_sp_overlap_aa": 0,
@@ -303,71 +324,103 @@ def main():
         }
 
         if not qc_pass:
-            row["reason"] = f"Sequence QC fail (len={len(raw_seq)}, non_std={non_std_frac:.1%})"
-            rows.append(row)
+            base_row["reason"] = f"Sequence QC fail (len={len(raw_seq)}, non_std={non_std_frac:.1%})"
+            rows.append(base_row)
             continue
 
         entry = rec["entry"]
         if uid and entry is None:
             entry = fetch_uniprot_entry(uid)
 
+        uniprot_glyc_positions: list[int] = []
+        excluded_positions: set[int] = set()
         if entry:
             topo = parse_uniprot_topology(entry, raw_seq, args.min_ectodomain_len)
-            row["gene"] = topo["gene"]
-            row["ensembl_gene_id"] = topo["ensembl_gene_id"]
-            row["topology_class"] = topo["topology_class"]
-            row["tm_count"] = topo["tm_count"]
-            row["uniprot_nglyc_count"] = topo["uniprot_glyc_in_ecto"]
-            row["tm_sp_overlap_aa"] = topo["tm_sp_overlap_aa"]
-            segments = topo["segments"]
-            if row["tm_sp_overlap_aa"] > 0:
-                warnings_list.append(
-                    f"{row['gene'] or row['uniprot_id']}: Extracted ectodomain overlaps TM/Signal/Propeptide by {row['tm_sp_overlap_aa']} aa."
-                )
+            parent_gene = topo["gene"] or fallback_gene or uid or "CUSTOM"
+            base_row["gene"] = topo["gene"]
+            base_row["parent_gene"] = parent_gene
+            base_row["ensembl_gene_id"] = topo["ensembl_gene_id"]
+            base_row["topology_class"] = topo["topology_class"]
+            base_row["tm_count"] = topo["tm_count"]
+            segments = list(topo["segments"])
+            uniprot_glyc_positions = list(topo.get("uniprot_glyc_positions", []))
+            excluded_positions = set(topo.get("excluded_positions", set()))
         else:
-            row["topology_class"] = "topology_unverified"
+            parent_gene = fallback_gene or uid or "CUSTOM"
+            base_row["gene"] = fallback_gene
+            base_row["parent_gene"] = parent_gene
+            base_row["topology_class"] = "topology_unverified"
             warnings_list.append(f"{header[:40]}: UniProt topology unavailable.")
             segments = [(1, len(raw_seq), raw_seq)] if args.allow_unverified_topology else []
 
         if not segments:
-            row["reason"] = f"No verified exposed ectodomain >= {args.min_ectodomain_len} aa ({row['topology_class']})"
-            rows.append(row)
+            base_row["segment_id"] = f"{parent_gene}_EC0"
+            base_row["reason"] = f"No verified exposed ectodomain >= {args.min_ectodomain_len} aa ({base_row['topology_class']})"
+            rows.append(base_row)
             continue
 
-        segments.sort(key=lambda x: len(x[2]), reverse=True)
-        ecto_seq = "".join(seg[2] for seg in segments)
-        ecto_coords = ";".join(f"{s}-{e}" for s, e, _ in segments)
-        row["ectodomain_coords"] = ecto_coords
-        row["ectodomain_len"] = len(ecto_seq)
+        # BIO-S2-04: Never concatenate loops; sort by native UniProt start position and emit independently.
+        segments.sort(key=lambda x: x[0])
+        seg_total = len(segments)
+        if seg_total > 1:
+            warnings_list.append(
+                f"{parent_gene} ({base_row['uniprot_id']}): {seg_total} independent extracellular segments exported without concatenation."
+            )
 
-        nglyc_cnt = count_nglyc_motifs(ecto_seq)
-        nglyc_dens = round((nglyc_cnt / len(ecto_seq)) * 100.0, 2)
-        row["nglyc_motif_count"] = nglyc_cnt
-        row["nglyc_density_per_100aa"] = nglyc_dens
-        row["glyc_shield_flag"] = nglyc_dens > 5.0
-
-        reasons = []
-        if row["topology_class"] == "Secreted / SASP" and not args.include_secreted:
+        reasons: list[str] = []
+        if base_row["topology_class"] == "Secreted / SASP" and not args.include_secreted:
             reasons.append("Secreted/SASP excluded (use --include-secreted to include)")
-        if row["topology_class"] == "Intracellular / Non-TM":
+        if base_row["topology_class"] == "Intracellular / Non-TM":
             reasons.append("Intracellular / non-surface protein")
-        if row["topology_class"] == "topology_unverified" and not args.allow_unverified_topology:
+        if base_row["topology_class"] == "topology_unverified" and not args.allow_unverified_topology:
             reasons.append("UniProt topology unverified")
 
-        if not reasons:
-            row["status"] = "PASS"
-            row["reason"] = "Verified exposed ectodomain extracted"
-            fasta_hdr = (
-                f"{row['uniprot_id']}|{row['gene'] or 'NA'}|"
-                f"ensg={row['ensembl_gene_id'] or 'NA'}|ecto={ecto_coords}|len={len(ecto_seq)}"
-                f"|glyc_shield={row['glyc_shield_flag']}"
-            )
-            passed_fasta.append((fasta_hdr, ecto_seq))
-        else:
-            row["status"] = "FAIL"
-            row["reason"] = "; ".join(reasons)
+        for seg_idx, (s_pos, e_pos, seg_seq) in enumerate(segments, start=1):
+            seg_row = dict(base_row)
+            seg_id = f"{parent_gene}_EC{seg_idx}"
+            coords_str = f"{s_pos}-{e_pos}"
+            seg_overlap = len(set(range(s_pos, e_pos + 1)) & excluded_positions)
+            if seg_overlap > 0:
+                warnings_list.append(
+                    f"{seg_id} ({coords_str}): Extracted ectodomain overlaps TM/Signal/Propeptide by {seg_overlap} aa."
+                )
 
-        rows.append(row)
+            nglyc_cnt = count_nglyc_motifs(seg_seq)
+            nglyc_dens = round((nglyc_cnt / len(seg_seq)) * 100.0, 2) if seg_seq else 0.0
+            uniprot_ng = sum(1 for pos in uniprot_glyc_positions if s_pos <= pos <= e_pos)
+
+            seg_row.update(
+                {
+                    "segment_id": seg_id,
+                    "parent_gene": parent_gene,
+                    "segment_index": seg_idx,
+                    "segment_count": seg_total,
+                    "segment_start": s_pos,
+                    "segment_end": e_pos,
+                    "ectodomain_coords": coords_str,
+                    "ectodomain_len": len(seg_seq),
+                    "tm_sp_overlap_aa": seg_overlap,
+                    "nglyc_motif_count": nglyc_cnt,
+                    "uniprot_nglyc_count": uniprot_ng,
+                    "nglyc_density_per_100aa": nglyc_dens,
+                    "glyc_shield_flag": nglyc_dens > 5.0,
+                }
+            )
+
+            if not reasons:
+                seg_row["status"] = "PASS"
+                seg_row["reason"] = f"Verified independent extracellular segment {seg_idx}/{seg_total} ({coords_str})"
+                fasta_hdr = (
+                    f"{seg_id}|{seg_row['uniprot_id']}|parent_gene={parent_gene}|"
+                    f"ensg={seg_row['ensembl_gene_id'] or 'NA'}|ecto={coords_str}|"
+                    f"len={len(seg_seq)}|glyc_shield={seg_row['glyc_shield_flag']}"
+                )
+                passed_fasta.append((fasta_hdr, seg_seq))
+            else:
+                seg_row["status"] = "FAIL"
+                seg_row["reason"] = "; ".join(reasons)
+
+            rows.append(seg_row)
 
     df = pd.DataFrame(rows)
     csv_path = tables_dir / "step2_1a_ectodomains.csv"
@@ -402,40 +455,60 @@ def main():
         json.dump(captions, f, indent=2)
 
     n_passed = len(passed_fasta)
+    passed_parents = (
+        int(df.loc[df["status"] == "PASS", "parent_gene"].nunique())
+        if not df.empty and "parent_gene" in df.columns
+        else n_passed
+    )
+    multi_seg_parents = (
+        int(df.loc[df["segment_count"] > 1, "parent_gene"].nunique())
+        if not df.empty and "segment_count" in df.columns
+        else 0
+    )
+    prot_df = df.drop_duplicates(subset=["uniprot_id", "parent_gene"]) if not df.empty else df
+    qc_pass_prots = int(prot_df["qc_pass"].sum()) if not prot_df.empty else 0
+
     qc_status = "PASS" if n_passed >= 1 else "WARN"
     if n_passed == 0:
-        warnings_list.append("0 ectodomains passed Step 2.1a. Check input FASTA or flags.")
+        warnings_list.append("0 ectodomain segments passed Step 2.1a. Check input FASTA or flags.")
 
     metrics = {
         "step": "2.1a_ectodomain_extraction",
         "qc_status": qc_status,
-        "authenticity_note": "Deterministically computed by 06_ectodomain_extraction.py. Do not manually edit.",
+        "authenticity_note": "Deterministically computed by 06_ectodomain_extraction.py. Multi-pass loops are exported independently without concatenation.",
         "parameters": {
             "min_ectodomain_len": args.min_ectodomain_len,
             "include_secreted": args.include_secreted,
             "allow_unverified_topology": args.allow_unverified_topology,
+            "concatenate_multipass_loops": False,
         },
         "counts": {
-            "input_unique_proteins": len(df),
-            "qc_passed": int(df["qc_pass"].sum()) if not df.empty else 0,
+            "input_unique_proteins": input_proteins_count,
+            "qc_passed": qc_pass_prots,
+            "passed_parent_proteins": passed_parents,
+            "multi_segment_parents_count": multi_seg_parents,
+            "ectodomain_segments_extracted": n_passed,
             "ectodomains_extracted": n_passed,
             "tm_sp_overlap_count": int((df["tm_sp_overlap_aa"] > 0).sum()) if not df.empty else 0,
         },
-        "topology_breakdown": df["topology_class"].value_counts().to_dict() if not df.empty else {},
+        "topology_breakdown": prot_df["topology_class"].value_counts().to_dict() if not prot_df.empty else {},
         "outputs": {
             "ectodomains_csv": str(csv_path),
             "ectodomains_fasta": str(fasta_out),
             "tables": [str(csv_path)],
             "figures": fig_list,
         },
-        "warnings": warnings_list,
+        "warnings": sorted(set(warnings_list)),
     }
 
     metrics_path = metrics_dir / "step2_1a_metrics.json"
     with open(metrics_path, "w", encoding="utf-8") as f:
         json.dump(metrics, f, indent=2)
 
-    print(f"[Step 2.1a] COMPLETE ({qc_status}): {n_passed}/{len(df)} ectodomains extracted.")
+    print(
+        f"[Step 2.1a] COMPLETE ({qc_status}): {n_passed} independent segments "
+        f"from {passed_parents}/{input_proteins_count} proteins."
+    )
     print(f"  - Table:   {csv_path}")
     print(f"  - FASTA:   {fasta_out}")
     print(f"  - Metrics: {metrics_path}")

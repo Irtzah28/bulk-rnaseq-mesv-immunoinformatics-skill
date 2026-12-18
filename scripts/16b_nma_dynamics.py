@@ -22,6 +22,7 @@ import argparse
 import csv
 import json
 import math
+import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -90,6 +91,17 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "--imods-dir",
         default=None,
         help="Optional directory containing external iMODS output files to ingest.",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=["complex", "monomer"],
+        default="complex",
+        help="NMA analysis mode: 'complex' (docked receptor+vaccine) or 'monomer' (vaccine only) (default: complex).",
+    )
+    parser.add_argument(
+        "--allow-conditional-fold",
+        action="store_true",
+        help="Allow NMA on CONDITIONAL_REFINABLE folds when borderline metrics are present.",
     )
     parser.add_argument(
         "--export-openmm-colab",
@@ -546,6 +558,7 @@ def generate_nma_6panel_figure(
     construct_id: str,
     receptor_label: str,
     cutoff: float,
+    nma_mode: str = "complex",
 ) -> None:
     """Render the 300 DPI 6-panel iMODS-style NMA stability figure (PNG + SVG)."""
     if plt is None:
@@ -569,9 +582,10 @@ def generate_nma_6panel_figure(
     chain_line_colors = {"A": "#2563EB", "C": "#0D9488", "B": "#9333EA"}
 
     fig, axes = plt.subplots(2, 3, figsize=(18.5, 11.2), constrained_layout=True)
+    target_title = f"{receptor_label} + {construct_id}" if nma_mode == "complex" else f"{construct_id} (Monomer)"
     fig.suptitle(
-        f"Step 2.6b Normal Mode Analysis (ANM Elastic Network, cutoff={cutoff:.1f} Å) — "
-        f"{receptor_label} + {construct_id} (N={n_res} CA)",
+        f"Step 2.6b Normal Mode Analysis [{nma_mode.upper()}] (ANM Elastic Network, cutoff={cutoff:.1f} A) - "
+        f"{target_title} (N={n_res} CA)",
         fontsize=14,
         fontweight="bold",
         color="#0F172A",
@@ -774,7 +788,7 @@ def generate_nma_6panel_figure(
             alpha=0.85,
             edgecolors="none",
             rasterized=True,
-            label=f"Rec–Vac Springs ({len(inter_p)})",
+            label=f"Rec-Vac Springs ({len(inter_p)})",
         )
         ax_f.scatter(
             inter_p[:, 1],
@@ -1017,9 +1031,59 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     t0 = time.perf_counter()
     args = parse_args(argv)
     run_dir = Path(args.run_dir)
+    nma_mode = args.mode
     ctx = load_step26_context(run_dir)
 
-    complex_path = Path(args.complex_pdb) if args.complex_pdb else run_dir / "structures" / "step2_6_docked_complex.pdb"
+    # Programmatic Step 2.5 fold hard gate (applies to both complex and monomer modes)
+    step25_metrics_path = run_dir / "metrics" / "step2_5_metrics.json"
+    fold_warnings: List[str] = []
+    if step25_metrics_path.exists():
+        m25 = json.loads(step25_metrics_path.read_text(encoding="utf-8"))
+        fold_status = m25.get("fold_status")
+        r_stats = m25.get("ramachandran_stats") or {}
+        mean_plddt = r_stats.get("mean_plddt")
+        ptm_val = m25.get("ptm")
+        dis_frac = m25.get("disordered_fraction")
+
+        if fold_status == "FAIL_LOW_CONFIDENCE_FOLD":
+            print(
+                f"[Step 2.6b] HARD GATE BLOCK ({nma_mode} mode): fold_status='FAIL_LOW_CONFIDENCE_FOLD' in "
+                f"{step25_metrics_path}. Both complex and monomer NMA are blocked.",
+                file=sys.stderr,
+                flush=True,
+            )
+            return 2
+
+        borderline_fail = (
+            (mean_plddt is not None and float(mean_plddt) < 60.0)
+            or (ptm_val is not None and float(ptm_val) < 0.40)
+            or (dis_frac is not None and float(dis_frac) > 0.50)
+        )
+        if borderline_fail and not (fold_status == "CONDITIONAL_REFINABLE" and args.allow_conditional_fold):
+            print(
+                f"[Step 2.6b] FOLD GATE BLOCK ({nma_mode} mode): Step 2.5 fold metrics below NMA threshold "
+                f"(fold_status={fold_status}, mean_plddt={mean_plddt}, ptm={ptm_val}, disordered_fraction={dis_frac}).",
+                file=sys.stderr,
+                flush=True,
+            )
+            return 2
+
+        if fold_status == "CONDITIONAL_REFINABLE":
+            fold_warnings.append(
+                f"CONDITIONAL_FOLD_WARNING: Running {nma_mode} NMA on fold_status=CONDITIONAL_REFINABLE."
+            )
+
+    if args.complex_pdb:
+        complex_path = Path(args.complex_pdb)
+    elif nma_mode == "monomer":
+        refined = run_dir / "structures" / "step2_5b_refined_vaccine.pdb"
+        final_vac = run_dir / "structures" / "step2_5_final_vaccine.pdb"
+        complex_path = refined if refined.exists() else final_vac
+        ctx["receptor_chains"] = set()
+        ctx["vaccine_chains"] = {"A"}
+    else:
+        complex_path = run_dir / "structures" / "step2_6_docked_complex.pdb"
+
     residues, chain_spans = extract_ca_residues(complex_path, ctx["receptor_chains"], ctx["vaccine_chains"])
     bfactor_source = enrich_receptor_pdb_bfactors(run_dir, residues)
     coords = np.vstack([r["coord"] for r in residues])
@@ -1029,7 +1093,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     imods_ingested = ingest_imods_directory(args.imods_dir)
 
     summary = nma["summary"]
-    warnings_list: List[str] = []
+    warnings_list: List[str] = list(fold_warnings)
     if n_components > 1:
         warnings_list.append(
             f"ANM elastic network split into {n_components} connected components at cutoff {args.cutoff:.1f} A."
@@ -1067,6 +1131,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         res_rows.append(
             {
                 "complex_ca_index": idx,
+                "nma_mode": nma_mode,
                 "chain_id": r["chain_id"],
                 "role": r["role"],
                 "residue_name": r["resname"],
@@ -1087,7 +1152,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             {
                 "construct_id": ctx["construct_id"],
                 "adjuvant_name": ctx["adjuvant_name"],
-                "receptor": ctx["receptor"],
+                "receptor": ctx["receptor"] if nma_mode == "complex" else "Monomer (No Receptor)",
+                "nma_mode": nma_mode,
                 "analysis_mode": mode_str,
                 "cutoff_angstrom": float(args.cutoff),
                 **summary,
@@ -1105,6 +1171,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ctx["construct_id"],
         ctx["receptor"],
         float(args.cutoff),
+        nma_mode=nma_mode,
     )
 
     if args.export_openmm_colab:
@@ -1170,14 +1237,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     metrics_payload: Dict[str, Any] = {
         "step": "2.6b_nma_dynamics",
-        "step_name": f"{ctx['receptor']}–Vaccine Normal Mode Analysis & Dynamics Stability",
+        "step_name": f"{ctx['receptor']}-Vaccine Normal Mode Analysis & Dynamics Stability ({nma_mode} mode)",
         "status": "PASS",
         "qc_status": qc_status,
+        "nma_mode": nma_mode,
         "construct_id": ctx["construct_id"],
         "adjuvant_name": ctx["adjuvant_name"],
-        "receptor": ctx["receptor"],
+        "receptor": ctx["receptor"] if nma_mode == "complex" else "Monomer (No Receptor)",
         "input_complex_pdb": str(complex_path),
         "parameters": {
+            "nma_mode": nma_mode,
             "analysis_mode": mode_str,
             "anm_cutoff_angstrom": float(args.cutoff),
             "n_modes_requested": int(args.n_modes),
@@ -1219,11 +1288,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         else "- OpenMM Colab notebook export disabled (`--no-export-openmm-colab`)."
     )
 
-    md_text = f"""# Step 2.6b: {ctx['receptor']}–Vaccine Normal Mode Analysis & Dynamics Stability
+    md_text = f"""# Step 2.6b: {ctx['receptor']}-Vaccine Normal Mode Analysis & Dynamics Stability ({nma_mode} mode)
 
 ## 1. Scientific Rationale & Method
 
-- **Model & Complex:** Pure-Python Anisotropic Network Model (ANM) Normal Mode Analysis executed on the `{nma['n_residues']}`-CA docked complex (`{complex_path.name}`) representing **{ctx['receptor']}** + **{ctx['construct_id']}** (`{ctx['adjuvant_name']}`) at a `CA–CA` elastic-network cutoff of `{args.cutoff:.1f} Å`.
+- **NMA Mode:** `{nma_mode}` (`--mode {nma_mode}`).
+- **Model & Complex:** Pure-Python Anisotropic Network Model (ANM) Normal Mode Analysis executed on the `{nma['n_residues']}`-CA structure (`{complex_path.name}`) representing **{ctx['receptor'] if nma_mode == 'complex' else 'Monomer'}** + **{ctx['construct_id']}** (`{ctx['adjuvant_name']}`) at a `CA-CA` elastic-network cutoff of `{args.cutoff:.1f} A`.
 - **Mode Extraction:** Exact symmetric `3N × 3N` (`{3 * nma['n_residues']} × {3 * nma['n_residues']}`) Hessian eigendecomposition via `scipy.linalg.eigh`, removing rigid-body zero modes (`λ <= 1e-6`) and evaluating the lowest **`{nma['k_modes']}`** non-trivial collective vibrational modes in `{elapsed_sec:.2f} s` without GPU hardware.
 - **Metrics Computed:** Per-residue deformability, crystallographic-calibrated NMA B-factors and RMSF, eigenvalue stiffness spectrum, individual/cumulative mode variance, Dynamic Cross-Correlation Matrix (`DCCM`), and ENM spring contact topology.
 

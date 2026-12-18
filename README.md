@@ -128,6 +128,7 @@ Instead of letting an LLM improvise fragile one-off analysis scripts, this repos
 | **2.8** | `18_insilico_cloning.py` | Sequence-level `pET-28a(+)` (`NcoI` / `XhoI`) in-silico cloning with ORF & promoter-strand verification, SnapGene `.gb` export, PCR primer design, circular plasmid map, and virtual 1% agarose digest gel. |
 | **2.9** | `19_immune_simulation.py` | Two-phase interactive C-ImmSim immune simulation (`--prepare-simulation` with hyper-permissive HLA allele guard -> deterministic PDF curve digitization of Peak & Day-350 `Ag`, `IgM`, `IgG1`, `IgG2`, `BMem`, `TH1`, `TH2`, `IFN-g`, `IL-2`, and `Th1/Th2` ratio). |
 | **Ext** | `fetch_external_screening.py` | Batch HTTP verifier querying **AllerCatPro 2.0** and **IEDB Next-Gen Class-I Immunogenicity** for Steps `2.1c`, `2.2c`, and `2.4` external score CSVs. |
+| **Gate** | `stage2_gate_renderer.py` | Deterministic Stage 2 gate Markdown renderer with strict arithmetic consistency assertions across `step2_1c`–`step2_9`. |
 | **UI 2** | `stage2_report_builder.py` | Compiles Stage 2 into self-contained `reports/stage2_mesv_report.html` (Tab 0 Overview, Global Warnings Rollup, Verified Literature Citations, embedded `3Dmol.js` viewers on Tabs `2.5` & `2.6`, sortable/downloadable tables, lightbox, print-to-PDF). |
 
 ---
@@ -195,6 +196,7 @@ results/<run_name>/
 │   ├── literature_grounding.py            # Live NCBI E-utilities & Europe PMC PMID grounding
 │   ├── fetch_external_screening.py        # Batch AllerCatPro 2.0 & IEDB Class-I immunogenicity fetcher
 │   ├── report_builder.py                  # Stage 1 offline interactive dashboard (pipeline_report.html)
+│   ├── stage2_gate_renderer.py            # Deterministic Stage 2 gate Markdown & arithmetic auditor
 │   ├── stage2_report_builder.py           # Stage 2 offline interactive dashboard (stage2_mesv_report.html)
 │   ├── 00_fetch_geo.py                    # Step 0.0: Multi-species NCBI GEO fetcher + pairing detection
 │   ├── 01_ingest_clean.py                 # Step 1.1: Ingestion, edgeR::filterByExpr & cleaning

@@ -34,6 +34,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from Bio.Seq import Seq
 import numpy as np
 
 try:
@@ -539,7 +540,7 @@ def generate_plasmid_map_figure(
         if is_insert:
             lbl = f"{f['name']}\n({span_bp} bp, {strand_sym} strand)"
         elif f["name"] in {"RBS", "6xHis-tag (C-term)"}:
-            lbl = f"{f['name']} ({s}–{e}, {strand_sym})"
+            lbl = f"{f['name']} ({s}-{e}, {strand_sym})"
         else:
             lbl = f"{f['name']} ({strand_sym})"
         label_candidates.append((mid_deg, lbl, col, is_insert))
@@ -600,7 +601,7 @@ def generate_plasmid_map_figure(
                 ha=ha,
                 va="center",
                 fontsize=8.8 if is_ins else 7.9,
-                fontweight="bold" if is_ins else "semibold",
+                fontweight="bold",
                 color=col if is_ins else "#0f172a",
                 bbox=dict(
                     boxstyle="round,pad=0.24",
@@ -620,11 +621,11 @@ def generate_plasmid_map_figure(
     ax.text(0, 0.14, plasmid_name, fontsize=13.5, fontweight="bold", color="#0f172a", ha="center", va="center")
     ax.text(0, -0.02, f"{total_bp:,} bp", fontsize=12.5, fontweight="bold", color="#dc2626", ha="center", va="center")
     ax.text(0, -0.15, f"Vector: {vector_name} | Insert: {cid} ({adj_name})", fontsize=8.6, color="#475569", ha="center", va="center")
-    ax.text(0, -0.25, f"Cloning Sites: 5' {enz_5p} ({pos_5p}) — 3' {enz_3p} ({pos_3p})", fontsize=8.4, color="#64748b", ha="center", va="center")
+    ax.text(0, -0.25, f"Cloning Sites: 5' {enz_5p} ({pos_5p}) - 3' {enz_3p} ({pos_3p})", fontsize=8.4, color="#64748b", ha="center", va="center")
 
     ax.set_xlim(-2.05, 2.15)
     ax.set_ylim(-1.68, 1.68)
-    ax.set_title(f"In-Silico Recombinant Plasmid Map: {vector_name}–{cid}", fontsize=13.5, fontweight="bold", pad=12)
+    ax.set_title(f"In-Silico Recombinant Plasmid Map: {vector_name}-{cid}", fontsize=13.5, fontweight="bold", pad=12)
 
     plt.tight_layout()
     png_path.parent.mkdir(parents=True, exist_ok=True)
@@ -774,11 +775,26 @@ def main() -> int:
     warnings: List[str] = []
     enz_3p = args.enzyme_3p
     ncoi_site = RESTRICTION_ENZYMES["NcoI"]
+    res2_aa = str(Seq(cds_dna[3:6]).translate()) if len(cds_dna) >= 6 else ""
+    ncoi_res2_ok = (res2_aa in {"V", "A", "D", "E", "G"}) and cds_dna.startswith("ATGG")
     ncoi_compatible = (
-        cds_dna.startswith("ATGG")
+        ncoi_res2_ok
         and (ncoi_site not in cds_dna)
         and (raw_vec_dna is None or len(re.findall(ncoi_site, raw_vec_dna)) == 1)
     )
+    if not ncoi_res2_ok:
+        warnings.append(
+            f"NCOI_RESIDUE2_MUTATION_WARN: Construct residue-2 after initiator Met is '{res2_aa or 'N/A'}' "
+            f"(codon '{cds_dna[3:6]}'), not in {{V, A, D, E, G}} required for in-frame NcoI (CCATGG) cloning. "
+            "Use NdeI (CATATG) or BamHI (GGATCC) as 5' cloning enzyme alternative."
+        )
+
+    ncoi_residue2_check = {
+        "residue2_aa": res2_aa,
+        "residue2_codon": cds_dna[3:6] if len(cds_dna) >= 6 else "",
+        "ncoi_compatible_residue2": ncoi_res2_ok,
+        "recommended_alternatives": [] if ncoi_res2_ok else ["NdeI (CATATG)", "BamHI (GGATCC)"],
+    }
 
     if args.enzyme_5p is None:
         if step2_7_includes_his and ncoi_compatible:
@@ -1040,6 +1056,7 @@ def main() -> int:
             "cloning_mode": cloning_mode,
         },
         "cloning_stats": summary_dict,
+        "ncoi_residue2_check": ncoi_residue2_check,
         "warnings": warnings,
         "outputs": {
             "tables": [str(summary_csv), str(features_csv), str(primers_csv)],
@@ -1091,6 +1108,7 @@ def main() -> int:
 - **Recombinant Construct & Host:** **`{plasmid_name}`** (**`{total_bp:,} bp`**) cloned for expression in `{profile['host']}` under the `{profile['promoter']}` with `{profile['antibiotic']}` selection.
 - **Vector Selection Rationale:** {profile['rationale']}
 - **Cloning & Tag Synchronization:** `{cloning_mode}` (`includes_6xHis_tag` from Step 2.7 = `{step2_7_includes_his}`). Using 5' `{enz_5p}` (`{site_5p}`) and 3' `{enz_3p}` (`{site_3p}`) removes upstream vector N-terminal tag/thrombin leaders when `NcoI` is used so a single C-terminal 6xHis-tag is expressed cleanly.
+- **NcoI (CCATGG) Residue-2 Check:** Residue-2 = `{res2_aa or 'N/A'}` (`ncoi_compatible_residue2 = {ncoi_res2_ok}`){"; recommended alternatives: NdeI (CATATG) or BamHI (GGATCC)" if not ncoi_res2_ok else ""}.
 - **Coordinate Verification:** Exact 5'/3' enzyme site coordinates and insert strand orientation are scanned directly from the ligated plasmid sequence, and `excised_mcs_bp` (`{excised_mcs_bp} bp`) represents the exact net replaced MCS length (`{vec_bp} - {excised_mcs_bp} + {len(cds_dna)} = {total_bp} bp`).
 
 ## 2. Key Deterministic Findings

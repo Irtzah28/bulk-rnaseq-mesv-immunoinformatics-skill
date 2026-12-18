@@ -36,7 +36,10 @@ import csv
 import json
 import math
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -503,11 +506,11 @@ def generate_final_construct_map_figure(
         start = min(int(b["start_aa"]) for b in matching)
         end = max(int(b["end_aa"]) for b in matching)
         if component_type == "Adjuvant":
-            text = f"{adjuvant_name} ({start}–{end})"
+            text = f"{adjuvant_name} ({start}-{end})"
         elif component_type == "PADRE":
-            text = f"PADRE ({start}–{end})"
+            text = f"PADRE ({start}-{end})"
         else:
-            text = f"{label} Block: {len(matching)} epitopes ({start}–{end})"
+            text = f"{label} Block: {len(matching)} epitopes ({start}-{end})"
         regions.append(
             {
                 "start": start,
@@ -1411,7 +1414,7 @@ def generate_structure_validation_figure(
                 textcoords="data",
                 fontsize=6.8,
                 color="#991b1b",
-                fontweight="semibold",
+                fontweight="bold",
                 zorder=5,
                 arrowprops=dict(
                     arrowstyle="-",
@@ -1457,8 +1460,8 @@ def generate_structure_validation_figure(
     plddts = [float(r["plddt"]) for r in residue_rows]
 
     ax1.axhspan(90, 100, color="#1d4ed8", alpha=0.10, label="Very High (>90)")
-    ax1.axhspan(70, 90, color="#0ea5e9", alpha=0.10, label="Confident (70–90)")
-    ax1.axhspan(50, 70, color="#facc15", alpha=0.12, label="Low (50–70)")
+    ax1.axhspan(70, 90, color="#0ea5e9", alpha=0.10, label="Confident (70-90)")
+    ax1.axhspan(50, 70, color="#facc15", alpha=0.12, label="Low (50-70)")
     ax1.axhspan(0, 50, color="#f97316", alpha=0.12, label="Very Low (<50)")
 
     ax1.plot(res_nums, plddts, color="#0f766e", linewidth=1.35, zorder=3)
@@ -1467,8 +1470,8 @@ def generate_structure_validation_figure(
     ax1.set_xlim(min(res_nums), max(res_nums))
     ax1.set_ylim(0, 103)
     ax1.set_xlabel("Residue Position (N-terminus -> C-terminus)")
-    ax1.set_ylabel("pLDDT Confidence Score (0–100)")
-    ax1.set_title(f"B. 3D Model Confidence Profile ({cid} — {adj_name})")
+    ax1.set_ylabel("pLDDT Confidence Score (0-100)")
+    ax1.set_title(f"B. 3D Model Confidence Profile ({cid} - {adj_name})")
     ax1.legend(frameon=True, facecolor="white", edgecolor="#e2e8f0", fontsize=7.8, loc="lower right", ncol=2)
     ax1.grid(True, linestyle="--", alpha=0.35)
 
@@ -1476,6 +1479,163 @@ def generate_structure_validation_figure(
     fig_path.parent.mkdir(parents=True, exist_ok=True)
     plt.savefig(fig_path, dpi=300, bbox_inches="tight")
     plt.close(fig)
+
+
+def classify_4tier_fold_status(
+    mean_plddt: float,
+    ptm: Optional[float],
+    disordered_fraction: float,
+    ramachandran_favored: float,
+    ca_clashes: int,
+) -> Tuple[str, str]:
+    """
+    Exhaustive 4-tier fold_status classification (zero dead zone):
+      1. FAIL_LOW_CONFIDENCE_FOLD
+      2. PASS
+      3. CONDITIONAL_REFINABLE
+      4. WARN_FLEXIBLE_CHIMERA
+    """
+    if mean_plddt < 50.0 or (ptm is not None and ptm < 0.35) or disordered_fraction > 0.55:
+        return (
+            "FAIL_LOW_CONFIDENCE_FOLD",
+            "Do NOT run GalaxyRefine. Shorten construct (<= 400 aa), use merged_consensus, "
+            "or redesign linkers/adjuvant. Docking and both NMA modes are hard-blocked.",
+        )
+    if (
+        mean_plddt >= 70.0
+        and (ptm is None or ptm >= 0.50)
+        and disordered_fraction <= 0.40
+        and ramachandran_favored >= 90.0
+        and ca_clashes == 0
+    ):
+        return (
+            "PASS",
+            "High-confidence fold meeting all Ramachandran, pLDDT, pTM, and clash criteria; "
+            "cleared for downstream docking and NMA.",
+        )
+    if mean_plddt >= 60.0 and (ptm is None or ptm >= 0.40) and disordered_fraction <= 0.50:
+        return (
+            "CONDITIONAL_REFINABLE",
+            "CONDITIONAL_FOLD_WARNING: Permits local refinement (GalaxyRefine) and downstream "
+            "docking/NMA with explicit confidence caveat.",
+        )
+    return (
+        "WARN_FLEXIBLE_CHIMERA",
+        "Flexible chimera; recommend compaction / merged_consensus. Docking is blocked by default "
+        "unless --force-dock-flexible is passed.",
+    )
+
+
+def infer_structure_source(
+    explicit_source: Optional[str],
+    used_esmfold: bool,
+    structure_input: Path,
+    af3_confidences: Optional[Dict[str, Any]],
+) -> str:
+    if explicit_source:
+        return explicit_source
+    if used_esmfold:
+        return "esmfold"
+    name_low = structure_input.name.lower()
+    if af3_confidences is not None or "af3" in name_low or "alphafold3" in name_low or name_low.startswith("fold_"):
+        return "alphafold3_server"
+    if "colabfold" in name_low:
+        return "colabfold"
+    if "boltz" in name_low:
+        return "boltz1"
+    if "chai" in name_low:
+        return "chai1"
+    if "esmfold" in name_low:
+        return "esmfold"
+    return "other_open"
+
+
+def generate_3d_preview_figure(
+    pdb_path: Path,
+    out_png: Path,
+    cid: str,
+    adj_name: str,
+    residue_rows: Sequence[Dict[str, Any]],
+    fold_status: str,
+) -> str:
+    """
+    Auto-generate figures/step2_5_structure_3d_preview.png via headless PyMOL if available,
+    falling back cleanly to a 3D Matplotlib C-alpha trace colored by pLDDT.
+    """
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    pymol_exe = shutil.which("pymol")
+    if pymol_exe:
+        try:
+            with tempfile.TemporaryDirectory(prefix="pymol_preview_") as tmpdir:
+                pml_path = Path(tmpdir) / "render.pml"
+                pml_script = (
+                    f"load {pdb_path.as_posix()}, vaccine\n"
+                    "bg_color white\n"
+                    "hide everything\n"
+                    "show cartoon, vaccine\n"
+                    "spectrum b, orange_yellow_cyan_blue, vaccine, minimum=50, maximum=90\n"
+                    "orient vaccine\n"
+                    "zoom vaccine, 4\n"
+                    "set ray_shadows, 0\n"
+                    f"png {out_png.as_posix()}, width=1400, height=1050, dpi=200, ray=1\n"
+                    "quit\n"
+                )
+                pml_path.write_text(pml_script, encoding="utf-8")
+                proc = subprocess.run(
+                    [pymol_exe, "-cq", str(pml_path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=90,
+                )
+                if proc.returncode == 0 and out_png.exists() and out_png.stat().st_size > 1000:
+                    return "headless_pymol"
+        except Exception:
+            pass
+
+    if plt is None:
+        return "skipped_no_matplotlib"
+
+    ca_coords: List[Tuple[float, float, float, float]] = []
+    plddt_by_res = {int(r["residue_number"]): float(r["plddt"]) for r in residue_rows}
+    for line in pdb_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if line.startswith("ATOM  ") and line[12:16].strip() == "CA":
+            try:
+                resnum = int(line[22:26].strip())
+                x = float(line[30:38])
+                y = float(line[38:46])
+                z = float(line[46:54])
+                bfac = plddt_by_res.get(resnum, float(line[60:66]))
+                ca_coords.append((x, y, z, bfac))
+            except ValueError:
+                continue
+
+    if not ca_coords:
+        return "skipped_no_ca"
+
+    xs = np.array([c[0] for c in ca_coords], dtype=float)
+    ys = np.array([c[1] for c in ca_coords], dtype=float)
+    zs = np.array([c[2] for c in ca_coords], dtype=float)
+    cs = np.array([c[3] for c in ca_coords], dtype=float)
+
+    fig = plt.figure(figsize=(8.6, 6.8), dpi=200)
+    ax = fig.add_subplot(111, projection="3d")
+    ax.plot(xs, ys, zs, color="#94a3b8", linewidth=1.2, alpha=0.65, zorder=1)
+    sc = ax.scatter(xs, ys, zs, c=cs, cmap="viridis", vmin=40.0, vmax=95.0, s=22, alpha=0.92, zorder=2)
+    cbar = fig.colorbar(sc, ax=ax, shrink=0.72, pad=0.08)
+    cbar.set_label("pLDDT Confidence (0-100)", fontsize=9, fontweight="bold")
+    ax.set_xlabel("X (A)", fontsize=8.5, fontweight="bold")
+    ax.set_ylabel("Y (A)", fontsize=8.5, fontweight="bold")
+    ax.set_zlabel("Z (A)", fontsize=8.5, fontweight="bold")
+    ax.set_title(
+        f"Step 2.5 3D C-alpha Trace Preview: {cid} ({adj_name}) [{fold_status}]",
+        fontsize=10.5,
+        fontweight="bold",
+        pad=10,
+    )
+    plt.tight_layout()
+    plt.savefig(out_png, dpi=200, bbox_inches="tight")
+    plt.close(fig)
+    return "matplotlib_ca_trace_fallback"
 
 
 def write_csv(path: Path, rows: Sequence[Dict[str, Any]]) -> None:
@@ -1634,6 +1794,12 @@ def parse_args() -> argparse.Namespace:
         help="Option 2: Predict 3D structure automatically via zero-key Meta ESMFold API (only for <= 400 aa).",
     )
     parser.add_argument(
+        "--structure-source",
+        choices=["esmfold", "colabfold", "boltz1", "chai1", "alphafold3_server", "other_open"],
+        default=None,
+        help="Structure predictor source for license provenance (default: auto-inferred, esmfold when --use-esmfold).",
+    )
+    parser.add_argument(
         "--min-favoured-pct",
         type=float,
         default=85.0,
@@ -1716,12 +1882,47 @@ def main() -> int:
     discont_csv = tables_dir / "step2_5_discontinuous_bcell.csv"
     disulfide_csv = tables_dir / "step2_5_disulfide_candidates.csv"
     fig_path = figs_dir / "step2_5_structure_validation.png"
+    preview_fig_path = figs_dir / "step2_5_structure_3d_preview.png"
     construct_map_png = figs_dir / "step2_5_final_construct_map.png"
     construct_map_svg = figs_dir / "step2_5_final_construct_map.svg"
     metrics_path = metrics_dir / "step2_5_metrics.json"
     summary_md_path = metrics_dir / "step2_5_summary.md"
     components = load_construct_architecture_blocks(run_dir, cid, adj_name, seq)
     construct_evaluation = load_step2_4_construct_metrics(tables_dir, cid)
+
+    ptm_val: Optional[float] = None
+    if af3_confidences and af3_confidences.get("ptm") is not None:
+        ptm_val = float(af3_confidences["ptm"])
+    if af3_confidences and af3_confidences.get("fraction_disordered") is not None:
+        disordered_fraction = round(float(af3_confidences["fraction_disordered"]), 4)
+    else:
+        disordered_fraction = round(
+            sum(1 for r in residue_rows if float(r["plddt"]) < 50.0) / max(1, len(residue_rows)),
+            4,
+        )
+
+    fold_status, fold_recommendation = classify_4tier_fold_status(
+        mean_plddt=float(stats["mean_plddt"]),
+        ptm=ptm_val,
+        disordered_fraction=disordered_fraction,
+        ramachandran_favored=float(stats["most_favoured_pct"]),
+        ca_clashes=int(stats["ca_steric_clashes"]),
+    )
+    resolved_structure_source = infer_structure_source(
+        explicit_source=args.structure_source,
+        used_esmfold=bool(args.use_esmfold and not args.structure_file),
+        structure_input=structure_input,
+        af3_confidences=af3_confidences,
+    )
+    docking_permitted = resolved_structure_source != "alphafold3_server"
+    preview_renderer = generate_3d_preview_figure(
+        pdb_path=final_pdb_path,
+        out_png=preview_fig_path,
+        cid=cid,
+        adj_name=adj_name,
+        residue_rows=residue_rows,
+        fold_status=fold_status,
+    )
 
     write_csv(residues_csv, residue_rows)
     write_csv(
@@ -1730,7 +1931,12 @@ def main() -> int:
             {
                 "construct_id": cid,
                 "adjuvant_name": adj_name,
-                "structure_source": source_label,
+                "structure_source": resolved_structure_source,
+                "structure_source_label": source_label,
+                "docking_permitted": docking_permitted,
+                "fold_status": fold_status,
+                "ptm": ptm_val if ptm_val is not None else "",
+                "disordered_fraction": disordered_fraction,
                 "input_format": src_fmt,
                 **stats,
             }
@@ -1779,19 +1985,41 @@ def main() -> int:
     if stats["ca_steric_clashes"] > 0:
         warnings_list.append(f"Detected {stats['ca_steric_clashes']} non-adjacent CA-CA steric clash(es) (< 2.0 A).")
 
-    qc_pass = stats["most_favoured_pct"] >= args.min_favoured_pct and stats["favoured_plus_allowed_pct"] >= 95.0
-    run_status = "PASS" if qc_pass else "WARN"
+    if fold_status == "CONDITIONAL_REFINABLE":
+        warnings_list.append(f"CONDITIONAL_FOLD_WARNING: {fold_recommendation}")
+    elif fold_status in {"WARN_FLEXIBLE_CHIMERA", "FAIL_LOW_CONFIDENCE_FOLD"}:
+        warnings_list.append(f"{fold_status}: {fold_recommendation}")
+    if not docking_permitted:
+        warnings_list.append(
+            "LICENSE_GATE: structure_source='alphafold3_server' sets docking_permitted=False (non-commercial server restriction)."
+        )
+
+    qc_pass = fold_status == "PASS"
+    run_status = "PASS" if fold_status == "PASS" else ("WARN" if fold_status != "FAIL_LOW_CONFIDENCE_FOLD" else "FAIL")
+
+    fig_outputs = [str(fig_path), str(construct_map_png)]
+    if preview_fig_path.exists():
+        fig_outputs.append(str(preview_fig_path))
 
     metrics_payload = {
         "step": "2.5_structure_validation",
         "step_name": "Tertiary 3D Structure & Ramachandran Validation",
         "status": run_status,
         "qc_status": run_status,
+        "fold_status": fold_status,
+        "fold_recommendation": fold_recommendation,
+        "structure_source": resolved_structure_source,
+        "docking_permitted": docking_permitted,
+        "ptm": ptm_val,
+        "disordered_fraction": disordered_fraction,
         "construct_id": cid,
         "adjuvant_name": adj_name,
         "input_structure_file": str(structure_input),
         "parameters": {
-            "structure_source": source_label,
+            "structure_source": resolved_structure_source,
+            "structure_source_label": source_label,
+            "docking_permitted": docking_permitted,
+            "preview_renderer": preview_renderer,
             "input_format": src_fmt,
             "ramachandran_standard": (
                 "Backbone Dihedral Ramachandran Validation "
@@ -1819,13 +2047,14 @@ def main() -> int:
                 str(discont_csv),
                 str(disulfide_csv),
             ],
-            "figures": [str(fig_path), str(construct_map_png)],
+            "figures": fig_outputs,
             "final_vaccine_pdb": str(final_pdb_path),
             "structure_summary_csv": str(summary_csv),
             "ramachandran_residues_csv": str(residues_csv),
             "discontinuous_bcell_csv": str(discont_csv),
             "disulfide_candidates_csv": str(disulfide_csv),
             "summary_figure": str(fig_path),
+            "structure_3d_preview": str(preview_fig_path),
             "final_construct_map_png": str(construct_map_png),
             "final_construct_map_svg": str(construct_map_svg),
             "summary_markdown": str(summary_md_path),

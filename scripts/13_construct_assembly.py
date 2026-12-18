@@ -26,6 +26,7 @@ import argparse
 import csv
 import gzip
 import json
+import random
 import re
 import sys
 import time
@@ -56,6 +57,11 @@ UNIPROT_ACC_RE = re.compile(
 
 DEFAULT_PADRE_SEQ = "AKFVAAWTLKAAA"
 DEFAULT_HIS_TAG_SEQ = "HHHHHH"
+DEFAULT_COMPACT_ADJUVANTS: List[str] = [
+    "hBD-3|P81534|Human beta-defensin-3 mature peptide (45 aa, signal peptide stripped); host-derived TLR4/CCR6 dendritic-cell activator for Th1/CTL responses",
+    "50S_L7_L12|P9WHE3|Mycobacterium tuberculosis 50S ribosomal protein L7/L12 (~130 aa); TLR4-agonist microbial adjuvant for cellular immunity",
+    "RS09|SEQ:APPHALS|Synthetic TLR4-agonist peptide (7 aa); ultra-compact adjuvant maximizing epitope density",
+]
 
 
 @dataclass
@@ -76,6 +82,13 @@ class EpitopeRecord:
     epitope: str
     gene_symbol: str
     uniprot_accession: str
+    segment_id: str = ""
+    native_start: Optional[int] = None
+    native_end: Optional[int] = None
+    priority_score: float = 0.0
+    merged_from_epitopes: str = ""
+    classes_covered: str = ""
+    native_coords: str = ""
 
 
 @dataclass
@@ -159,13 +172,15 @@ def _extract_mature_sequence_from_uniprot(
             mature_candidates.append((s_val, e_val, ftype))
 
     if mature_candidates:
-        # Prefer the longest annotated Chain/Peptide feature (typically the mature functional form)
-        mature_candidates.sort(key=lambda x: (-(x[1] - x[0] + 1), x[0]))
-        s_pos, e_pos, ftype = mature_candidates[0]
-        if 1 <= s_pos <= e_pos <= full_len:
-            trimmed = full_seq[s_pos - 1 : e_pos]
-            note = f"{s_pos}-{e_pos} (mature {ftype.lower()})" if (s_pos > 1 or e_pos < full_len) else f"1-{full_len} (full mature chain)"
-            return trimmed, note
+        # Prefer the longest annotated Chain/Peptide feature after any Signal/Propeptide
+        valid_mature = [c for c in mature_candidates if strip_end == 0 or c[0] > strip_end]
+        if valid_mature:
+            valid_mature.sort(key=lambda x: (-(x[1] - x[0] + 1), x[0]))
+            s_pos, e_pos, ftype = valid_mature[0]
+            if 1 <= s_pos <= e_pos <= full_len:
+                trimmed = full_seq[s_pos - 1 : e_pos]
+                note = f"{s_pos}-{e_pos} (mature {ftype.lower()}, signal/propeptide stripped)" if (s_pos > 1 or e_pos < full_len) else f"1-{full_len} (full mature chain)"
+                return trimmed, note
 
     if 0 < strip_end < full_len - 10:
         trimmed = full_seq[strip_end:]
@@ -305,6 +320,29 @@ def load_adjuvants_from_file(file_path: Path) -> List[str]:
     return specs
 
 
+def _parse_segment_and_coords(row: Dict[str, Any], gene: str) -> Tuple[str, Optional[int], Optional[int], str]:
+    pos_raw = str(row.get("ectodomain_positions") or "").strip()
+    pids_raw = str(row.get("all_parent_ids") or "").strip()
+    seg_id = ""
+    n_start: Optional[int] = None
+    n_end: Optional[int] = None
+    coords_str = ""
+    if pos_raw:
+        first_pos = pos_raw.split(";")[0].strip()
+        m = re.match(r"^([^:]+):(\d+)-(\d+)$", first_pos)
+        if m:
+            seg_tok = m.group(1).split("|")[0].strip()
+            seg_id = seg_tok
+            n_start = int(m.group(2))
+            n_end = int(m.group(3))
+            coords_str = f"{seg_id}:{n_start}-{n_end}"
+    if not seg_id and pids_raw:
+        seg_id = pids_raw.split(";")[0].split("|")[0].strip()
+    if not seg_id:
+        seg_id = gene
+    return seg_id, n_start, n_end, coords_str
+
+
 def load_selected_epitopes(master_csv: Path) -> Dict[str, List[EpitopeRecord]]:
     if not master_csv.exists():
         raise FileNotFoundError(
@@ -324,18 +362,255 @@ def load_selected_epitopes(master_csv: Path) -> Dict[str, List[EpitopeRecord]]:
             gene = str(row.get("primary_gene_symbol") or row.get("gene_symbols") or "Unknown").strip()
             acc = str(row.get("primary_uniprot_accession") or "Unknown").strip()
             order = int(float(row.get("selection_order") or idx))
+            try:
+                prio = float(row.get("final_priority_score") or 0.0)
+            except ValueError:
+                prio = 0.0
+            if prio <= 0.0:
+                prio = 1.0 / max(1, order)
+            seg_id, n_start, n_end, coords_str = _parse_segment_and_coords(row, gene)
 
             low = raw_type.lower()
             if low in {"mhc-i", "ctl", "mhc_i"}:
-                grouped["CTL"].append(EpitopeRecord(order, "MHC-I", seq, gene, acc))
+                grouped["CTL"].append(
+                    EpitopeRecord(
+                        order, "MHC-I", seq, gene, acc,
+                        segment_id=seg_id, native_start=n_start, native_end=n_end,
+                        priority_score=prio, merged_from_epitopes=seq,
+                        classes_covered="MHC-I", native_coords=coords_str,
+                    )
+                )
             elif low in {"mhc-ii", "htl", "mhc_ii"}:
-                grouped["HTL"].append(EpitopeRecord(order, "MHC-II", seq, gene, acc))
+                grouped["HTL"].append(
+                    EpitopeRecord(
+                        order, "MHC-II", seq, gene, acc,
+                        segment_id=seg_id, native_start=n_start, native_end=n_end,
+                        priority_score=prio, merged_from_epitopes=seq,
+                        classes_covered="MHC-II", native_coords=coords_str,
+                    )
+                )
             elif "b-cell" in low or "bcell" in low or "linear" in low:
-                grouped["BCELL"].append(EpitopeRecord(order, "Linear-B-cell", seq, gene, acc))
+                grouped["BCELL"].append(
+                    EpitopeRecord(
+                        order, "Linear-B-cell", seq, gene, acc,
+                        segment_id=seg_id, native_start=n_start, native_end=n_end,
+                        priority_score=prio, merged_from_epitopes=seq,
+                        classes_covered="Linear-B-cell", native_coords=coords_str,
+                    )
+                )
 
     for key in grouped:
         grouped[key].sort(key=lambda e: e.selection_order)
     return grouped
+
+
+def _seq_overlap_len(a: str, b: str, min_overlap: int = 5) -> int:
+    if a in b or b in a:
+        return min(len(a), len(b))
+    max_k = min(len(a), len(b))
+    for k in range(max_k, min_overlap - 1, -1):
+        if a.endswith(b[:k]):
+            return k
+    return 0
+
+
+def _epitopes_overlap(e1: EpitopeRecord, e2: EpitopeRecord) -> bool:
+    if e1.gene_symbol.upper() != e2.gene_symbol.upper():
+        return False
+    if e1.segment_id.upper() != e2.segment_id.upper():
+        return False
+    if (
+        e1.native_start is not None and e1.native_end is not None
+        and e2.native_start is not None and e2.native_end is not None
+    ):
+        if not (e2.native_end < e1.native_start or e2.native_start > e1.native_end):
+            return True
+    return (_seq_overlap_len(e1.epitope, e2.epitope, 5) > 0) or (_seq_overlap_len(e2.epitope, e1.epitope, 5) > 0)
+
+
+def has_cross_class_overlaps(epitopes_by_block: Dict[str, List[EpitopeRecord]]) -> bool:
+    all_eps = [ep for blk in ("CTL", "HTL", "BCELL") for ep in epitopes_by_block.get(blk, [])]
+    for i in range(len(all_eps)):
+        for j in range(i + 1, len(all_eps)):
+            if all_eps[i].epitope_type != all_eps[j].epitope_type and _epitopes_overlap(all_eps[i], all_eps[j]):
+                return True
+    return False
+
+
+def _merge_two_sequences(a: str, b: str) -> Optional[str]:
+    if b in a:
+        return a
+    if a in b:
+        return b
+    k_ab = _seq_overlap_len(a, b, 5)
+    k_ba = _seq_overlap_len(b, a, 5)
+    if k_ab >= k_ba and k_ab >= 5:
+        merged = a + b[k_ab:]
+    elif k_ba >= 5:
+        merged = b + a[k_ba:]
+    else:
+        return None
+    if len(merged) > 25:
+        return None
+    return merged
+
+
+def build_merged_consensus_blocks(
+    epitopes_by_block: Dict[str, List[EpitopeRecord]],
+) -> Tuple[Dict[str, List[EpitopeRecord]], List[Dict[str, Any]]]:
+    """
+    Merge overlapping epitopes strictly within the same (parent_gene, segment_id) into
+    single 15-25 aa non-redundant substrings with full provenance.
+    """
+    all_eps = [ep for blk in ("CTL", "HTL", "BCELL") for ep in epitopes_by_block.get(blk, [])]
+    by_seg: Dict[Tuple[str, str], List[EpitopeRecord]] = {}
+    for ep in all_eps:
+        by_seg.setdefault((ep.gene_symbol.upper(), ep.segment_id.upper()), []).append(ep)
+
+    merged_blocks: Dict[str, List[EpitopeRecord]] = {"CTL": [], "HTL": [], "BCELL": []}
+    provenance_rows: List[Dict[str, Any]] = []
+
+    for (_, _), group in by_seg.items():
+        group.sort(key=lambda e: (e.native_start if e.native_start is not None else 999999, -len(e.epitope), e.selection_order))
+        clusters: List[List[EpitopeRecord]] = []
+        cur_seqs: List[str] = []
+
+        for ep in group:
+            placed = False
+            for c_idx, cl in enumerate(clusters):
+                if any(_epitopes_overlap(ep, m) for m in cl):
+                    cand = _merge_two_sequences(cur_seqs[c_idx], ep.epitope)
+                    if cand is not None and len(cand) <= 25:
+                        cl.append(ep)
+                        cur_seqs[c_idx] = cand
+                        placed = True
+                        break
+            if not placed:
+                clusters.append([ep])
+                cur_seqs.append(ep.epitope)
+
+        for cl, consensus_seq in zip(clusters, cur_seqs):
+            # If a merged multi-epitope consensus is < 15 aa and an extension exists, keep as-is;
+            # singletons retain their native length.
+            classes = sorted({m.epitope_type for m in cl})
+            orig_seqs = []
+            for m in cl:
+                if m.epitope not in orig_seqs:
+                    orig_seqs.append(m.epitope)
+            starts = [m.native_start for m in cl if m.native_start is not None]
+            ends = [m.native_end for m in cl if m.native_end is not None]
+            seg_label = cl[0].segment_id or cl[0].gene_symbol
+            coords = f"{seg_label}:{min(starts)}-{max(ends)}" if (starts and ends) else (cl[0].native_coords or f"{seg_label}:seq_overlap")
+
+            if "Linear-B-cell" in classes:
+                target_blk = "BCELL"
+                rep_type = "Linear-B-cell"
+            elif "MHC-II" in classes:
+                target_blk = "HTL"
+                rep_type = "MHC-II"
+            else:
+                target_blk = "CTL"
+                rep_type = "MHC-I"
+
+            rec = EpitopeRecord(
+                selection_order=min(m.selection_order for m in cl),
+                epitope_type=rep_type,
+                epitope=consensus_seq,
+                gene_symbol=cl[0].gene_symbol,
+                uniprot_accession=cl[0].uniprot_accession,
+                segment_id=cl[0].segment_id,
+                native_start=min(starts) if starts else None,
+                native_end=max(ends) if ends else None,
+                priority_score=max(m.priority_score for m in cl),
+                merged_from_epitopes=";".join(orig_seqs),
+                classes_covered=";".join(classes),
+                native_coords=coords,
+            )
+            merged_blocks[target_blk].append(rec)
+            provenance_rows.append(
+                {
+                    "consensus_epitope": consensus_seq,
+                    "length_aa": len(consensus_seq),
+                    "assigned_block": target_blk,
+                    "parent_gene": rec.gene_symbol,
+                    "segment_id": rec.segment_id,
+                    "uniprot_accession": rec.uniprot_accession,
+                    "merged_from_epitopes": rec.merged_from_epitopes,
+                    "classes_covered": rec.classes_covered,
+                    "native_coords": rec.native_coords,
+                }
+            )
+
+    for key in merged_blocks:
+        merged_blocks[key].sort(key=lambda e: (-e.priority_score, e.selection_order))
+    return merged_blocks, provenance_rows
+
+
+def _estimate_epitope_payload_len(
+    epitopes_by_block: Dict[str, List[EpitopeRecord]],
+    block_order: Sequence[str],
+    block_linkers: Dict[str, str],
+) -> int:
+    active_blocks = [b for b in block_order if epitopes_by_block.get(b)]
+    total = 0
+    for b_idx, blk in enumerate(active_blocks):
+        eps = epitopes_by_block[blk]
+        lnk_len = len(block_linkers[blk])
+        is_last_block = b_idx == len(active_blocks) - 1
+        for e_idx, ep in enumerate(eps):
+            total += len(ep.epitope)
+            is_last_in_block = e_idx == len(eps) - 1
+            if not is_last_in_block or not is_last_block:
+                total += lnk_len
+    return total
+
+
+def enforce_compact_constraints(
+    epitopes_by_block: Dict[str, List[EpitopeRecord]],
+    block_order: Sequence[str],
+    block_linkers: Dict[str, str],
+    max_construct_aa: int,
+    max_overhead_aa: int,
+    prevent_cross_block_dups: bool = True,
+) -> Dict[str, List[EpitopeRecord]]:
+    """
+    Enforce `--max-construct-aa` and (for separate_blocks) prevent adjacent exact cross-block
+    duplicates at block boundaries.
+    """
+    trimmed: Dict[str, List[EpitopeRecord]] = {k: list(v) for k, v in epitopes_by_block.items()}
+
+    if prevent_cross_block_dups:
+        active = [b for b in block_order if trimmed.get(b)]
+        for i in range(len(active) - 1):
+            b1, b2 = active[i], active[i + 1]
+            if trimmed[b1] and trimmed[b2] and trimmed[b1][-1].epitope == trimmed[b2][0].epitope:
+                # Try rotating b2 if possible; otherwise drop the duplicate from b2
+                if len(trimmed[b2]) > 1:
+                    trimmed[b2].append(trimmed[b2].pop(0))
+                    if trimmed[b1][-1].epitope == trimmed[b2][0].epitope:
+                        trimmed[b2].pop(0)
+                elif len(trimmed[b1]) > 1:
+                    trimmed[b1].pop()
+
+    while (
+        max_overhead_aa + _estimate_epitope_payload_len(trimmed, block_order, block_linkers) > max_construct_aa
+    ):
+        # Pick lowest-priority epitope from any block with >1 epitope (or largest block)
+        candidates: List[Tuple[float, int, str, int]] = []
+        multi_blocks = [b for b in block_order if len(trimmed.get(b, [])) > 1]
+        search_blocks = multi_blocks if multi_blocks else [b for b in block_order if trimmed.get(b)]
+        if not search_blocks:
+            break
+        for b in search_blocks:
+            for idx, ep in enumerate(trimmed[b]):
+                candidates.append((ep.priority_score, -ep.selection_order, b, idx))
+        if not candidates:
+            break
+        candidates.sort(key=lambda x: (x[0], x[1]))
+        _, _, drop_blk, drop_idx = candidates[0]
+        trimmed[drop_blk].pop(drop_idx)
+
+    return trimmed
 
 
 def parse_block_order(raw_order: str) -> List[str]:
@@ -373,6 +648,7 @@ def assemble_single_construct(
     block_linkers: Dict[str, str],
     padre_seq: Optional[str],
     his_tag_seq: Optional[str],
+    junction_linker_overrides: Optional[Dict[Tuple[str, int], str]] = None,
 ) -> Tuple[str, List[ConstructSegment]]:
     """
     Assembles a complete N-to-C MESV construct and records exact 1-based residue coordinates
@@ -380,6 +656,7 @@ def assemble_single_construct(
     """
     segments: List[ConstructSegment] = []
     cursor = 1
+    overrides = junction_linker_overrides or {}
 
     def _append(comp_type: str, comp_name: str, seq: str) -> None:
         nonlocal cursor
@@ -411,13 +688,15 @@ def assemble_single_construct(
     active_blocks = [b for b in block_order if epitopes_by_block.get(b)]
     for b_idx, block_key in enumerate(active_blocks):
         ep_list = epitopes_by_block[block_key]
-        linker = block_linkers[block_key]
+        default_linker = block_linkers[block_key]
         is_last_block = b_idx == len(active_blocks) - 1
 
         for e_idx, ep in enumerate(ep_list):
-            _append(ep.epitope_type, f"{ep.epitope} [{ep.gene_symbol}]", ep.epitope)
+            prov = f" | {ep.classes_covered} | {ep.native_coords}" if ep.merged_from_epitopes and ";" in ep.merged_from_epitopes else ""
+            _append(ep.epitope_type, f"{ep.epitope} [{ep.gene_symbol}]{prov}", ep.epitope)
             is_last_in_block = e_idx == len(ep_list) - 1
             if not is_last_in_block or not is_last_block:
+                linker = overrides.get((block_key, e_idx), default_linker)
                 _append("Linker", f"{block_key} Linker ({linker})", linker)
 
     # 4. Optional C-terminal His-tag (OFF by default)
@@ -620,6 +899,161 @@ def run_junction_neo_peptide_audit(
     return audit_rows, summary_by_cid
 
 
+def _junction_windows_for_pair(left_seq: str, linker: str, right_seq: str) -> Set[str]:
+    joined = left_seq[-8:] + linker + right_seq[:8]
+    l_start = len(left_seq[-8:])
+    l_end = l_start + len(linker) - 1
+    wins: Set[str] = set()
+    for k in (8, 9):
+        w_lo = max(0, l_start - (k - 1))
+        w_hi = min(len(joined) - k, l_end)
+        for ws in range(w_lo, w_hi + 1):
+            we = ws + k - 1
+            if not (we < l_start or ws > l_end) and ((ws < l_start) or (we > l_end)):
+                wins.add(joined[ws : we + 1])
+    return wins
+
+
+def _junction_motif_penalty(left_seq: str, linker: str, right_seq: str) -> int:
+    joined = left_seq[-4:] + linker + right_seq[:4]
+    pen = 0
+    if re.search(r"N[^P][ST]", joined):
+        pen += 1
+    if "CC" in joined:
+        pen += 1
+    return pen
+
+
+def optimize_block_order_and_linkers(
+    epitopes_by_block: Dict[str, List[EpitopeRecord]],
+    block_order: Sequence[str],
+    block_linkers: Dict[str, str],
+    adjuvants: Sequence[AdjuvantSpec],
+    data_dir: Path,
+    seed: int = 42,
+) -> Tuple[Dict[str, List[EpitopeRecord]], Dict[Tuple[str, int], str], Dict[str, Any]]:
+    """
+    Deterministic-seed within-block order & linker swap optimizer to minimize junction
+    self-match/allergen/toxin/motif hits toward 0 (preserving parent/adjuvant self-exclusion).
+    """
+    rng = random.Random(seed)
+    candidate_linkers = ["AAY", "GPGPG", "KK", "EAAAK"]
+
+    parent_accs: Set[str] = set()
+    for ep_list in epitopes_by_block.values():
+        for ep in ep_list:
+            if ep.uniprot_accession and ep.uniprot_accession != "Unknown":
+                parent_accs.add(ep.uniprot_accession.upper())
+    for adj in adjuvants:
+        if adj.source_type == "uniprot" and adj.uniprot_id:
+            parent_accs.add(adj.uniprot_id.upper())
+
+    all_seqs: Set[str] = {ep.epitope for ep_list in epitopes_by_block.values() for ep in ep_list}
+    all_peptides: Set[str] = set()
+    for s1 in all_seqs:
+        for s2 in all_seqs:
+            if s1 == s2:
+                continue
+            for lnk in candidate_linkers:
+                all_peptides.update(_junction_windows_for_pair(s1, lnk, s2))
+
+    allergen_db = _find_cached_db(
+        data_dir,
+        ["uniprot_reviewed_allergens_kw0020.fasta.gz", "uniprot_reviewed_allergens.fasta.gz", "uniprot_reviewed_allergens.fasta"],
+    )
+    toxin_db = _find_cached_db(
+        data_dir,
+        ["uniprot_reviewed_toxins_kw0800.fasta.gz", "uniprot_reviewed_toxins.fasta.gz", "uniprot_reviewed_toxins.fasta"],
+    )
+    human_db = _find_cached_db(data_dir, ["uniprot_human_reviewed_9606.fasta.gz"])
+
+    alg_hits = _scan_peptides_against_fasta(all_peptides, allergen_db)
+    tox_hits = _scan_peptides_against_fasta(all_peptides, toxin_db)
+    hum_hits = _scan_peptides_against_fasta(all_peptides, human_db)
+
+    pair_cost_cache: Dict[Tuple[str, str, str], int] = {}
+
+    def _pair_cost(s1: str, lnk: str, s2: str) -> int:
+        key = (s1, lnk, s2)
+        if key in pair_cost_cache:
+            return pair_cost_cache[key]
+        wins = _junction_windows_for_pair(s1, lnk, s2)
+        cost = 0
+        for w in wins:
+            if alg_hits.get(w):
+                cost += 10
+            if tox_hits.get(w):
+                cost += 10
+            h_ext = [a for a in hum_hits.get(w, set()) if a not in parent_accs]
+            if h_ext:
+                cost += 5
+        cost += _junction_motif_penalty(s1, lnk, s2)
+        pair_cost_cache[key] = cost
+        return cost
+
+    opt_blocks: Dict[str, List[EpitopeRecord]] = {k: list(v) for k, v in epitopes_by_block.items()}
+    linker_overrides: Dict[Tuple[str, int], str] = {}
+    initial_total = 0
+    optimized_total = 0
+    swaps_applied = 0
+
+    for blk in block_order:
+        eps = opt_blocks.get(blk, [])
+        if len(eps) < 2:
+            continue
+        def_lnk = block_linkers[blk]
+        init_cost = sum(_pair_cost(eps[i].epitope, def_lnk, eps[i + 1].epitope) for i in range(len(eps) - 1))
+        initial_total += init_cost
+
+        best_order = list(eps)
+        best_cost = init_cost
+        if best_cost > 0:
+            cur = list(eps)
+            for _ in range(min(400, max(50, len(eps) * len(eps) * 8))):
+                i, j = rng.sample(range(len(cur)), 2)
+                cur[i], cur[j] = cur[j], cur[i]
+                c = sum(_pair_cost(cur[k].epitope, def_lnk, cur[k + 1].epitope) for k in range(len(cur) - 1))
+                if c < best_cost:
+                    best_cost = c
+                    best_order = list(cur)
+                    if best_cost == 0:
+                        break
+                else:
+                    cur[i], cur[j] = cur[j], cur[i]
+
+        opt_blocks[blk] = best_order
+        # Linker swap pass for any remaining non-zero within-block junction
+        blk_final_cost = 0
+        for i in range(len(best_order) - 1):
+            s1 = best_order[i].epitope
+            s2 = best_order[i + 1].epitope
+            c_def = _pair_cost(s1, def_lnk, s2)
+            if c_def > 0:
+                best_l = def_lnk
+                best_lc = c_def
+                for cand_l in candidate_linkers:
+                    if len(cand_l) <= len(def_lnk) + 2:
+                        c_cand = _pair_cost(s1, cand_l, s2)
+                        if c_cand < best_lc:
+                            best_lc = c_cand
+                            best_l = cand_l
+                if best_l != def_lnk:
+                    linker_overrides[(blk, i)] = best_l
+                    swaps_applied += 1
+                blk_final_cost += best_lc
+            else:
+                blk_final_cost += c_def
+        optimized_total += blk_final_cost
+
+    summary = {
+        "seed": seed,
+        "initial_junction_penalty": initial_total,
+        "optimized_junction_penalty": optimized_total,
+        "linker_swaps_applied": swaps_applied,
+    }
+    return opt_blocks, linker_overrides, summary
+
+
 def write_csv(path: Path, rows: Sequence[Dict[str, Any]]) -> None:
     if not rows:
         return
@@ -721,7 +1155,7 @@ def generate_construct_schematic(
                     ha="center",
                     va="bottom",
                     fontsize=7.8,
-                    fontweight="semibold",
+                    fontweight="bold",
                     color="#0f172a",
                 )
 
@@ -741,7 +1175,7 @@ def generate_construct_schematic(
     y_ticks = [n_constructs - 1 - i for i in range(n_constructs)]
     y_labels = [f"{r['construct_id']}\n({r['adjuvant_name']})" for r in arch_rows]
     ax.set_yticks(y_ticks)
-    ax.set_yticklabels(y_labels, fontsize=8.8, fontweight="semibold")
+    ax.set_yticklabels(y_labels, fontsize=8.8, fontweight="bold")
     ax.set_xlim(0, max_len * 1.12)
     ax.set_ylim(-0.65, n_constructs - 0.15)
     ax.set_xlabel("Amino Acid Position (N-terminus -> C-terminus)")
@@ -947,6 +1381,24 @@ def parse_args() -> argparse.Namespace:
         help="Keep full UniProt precursor sequence instead of stripping Signal/Propeptide.",
     )
     parser.add_argument(
+        "--max-construct-aa",
+        type=int,
+        default=400,
+        help="Maximum allowed construct length in amino acids (default: 400).",
+    )
+    parser.add_argument(
+        "--assembly-mode",
+        choices=["merged_consensus", "separate_blocks"],
+        default=None,
+        help="Assembly mode (default: merged_consensus when cross-class overlaps exist, else separate_blocks).",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Deterministic seed for within-block order & linker swap optimizer (default: 42).",
+    )
+    parser.add_argument(
         "--mode-label",
         default="Option 1: Context-Aware Agent-Assisted MESV Assembly",
         help="Provenance label recorded in metrics/summary (Option 1 vs Option 2).",
@@ -982,9 +1434,10 @@ def main() -> int:
         raw_adj_specs.extend(load_adjuvants_from_file(Path(args.adjuvants_file)))
 
     if not raw_adj_specs:
-        raise ValueError(
-            "At least one adjuvant must be supplied via --adjuvant or --adjuvants-file. "
-            "No adjuvants are hardcoded in this script."
+        raw_adj_specs = list(DEFAULT_COMPACT_ADJUVANTS)
+        print(
+            "[Step 2.3] No --adjuvant specified; using default compact 3-adjuvant panel (hBD-3, 50S_L7_L12, RS09).",
+            flush=True,
         )
 
     master_csv = Path(args.master_csv) if args.master_csv else (tables_dir / "step2_2c_master_selected_epitopes.csv")
@@ -1002,6 +1455,10 @@ def main() -> int:
     }
     padre_seq = None if args.no_padre else _clean_aa(args.padre_seq, "--padre-seq")
     his_tag_seq = _clean_aa(args.his_tag_seq, "--his-tag-seq") if args.add_his_tag else None
+
+    # Resolve assembly mode (default merged_consensus when cross-class overlaps exist)
+    overlaps_detected = has_cross_class_overlaps(epitopes_by_block)
+    resolved_assembly_mode = args.assembly_mode or ("merged_consensus" if overlaps_detected else "separate_blocks")
 
     # Preflight check on first UniProt accession if any UniProt-backed adjuvant is requested
     first_uniprot_acc: Optional[str] = None
@@ -1031,6 +1488,37 @@ def main() -> int:
         )
         adjuvants.append(adj)
 
+    max_adj_len = max(len(a.sequence) for a in adjuvants)
+    max_overhead_aa = (
+        max_adj_len
+        + len(adj_linker)
+        + ((len(padre_seq) + len(adj_linker)) if padre_seq else 0)
+        + (len(his_tag_seq) if his_tag_seq else 0)
+    )
+
+    consensus_provenance_rows: List[Dict[str, Any]] = []
+    if resolved_assembly_mode == "merged_consensus":
+        epitopes_by_block, consensus_provenance_rows = build_merged_consensus_blocks(epitopes_by_block)
+
+    epitopes_by_block = enforce_compact_constraints(
+        epitopes_by_block=epitopes_by_block,
+        block_order=block_order,
+        block_linkers=block_linkers,
+        max_construct_aa=args.max_construct_aa,
+        max_overhead_aa=max_overhead_aa,
+        prevent_cross_block_dups=(resolved_assembly_mode == "separate_blocks"),
+    )
+
+    epitopes_by_block, junction_linker_overrides, optimizer_summary = optimize_block_order_and_linkers(
+        epitopes_by_block=epitopes_by_block,
+        block_order=block_order,
+        block_linkers=block_linkers,
+        adjuvants=adjuvants,
+        data_dir=run_dir / "data",
+        seed=args.seed,
+    )
+    total_epitopes = sum(len(v) for v in epitopes_by_block.values())
+
     arch_rows: List[Dict[str, Any]] = []
     all_segments: List[ConstructSegment] = []
 
@@ -1045,6 +1533,7 @@ def main() -> int:
             block_linkers=block_linkers,
             padre_seq=padre_seq,
             his_tag_seq=his_tag_seq,
+            junction_linker_overrides=junction_linker_overrides,
         )
         all_segments.extend(segs)
         linker_count = sum(1 for s in segs if s.component_type == "Linker")
@@ -1106,6 +1595,9 @@ def main() -> int:
     write_csv(arch_csv, arch_rows)
     write_csv(comp_csv, component_rows)
     write_csv(junction_csv, junction_rows)
+    if consensus_provenance_rows:
+        prov_csv = tables_dir / "step2_3_merged_consensus_provenance.csv"
+        write_csv(prov_csv, consensus_provenance_rows)
     generate_construct_schematic(fig_path, arch_rows, all_segments)
 
     warnings_list: List[str] = []
@@ -1126,7 +1618,11 @@ def main() -> int:
         "qc_status": run_status,
         "input_master_csv": str(master_csv),
         "parameters": {
-            "assembly_mode": args.mode_label,
+            "assembly_mode": resolved_assembly_mode,
+            "mode_label": args.mode_label,
+            "max_construct_aa": args.max_construct_aa,
+            "optimizer_seed": args.seed,
+            "cross_class_overlaps_detected": overlaps_detected,
             "adjuvant_linker": adj_linker,
             "ctl_linker": block_linkers["CTL"],
             "htl_linker": block_linkers["HTL"],
@@ -1158,6 +1654,7 @@ def main() -> int:
             for r in arch_rows
         ],
         "junction_audit_summary": junction_summary,
+        "junction_optimizer_summary": optimizer_summary,
         "outputs": {
             "tables": [
                 str(arch_csv),
@@ -1181,7 +1678,7 @@ def main() -> int:
 
     print(
         f"[Step 2.3] Completed. Assembled {len(arch_rows)} MESV construct(s) "
-        f"({metrics_payload['counts']['min_construct_length_aa']}–{metrics_payload['counts']['max_construct_length_aa']} aa) "
+        f"({metrics_payload['counts']['min_construct_length_aa']}-{metrics_payload['counts']['max_construct_length_aa']} aa) "
         f"| FASTA -> {fasta_path}",
         flush=True,
     )

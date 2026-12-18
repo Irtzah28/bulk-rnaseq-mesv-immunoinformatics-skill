@@ -44,6 +44,46 @@ STAGE1_STEPS: tuple[str, ...] = (
     "stage1_report",
 )
 
+STAGE2_STEPS: tuple[str, ...] = (
+    "step2_1a",
+    "step2_1b",
+    "step2_1c",
+    "step2_1d",
+    "step2_2a",
+    "step2_2b",
+    "step2_2c",
+    "step2_2d",
+    "step2_3",
+    "step2_4",
+    "step2_5",
+    "step2_6",
+    "step2_6b",
+    "step2_7",
+    "step2_8",
+    "step2_9",
+    "stage2_report",
+)
+
+ALL_STEPS: tuple[str, ...] = STAGE1_STEPS + STAGE2_STEPS
+
+REQUIRED_STAGE2_STEPS: tuple[str, ...] = (
+    "step2_1a",
+    "step2_1b",
+    "step2_1c",
+    "step2_1d",
+    "step2_2a",
+    "step2_2b",
+    "step2_2c",
+    "step2_2d",
+    "step2_3",
+    "step2_4",
+    "step2_5",
+    "step2_7",
+    "step2_8",
+    "step2_9",
+    "stage2_report",
+)
+
 STEP_LABELS: Dict[str, str] = {
     "step0_0": "0.0 Fetch GEO Dataset",
     "step1_1": "1.1 Ingestion & Filtering",
@@ -52,6 +92,23 @@ STEP_LABELS: Dict[str, str] = {
     "step1_4": "1.4 Surfaceome Prioritization",
     "step1_5": "1.5 Pathway Enrichment",
     "stage1_report": "Stage 1 Dashboard & Handoff",
+    "step2_1a": "2.1a Ectodomain Extraction",
+    "step2_1b": "2.1b Vital-Tissue Safety",
+    "step2_1c": "2.1c Antigenicity & Allergenicity",
+    "step2_1d": "2.1d Target Evidence Curation",
+    "step2_2a": "2.2a Epitope Prediction (IEDB)",
+    "step2_2b": "2.2b Epitope Screening (4-Gate)",
+    "step2_2c": "2.2c Epitope Shortlisting",
+    "step2_2d": "2.2d Population Coverage",
+    "step2_3": "2.3 Construct Assembly",
+    "step2_4": "2.4 Construct Evaluation",
+    "step2_5": "2.5 3D Structure Validation",
+    "step2_6": "2.6 Molecular Docking",
+    "step2_6b": "2.6b NMA Dynamics Stability",
+    "step2_7": "2.7 Codon Optimization",
+    "step2_8": "2.8 In-Silico Cloning",
+    "step2_9": "2.9 C-ImmSim Immune Simulation",
+    "stage2_report": "Stage 2 MESV Dashboard",
 }
 
 STEP_DEPENDENTS: Dict[str, tuple[str, ...]] = {
@@ -59,9 +116,26 @@ STEP_DEPENDENTS: Dict[str, tuple[str, ...]] = {
     "step1_1": ("step1_2",),
     "step1_2": ("step1_3",),
     "step1_3": ("step1_4", "step1_5"),
-    "step1_4": ("stage1_report",),
+    "step1_4": ("stage1_report", "step2_1a"),
     "step1_5": ("stage1_report",),
     "stage1_report": (),
+    "step2_1a": ("step2_1b",),
+    "step2_1b": ("step2_1c",),
+    "step2_1c": ("step2_1d",),
+    "step2_1d": ("step2_2a",),
+    "step2_2a": ("step2_2b",),
+    "step2_2b": ("step2_2c",),
+    "step2_2c": ("step2_2d", "step2_3"),
+    "step2_2d": ("stage2_report",),
+    "step2_3": ("step2_4",),
+    "step2_4": ("step2_5",),
+    "step2_5": ("step2_6", "step2_6b", "step2_7", "step2_9"),
+    "step2_6": ("step2_6b", "stage2_report"),
+    "step2_6b": ("stage2_report",),
+    "step2_7": ("step2_8",),
+    "step2_8": ("stage2_report",),
+    "step2_9": ("stage2_report",),
+    "stage2_report": (),
 }
 
 
@@ -81,7 +155,7 @@ def _default_state(run_dir: Path) -> Dict[str, Any]:
                 "updated_at_utc": "",
                 "note": "",
             }
-            for k in STAGE1_STEPS
+            for k in ALL_STEPS
         },
         "decisions": [],
     }
@@ -95,7 +169,7 @@ def load_run_state(run_dir: Path) -> Dict[str, Any]:
             if isinstance(data, dict) and isinstance(data.get("steps"), dict):
                 base = _default_state(run_dir)
                 base.update({k: v for k, v in data.items() if k != "steps"})
-                for sk in STAGE1_STEPS:
+                for sk in ALL_STEPS:
                     if sk in data["steps"] and isinstance(data["steps"][sk], dict):
                         base["steps"][sk].update(data["steps"][sk])
                 return base
@@ -152,6 +226,15 @@ def render_run_progress_md(run_dir: Path, state: Dict[str, Any]) -> str:
             f"| {STEP_LABELS.get(sk, sk)} (`{sk}`) | `{entry['status']}` | {entry.get('warnings_count', 0)} | `{ch}` | {note} |"
         )
 
+    lines.extend(["", "## Stage 2 Step Status", "", "| Step | Status | Warnings | Config Hash | Note |", "| :--- | :--- | :---: | :--- | :--- |"])
+    for sk in STAGE2_STEPS:
+        entry = state["steps"][sk]
+        ch = entry.get("config_hash", "")[:10] or "-"
+        note = str(entry.get("note", "") or "-").replace("|", "/")
+        lines.append(
+            f"| {STEP_LABELS.get(sk, sk)} (`{sk}`) | `{entry['status']}` | {entry.get('warnings_count', 0)} | `{ch}` | {note} |"
+        )
+
     lines.extend(["", "## Decisions & Overrides Log", ""])
     decisions = state.get("decisions") or []
     if decisions:
@@ -162,14 +245,14 @@ def render_run_progress_md(run_dir: Path, state: Dict[str, Any]) -> str:
 
     lines.extend(["", "## Pending / Stale Next Actions", ""])
     pending_or_stale = [
-        sk for sk in STAGE1_STEPS if state["steps"][sk]["status"] in ("PENDING", "STALE", "FAILED", "AWAITING_USER_GATE")
+        sk for sk in ALL_STEPS if state["steps"][sk]["status"] in ("PENDING", "STALE", "FAILED", "AWAITING_USER_GATE")
     ]
     if pending_or_stale:
         for sk in pending_or_stale:
             st = state["steps"][sk]["status"]
             lines.append(f"- **`{sk}`** (`{st}`): {STEP_LABELS.get(sk, sk)}")
     else:
-        lines.append("- All Stage 1 steps completed cleanly.")
+        lines.append("- All Stage 1 and Stage 2 steps completed cleanly.")
 
     return "\n".join(lines) + "\n"
 
@@ -192,8 +275,10 @@ def update_step_state(
 ) -> Dict[str, Any]:
     if status not in ALLOWED_STATUSES:
         raise ValueError(f"Invalid status '{status}'. Expected one of {ALLOWED_STATUSES}")
-    if step_key not in STAGE1_STEPS:
-        raise ValueError(f"Unknown Stage 1 step '{step_key}'. Expected one of {STAGE1_STEPS}")
+    if step_key not in ALL_STEPS:
+        raise ValueError(f"Unknown step '{step_key}'. Expected one of {ALL_STEPS}")
+    if status == "SKIPPED" and step_key in REQUIRED_STAGE2_STEPS:
+        raise ValueError(f"Required Stage 2 step '{step_key}' cannot be silently skipped.")
 
     state = load_run_state(run_dir)
     entry = state["steps"][step_key]
@@ -270,6 +355,23 @@ def format_status_snapshot(run_dir: Path) -> str:
         lines.append(
             f"  {sk:14s} | {e['status']:23s} | warns={e['warnings_count']} | {e.get('note', '')}"
         )
+    s2_non_pending = [sk for sk in STAGE2_STEPS if state["steps"][sk]["status"] != "PENDING"]
+    if not s2_non_pending:
+        lines.append(f"--- Stage 2: 0/{len(STAGE2_STEPS)} started (all PENDING) ---")
+    else:
+        s2_counts: Dict[str, int] = {}
+        for sk in STAGE2_STEPS:
+            st = state["steps"][sk]["status"]
+            s2_counts[st] = s2_counts.get(st, 0) + 1
+        summary_str = ", ".join(f"{k}={v}" for k, v in sorted(s2_counts.items()))
+        lines.append(f"--- Stage 2 ({summary_str}) ---")
+        for sk in s2_non_pending[:10]:
+            e = state["steps"][sk]
+            lines.append(
+                f"  {sk:14s} | {e['status']:23s} | warns={e['warnings_count']} | {e.get('note', '')}"
+            )
+        if len(s2_non_pending) > 10:
+            lines.append(f"  ... (+{len(s2_non_pending) - 10} more Stage 2 steps; see RUN_PROGRESS.md)")
     recent_dec = (state.get("decisions") or [])[-3:]
     if recent_dec:
         lines.append("--- Recent Decisions ---")
@@ -354,6 +456,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--record-decision", default=None, help="Record a user/agent decision")
     parser.add_argument("--step", default="general", help="Step key associated with --record-decision")
     parser.add_argument("--no-propagate-stale", action="store_true", help="Do not propagate STALE on decision")
+    parser.add_argument("--update-step", default=None, help="Update status of a Stage 1/2 step key")
+    parser.add_argument("--set-status", default=None, choices=list(ALLOWED_STATUSES), help="Status for --update-step")
+    parser.add_argument("--note", default="", help="Optional note for --update-step")
     parser.add_argument("--write-handoff", action="store_true", help="Generate stage1_handoff.json")
     args = parser.parse_args(argv)
 
@@ -362,12 +467,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         set_mode(run_dir, args.set_mode)
     if args.set_context:
         set_context(run_dir, args.set_context)
+    if args.update_step:
+        if not args.set_status:
+            raise ValueError("--set-status is required when --update-step is provided.")
+        update_step_state(run_dir, args.update_step, args.set_status, note=args.note)
     if args.record_decision:
         record_decision(run_dir, args.step, args.record_decision, propagate_stale=not args.no_propagate_stale)
     if args.write_handoff:
         handoff = write_stage1_handoff(run_dir)
         print(f"Handoff written: {run_dir / 'stage1_handoff.json'} (status={handoff['run_state_status']})")
-    if args.status or not any([args.set_mode, args.set_context, args.record_decision, args.write_handoff]):
+    if args.status or not any([args.set_mode, args.set_context, args.update_step, args.record_decision, args.write_handoff]):
         print(format_status_snapshot(run_dir))
     return 0
 

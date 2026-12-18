@@ -204,6 +204,20 @@ Every run MUST use a single `--run-dir` / `--output-dir` (e.g., `results/GSE5277
 * **Direct Entry Input:** User-supplied protein FASTA / UniProt IDs (Mode B) OR `<run_dir>/tables/step1_4_target_proteins.fasta` from Stage 1 (Mode C).
 * **Dedicated Dashboard:** Every Stage 2 step MUST refresh `<run_dir>/reports/stage2_mesv_report.html` via `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>` (never `report_builder.py`). Both dashboards render **Verified Literature Citations** boxes from `literature_citations` populated by `scripts/literature_grounding.py`.
 
+### Stage 2 Researcher-Supervised Compliance Contract (MANDATORY)
+
+1. **Co-Pilot Supervision Rule:** Automate deterministic computation, structure/QC checks, and live literature curation, but **never** finalize major biological selections without explicit researcher review.
+2. **Mandatory Deterministic Gate Rendering (`stage2_gate_renderer.py`):** At every Stage 2 approval gate (`step2_1c`, `step2_1d`, `step2_2a`, `step2_2b`, `step2_2c`, `step2_3`, `step2_4`, `step2_5`, `step2_7`, `step2_8`, `step2_9`), ALWAYS run `<PYTHON_EXE> scripts/stage2_gate_renderer.py --run-dir <run_dir> --gate <step_id>` and present its verified Markdown output verbatim (zero manual transcription of counts).
+3. **Mandatory `step2_1d` Hard Gate (Even in `autopilot` Mode):** After `step2_1d` completes, render `--gate step2_1d` (Recommended vs. Excluded/Cautioned Target Dossier with live PMIDs) and **wait for explicit researcher sign-off** (Approve recommended list / Add or remove specific genes / Provide custom gene list), logged via `run_state.py --record-decision --step step2_1d`, before starting `step2_2a`.
+4. **Additional Hard Consent Gates:** Pause for explicit researcher confirmation before:
+   - External web-API submissions (AllerCatPro 2.0, IEDB, ESMFold, C-ImmSim)
+   - Final epitope shortlist lock (`step2_2c`)
+   - `CONDITIONAL` or `FAIL` construct review (`step2_4`)
+   - Cloning vector and 5'/3' enzyme confirmation (`step2_8`, including `NCOI_RESIDUE2_MUTATION_WARN` -> `NdeI`/`BamHI` alternatives)
+5. **Step `2.5` Non-Trapping Options:** Whenever Step `2.5` yields `CONDITIONAL_REFINABLE`, `WARN_FLEXIBLE_CHIMERA`, or `FAIL_LOW_CONFIDENCE_FOLD`, always offer *"Continue remaining non-docking steps (`17`, `18`, `19`, `stage2_report`)"* alongside construct compaction / `merged_consensus` redesign or local refinement.
+6. **Programmatic License & Fold Hard Stops:** `docking_permitted == False` (`structure_source="alphafold3_server"`) or `fold_status == "FAIL_LOW_CONFIDENCE_FOLD"` hard-blocks `16_molecular_docking.py` (and `FAIL_LOW_CONFIDENCE_FOLD` hard-blocks both `complex` and `monomer` modes in `16b_nma_dynamics.py`). `WARN_FLEXIBLE_CHIMERA` blocks docking unless `--force-dock-flexible` is explicitly approved.
+7. **Step `2.9` Authenticated Browser Handoff Protocol:** Prohibit temporary guest sessions on C-ImmSim (which block result archive downloads) and **never** ask for login credentials in chat. If the IDE provides an interactive browser, open the C-ImmSim page, pause for the researcher to sign in directly in the browser, then populate the `--prepare-simulation` (`metrics/step2_9_submission_bundle.json`) parameters, download the archive, and run `--ingest-results <path>`. If CLI-only/headless, export via `--prepare-simulation` and ingest the researcher's downloaded file via `--ingest-results <path>`.
+
 ### Step 2.1a: Sequence QC, UniProt Topology & Extracellular Ectodomain Extraction
 
 * **Mode C (From Stage 1):**
@@ -762,14 +776,14 @@ Every run MUST use a single `--run-dir` / `--output-dir` (e.g., `results/GSE5277
 
 - **Input Dependency:** Automatically loads the confirmed winner construct ID from `metrics/step2_5_metrics.json` and mature protein sequence (without 6xHis cloning tag) from `sequences/step2_4_eligible_constructs.fasta`, plus dynamically recommends Host HLA alleles from `tables/step2_2c_master_selected_epitopes.csv` filtered against C-ImmSim's supported PSSM allele set (`A0101, A0201`, `B0702, B0801`, `DRB1_0101, DRB1_0401` fallback).
 - **Zero-Fabrication & External Submission Consent Gate:** C-ImmSim (`https://cimmsim.iac.rm.cnr.it/`) is a closed-source C++ simulator with no headless Python API. Step 2.9 never generates synthetic immune curves or invented titers. **Before submitting an external C-ImmSim job, ALWAYS ask the user for confirmation**, verify recommended alleles against the live C-ImmSim HLA-A / HLA-B / HLA-DR dropdown options (Phase 1 ranks candidates by `epitope_count * global_freq` and deprioritizes hyper-permissive outlier alleles such as `B5801`), and if any simulated allele yields `> 100` predicted hits in the PDF text pages, flag it explicitly in `metrics/step2_9_metrics.json["warnings"]`.
-- **2-Phase Interactive Execution:**
-  1. **Phase 1 (`--prepare-simulation`):** Exports `immune_sim/step2_9_vaccine_for_cimmsim.fasta` and `immune_sim/step2_9_cimmsim_submission_guide.md` (with recommended Host HLA alleles and 3-dose parameters `1,84,168`, `1050` steps, `50 µL`, `Vaccine (no LPS)`), then asks user confirmation / waits for results.
-  2. **Phase 2 (`--cimmsim-results <path>`):** Ingests authentic C-ImmSim outputs (`.zip`, `.tar.gz`, folder, `.dat`/`.txt`, `.png`/`.jpg`, or `.pdf`), deterministically digitizes Peak and Day-350 values (`Ag`, `IgM`, `IgG1`, `IgG2`, `BMem`, `TH1`, `TH2`, `THMem`, `TotTC`, `TCMem`, `IFN-g`, `IL-2`, `IL-12`, `EPinfect`, `th1_th2_ratio`, `prime_to_boost_ig_fold`) and per-allele binder counts, renders 300 DPI PNG + editable SVG (`figures/step2_9_immune_simulation.png` `A–F` & `figures/step2_9_innate_immunity.png` `G–J`), and writes `tables/step2_9_immune_summary.csv`, `metrics/step2_9_metrics.json`, and 3-section `metrics/step2_9_summary.md`.
+- **2-Phase Interactive Execution (Authenticated Browser Handoff Protocol):**
+  1. **Phase 1 (`--prepare-simulation`):** Exports `immune_sim/step2_9_vaccine_for_cimmsim.fasta`, `immune_sim/step2_9_cimmsim_submission_guide.md` (with recommended Host HLA alleles and 3-dose parameters `1,84,168`, `1050` steps, `50 µL`, `Vaccine (no LPS)`), and `metrics/step2_9_submission_bundle.json`. Temporary guest sessions are prohibited (they block result archive downloads), and login details must never be requested in chat: if an interactive browser is available, open C-ImmSim and pause for direct researcher sign-in before populating parameters; otherwise, hand off the exported bundle for manual download.
+  2. **Phase 2 (`--ingest-results <path>` / `--cimmsim-results <path>`):** Ingests authentic C-ImmSim outputs (`.zip`, `.tar.gz`, folder, `.dat`/`.txt`, `.png`/`.jpg`, or `.pdf`), deterministically digitizes Peak and Day-350 values (`Ag`, `IgM`, `IgG1`, `IgG2`, `BMem`, `TH1`, `TH2`, `THMem`, `TotTC`, `TCMem`, `IFN-g`, `IL-2`, `IL-12`, `EPinfect`, `th1_th2_ratio`, `prime_to_boost_ig_fold`) and per-allele binder counts, renders 300 DPI PNG + editable SVG (`figures/step2_9_immune_simulation.png` `A-F` & `figures/step2_9_innate_immunity.png` `G-J`), and writes `tables/step2_9_immune_summary.csv`, `metrics/step2_9_metrics.json` (including `central_tolerance_caveat`), and 3-section `metrics/step2_9_summary.md`.
 - **Commands:**
   ```bash
-  # Phase 1: Prepare FASTA & parameters
+  # Phase 1: Prepare FASTA, parameter sheet & submission bundle
   <PYTHON_EXE> scripts/19_immune_simulation.py --run-dir <run_dir> --prepare-simulation
   # Phase 2: Ingest authentic C-ImmSim results
-  <PYTHON_EXE> scripts/19_immune_simulation.py --run-dir <run_dir> --cimmsim-results <path>
+  <PYTHON_EXE> scripts/19_immune_simulation.py --run-dir <run_dir> --ingest-results <path>
   ```
 - **QC Gate & Post-Step:** Inspect `metrics/step2_9_metrics.json`, verify `status == "PASS"`, confirm `step2_9_summary.md` matches the metrics, enrich Stage 2 literature citations via `<PYTHON_EXE> scripts/literature_grounding.py --run-dir <run_dir> --stage all` (NCBI E-utilities + Europe PMC with local `cache/literature/` and zero-fabrication PMID rule), and refresh both dashboards (`scripts/report_builder.py` and `scripts/stage2_report_builder.py`).

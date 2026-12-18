@@ -30,10 +30,17 @@ import json
 import math
 import re
 import sys
+import time
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from stage1_utils import build_execution_telemetry, utc_now_iso, write_json_atomic
 
 try:
     import matplotlib
@@ -44,7 +51,35 @@ except Exception:  # pragma: no cover
     plt = None
 
 
-PARENT_ID_SPLIT_RE = re.compile(r";(?=[A-Z0-9]{6,10}\|)", re.IGNORECASE)
+PARENT_ID_SPLIT_RE = re.compile(r";(?=[A-Z0-9_.-]+\|[A-Z0-9])", re.IGNORECASE)
+UNIPROT_ACC_TOKEN_RE = re.compile(
+    r"^([OPQ][0-9][A-Z0-9]{3}[0-9]|[A-NR-Z][0-9](?:[A-Z][A-Z0-9]{2}[0-9]){1,2})$",
+    re.IGNORECASE,
+)
+
+# Built-in IEDB/AFND Global Reference Panel Allele Frequencies (allele frequency p in [0, 1])
+# Used for greedy HLA diversity optimization and diploid Hardy-Weinberg coverage estimation (Bui et al. 2006).
+AFND_MHC_I_ALLELE_FREQS: Dict[str, float] = {
+    "HLA-A*02:01": 0.245, "HLA-A*01:01": 0.105, "HLA-A*03:01": 0.095, "HLA-A*24:02": 0.145,
+    "HLA-A*11:01": 0.115, "HLA-A*23:01": 0.032, "HLA-A*26:01": 0.035, "HLA-A*30:01": 0.028,
+    "HLA-A*30:02": 0.022, "HLA-A*31:01": 0.034, "HLA-A*32:01": 0.026, "HLA-A*33:01": 0.030,
+    "HLA-A*68:01": 0.035, "HLA-A*68:02": 0.022, "HLA-A*02:03": 0.018, "HLA-A*02:06": 0.038,
+    "HLA-B*07:02": 0.092, "HLA-B*08:01": 0.068, "HLA-B*15:01": 0.055, "HLA-B*35:01": 0.072,
+    "HLA-B*40:01": 0.065, "HLA-B*44:02": 0.052, "HLA-B*44:03": 0.044, "HLA-B*51:01": 0.060,
+    "HLA-B*53:01": 0.025, "HLA-B*57:01": 0.031, "HLA-B*58:01": 0.042,
+}
+AFND_MHC_II_ALLELE_FREQS: Dict[str, float] = {
+    "HLA-DRB1*01:01": 0.075, "HLA-DRB1*03:01": 0.095, "HLA-DRB1*04:01": 0.065, "HLA-DRB1*04:05": 0.055,
+    "HLA-DRB1*07:01": 0.115, "HLA-DRB1*08:02": 0.032, "HLA-DRB1*09:01": 0.062, "HLA-DRB1*11:01": 0.090,
+    "HLA-DRB1*12:01": 0.045, "HLA-DRB1*13:02": 0.048, "HLA-DRB1*15:01": 0.125,
+    "HLA-DRB3*01:01": 0.140, "HLA-DRB3*02:02": 0.160, "HLA-DRB4*01:01": 0.210, "HLA-DRB5*01:01": 0.120,
+    "HLA-DQA1*05:01/DQB1*02:01": 0.110, "HLA-DQA1*05:01/DQB1*03:01": 0.145,
+    "HLA-DQA1*03:01/DQB1*03:02": 0.095, "HLA-DQA1*04:01/DQB1*04:02": 0.042,
+    "HLA-DQA1*01:01/DQB1*05:01": 0.105, "HLA-DQA1*01:02/DQB1*06:02": 0.115,
+    "HLA-DPA1*02:01/DPB1*01:01": 0.085, "HLA-DPA1*01:03/DPB1*02:01": 0.175,
+    "HLA-DPA1*01:03/DPB1*04:01": 0.265, "HLA-DPA1*03:01/DPB1*04:02": 0.145,
+    "HLA-DPA1*02:01/DPB1*05:01": 0.155, "HLA-DPA1*02:01/DPB1*14:01": 0.040,
+}
 
 
 @dataclass
@@ -124,10 +159,155 @@ def _split_parent_ids(raw_parent_ids: str) -> List[str]:
 
 def _parse_parent_token(token: str) -> Tuple[str, str]:
     parts = [p.strip() for p in token.split("|") if p.strip()]
-    if len(parts) >= 2:
-        return parts[0].upper(), parts[1]
-    clean = token.strip()
-    return clean.upper(), clean
+    acc = ""
+    gene = ""
+    for p in parts:
+        if p.lower().startswith("parent_gene="):
+            gene = p.split("=", 1)[1].strip()
+        elif not acc and UNIPROT_ACC_TOKEN_RE.match(p):
+            acc = p.upper()
+    if not acc and parts:
+        acc = parts[0].upper()
+    if not gene:
+        if len(parts) >= 2 and not UNIPROT_ACC_TOKEN_RE.match(parts[1]) and "=" not in parts[1]:
+            gene = parts[1]
+        elif parts and "_EC" in parts[0].upper():
+            gene = re.sub(r"_EC\d+$", "", parts[0], flags=re.IGNORECASE)
+        elif len(parts) >= 2:
+            gene = parts[1]
+        else:
+            gene = acc
+    return acc, gene
+
+
+def _parse_alleles_set(raw_alleles: str) -> Set[str]:
+    if not raw_alleles:
+        return set()
+    return {a.strip() for a in re.split(r"[;,\s]+", raw_alleles) if a.strip() and a.strip().startswith("HLA-")}
+
+
+def _allele_locus(allele: str) -> str:
+    a = allele.upper()
+    if a.startswith("HLA-A"):
+        return "HLA-A"
+    if a.startswith("HLA-B"):
+        return "HLA-B"
+    if a.startswith("HLA-C"):
+        return "HLA-C"
+    if a.startswith("HLA-DRB1"):
+        return "HLA-DRB1"
+    if a.startswith("HLA-DRB"):
+        return "HLA-DRB345"
+    if "DQ" in a:
+        return "HLA-DQ"
+    if "DP" in a:
+        return "HLA-DP"
+    return "OTHER"
+
+
+def estimate_population_coverage(
+    alleles_i: Set[str],
+    alleles_ii: Set[str],
+) -> Dict[str, Any]:
+    """
+    Deterministic global population coverage estimate using built-in IEDB/AFND reference allele
+    frequencies and the diploid Hardy-Weinberg locus model (Bui et al., 2006).
+    """
+    def _class_cov(alleles: Set[str], freq_map: Dict[str, float]) -> float:
+        if not alleles:
+            return 0.0
+        by_locus: Dict[str, float] = defaultdict(float)
+        for al in alleles:
+            f = freq_map.get(al)
+            if f is None:
+                # Try matching normalized prefix
+                f = next((v for k, v in freq_map.items() if k.upper() == al.upper()), 0.025)
+            by_locus[_allele_locus(al)] += f
+        p_uncovered = 1.0
+        for p_sum in by_locus.values():
+            p_capped = min(0.995, max(0.0, p_sum))
+            p_locus_cov = 1.0 - ((1.0 - p_capped) ** 2)
+            p_uncovered *= (1.0 - p_locus_cov)
+        return round((1.0 - p_uncovered) * 100.0, 2)
+
+    c1_pct = _class_cov(alleles_i, AFND_MHC_I_ALLELE_FREQS)
+    c2_pct = _class_cov(alleles_ii, AFND_MHC_II_ALLELE_FREQS)
+    comb_pct = round((1.0 - (1.0 - c1_pct / 100.0) * (1.0 - c2_pct / 100.0)) * 100.0, 2)
+    return {
+        "class_i_pct": c1_pct,
+        "class_ii_pct": c2_pct,
+        "combined_pct": comb_pct,
+        "covered_class_i_alleles_count": len(alleles_i),
+        "covered_class_ii_alleles_count": len(alleles_ii),
+        "covered_class_i_alleles": sorted(alleles_i),
+        "covered_class_ii_alleles": sorted(alleles_ii),
+        "method": "Greedy AFND/IEDB 27-allele diploid Hardy-Weinberg estimate (Bui et al. 2006)",
+    }
+
+
+def _load_handoff_and_roles(
+    run_dir: Path,
+    allow_stale_handoff: bool,
+    cli_context: Optional[str],
+) -> Tuple[str, Dict[str, str], List[str], Optional[Dict[str, Any]]]:
+    """
+    Loads stage1_handoff.json (when present), enforces stale/failed gate unless waived,
+    and resolves parent accession/gene -> 'membrane_cytotoxic' | 'secreted_neutralizing'.
+    """
+    warnings_out: List[str] = []
+    handoff_path = run_dir / "stage1_handoff.json"
+    handoff_data: Optional[Dict[str, Any]] = None
+    vaccine_context = cli_context or "cancer_taa"
+
+    if handoff_path.exists():
+        handoff_data = json.loads(handoff_path.read_text(encoding="utf-8"))
+        st = str(handoff_data.get("run_state_status") or "").upper()
+        step_statuses = handoff_data.get("step_statuses") or {}
+        bad_steps = [k for k, v in step_statuses.items() if str(v).upper() in {"STALE", "FAILED"}]
+        if st == "BLOCKED_STALE_OR_FAILED" or bad_steps:
+            msg = (
+                f"Stage 1 handoff gate blocked execution in {handoff_path} "
+                f"(status={st}, blocked_steps={bad_steps}). Re-run Stage 1 or pass --allow-stale-handoff."
+            )
+            if not allow_stale_handoff:
+                raise RuntimeError(msg)
+            warnings_out.append(f"OVERRIDE (--allow-stale-handoff): {msg}")
+        if not cli_context and handoff_data.get("vaccine_context"):
+            vaccine_context = str(handoff_data["vaccine_context"]).strip()
+
+    roles: Dict[str, str] = {}
+    s1_csv = run_dir / "tables" / "step1_4_prioritized_surface_targets.csv"
+    if s1_csv.exists():
+        with s1_csv.open("r", encoding="utf-8-sig", newline="") as fh:
+            for row in csv.DictReader(fh):
+                acc = str(row.get("uniprot_id") or "").strip().upper()
+                gene = str(row.get("gene_symbol") or "").strip().upper()
+                stier = str(row.get("surface_tier") or "").strip()
+                role = "secreted_neutralizing" if "Tier_2" in stier or "Secreted" in stier else "membrane_cytotoxic"
+                if acc:
+                    roles[acc] = role
+                if gene:
+                    roles[gene] = role
+
+    ecto_csv = run_dir / "tables" / "step2_1a_ectodomains.csv"
+    if ecto_csv.exists():
+        with ecto_csv.open("r", encoding="utf-8-sig", newline="") as fh:
+            for row in csv.DictReader(fh):
+                acc = str(row.get("uniprot_id") or "").strip().upper()
+                gene = str(row.get("parent_gene") or row.get("gene") or "").strip().upper()
+                tcls = str(row.get("topology_class") or "").strip()
+                if "Secreted" in tcls:
+                    role = "secreted_neutralizing"
+                elif "membrane" in tcls.lower():
+                    role = "membrane_cytotoxic"
+                else:
+                    continue
+                if acc and acc not in roles:
+                    roles[acc] = role
+                if gene and gene not in roles:
+                    roles[gene] = role
+
+    return vaccine_context, roles, warnings_out, handoff_data
 
 
 def _parse_position_spans(raw_positions: str) -> List[Tuple[str, int, int]]:
@@ -331,22 +511,20 @@ def shortlist_automated_adaptive(
     targets: Dict[str, int],
     explicit_max_per_protein: int,
     allow_overlap: bool,
-) -> Tuple[List[SelectedEpitopeEntry], Dict[str, int]]:
+    parent_roles: Optional[Dict[str, str]] = None,
+    min_bcell_per_membrane_target: int = 1,
+) -> Tuple[List[SelectedEpitopeEntry], Dict[str, int], Dict[str, str]]:
     """
-    Adaptive Antigen-Balanced Shortlisting:
-    - Computes per-protein cap per class:
-      If `explicit_max_per_protein > 0`, uses that exact cap; otherwise computes
-      `max(1, math.ceil(class_target / N_qualifying_proteins_for_class))` so few proteins
-      contribute multiple top epitopes while many proteins contribute 1 best epitope each.
-    - Enforces within-class non-overlap (CTL vs CTL, HTL vs HTL, B-cell vs B-cell) so
-      T-cell selections do not block biologically valid B-cell epitopes.
-    - Pass 1 selects top non-overlapping candidates respecting the per-protein cap.
-    - Pass 2 fills any remaining class budget slots from top non-overlapping candidates
-      if some proteins lacked non-overlapping peptides.
+    Adaptive Antigen-Balanced Shortlisting with:
+    - Greedy HLA allele-diversity optimization (using IEDB/AFND reference allele frequencies) for CTL/HTL
+    - Membrane target B-cell guarantee (min_bcell_per_membrane_target >= 1 when passing B-cell candidates exist)
+    - Within-class non-overlapping enforcement
     """
     classes = ["MHC-I", "MHC-II", "Linear-B-cell"]
     selected_all: List[SelectedEpitopeEntry] = []
     applied_caps: Dict[str, int] = {}
+    roles_map = parent_roles or {}
+    unmet_balance_notes: Dict[str, str] = {}
 
     for etype in classes:
         budget = max(0, targets.get(etype, 0))
@@ -379,45 +557,113 @@ def shortlist_automated_adaptive(
         class_selected: List[SelectedEpitopeEntry] = []
         used_peptides: Set[str] = set()
         prot_usage: Dict[str, int] = defaultdict(int)
+        covered_alleles: Set[str] = set()
 
-        # Pass 1: Diversity-balanced selection under per_prot_cap (within-class non-overlap)
-        for cand in pool:
-            if len(class_selected) >= budget:
-                break
-            if cand.epitope in used_peptides:
-                continue
-            if not allow_overlap and _is_overlapping_with_selected(cand, class_selected):
-                continue
-
+        def _pick_primary_parent(cand: PassedEpitopeCandidate, respect_cap: bool) -> Optional[Tuple[str, str, str]]:
             eligible_idx: Optional[int] = None
             best_usage = 10**9
             for i, acc in enumerate(cand.parent_accessions):
-                if prot_usage[acc] < per_prot_cap and prot_usage[acc] < best_usage:
+                if respect_cap and prot_usage[acc] >= per_prot_cap:
+                    continue
+                if prot_usage[acc] < best_usage:
                     best_usage = prot_usage[acc]
                     eligible_idx = i
-
             if eligible_idx is None:
-                continue
-
+                return None
             p_id = cand.parent_ids[eligible_idx] if eligible_idx < len(cand.parent_ids) else cand.parent_accessions[eligible_idx]
             p_acc = cand.parent_accessions[eligible_idx]
             p_gene = cand.gene_symbols[eligible_idx] if eligible_idx < len(cand.gene_symbols) else p_acc
+            return p_id, p_acc, p_gene
 
+        # Pre-pass for Linear B-cell: guarantee >= min_bcell_per_membrane_target for membrane_cytotoxic proteins
+        if etype == "Linear-B-cell" and min_bcell_per_membrane_target > 0 and pool:
+            membrane_accs = [
+                acc
+                for acc in sorted(qualifying_accs)
+                if roles_map.get(acc, "membrane_cytotoxic") == "membrane_cytotoxic"
+            ]
+            for m_acc in membrane_accs:
+                if len(class_selected) >= budget:
+                    break
+                if prot_usage[m_acc] >= min_bcell_per_membrane_target:
+                    continue
+                m_cands = [
+                    c for c in pool
+                    if m_acc in c.parent_accessions
+                    and c.epitope not in used_peptides
+                    and (allow_overlap or not _is_overlapping_with_selected(c, class_selected))
+                ]
+                if not m_cands:
+                    unmet_balance_notes[m_acc] = "No non-overlapping Linear B-cell candidate passed Step 2.2b for this membrane target"
+                    continue
+                chosen = m_cands[0]
+                idx_m = chosen.parent_accessions.index(m_acc)
+                p_id = chosen.parent_ids[idx_m] if idx_m < len(chosen.parent_ids) else m_acc
+                p_gene = chosen.gene_symbols[idx_m] if idx_m < len(chosen.gene_symbols) else m_acc
+                prot_usage[m_acc] += 1
+                used_peptides.add(chosen.epitope)
+                class_selected.append(
+                    SelectedEpitopeEntry(
+                        selection_order=0,
+                        class_selection_rank=len(class_selected) + 1,
+                        candidate=chosen,
+                        primary_parent_id=p_id,
+                        primary_accession=m_acc,
+                        primary_gene=p_gene,
+                        selection_reason="Membrane-target B-cell minimum coverage guarantee",
+                    )
+                )
+
+        # Pass 1: Greedy HLA diversity + adaptive balanced selection under per_prot_cap
+        freq_map = AFND_MHC_I_ALLELE_FREQS if etype == "MHC-I" else AFND_MHC_II_ALLELE_FREQS
+        while len(class_selected) < budget:
+            best_cand: Optional[PassedEpitopeCandidate] = None
+            best_parent: Optional[Tuple[str, str, str]] = None
+            best_obj = -1e9
+            for cand in pool:
+                if cand.epitope in used_peptides:
+                    continue
+                if not allow_overlap and _is_overlapping_with_selected(cand, class_selected):
+                    continue
+                parent_pick = _pick_primary_parent(cand, respect_cap=True)
+                if parent_pick is None:
+                    continue
+                if etype in {"MHC-I", "MHC-II"}:
+                    cand_als = _parse_alleles_set(cand.bound_alleles)
+                    new_als = cand_als - covered_alleles
+                    marg_gain = sum(freq_map.get(al, 0.02) for al in new_als)
+                    norm_gain = min(1.0, marg_gain / 0.35) if marg_gain > 0 else 0.0
+                    obj = (0.75 * cand.final_priority_score) + (0.25 * norm_gain)
+                else:
+                    obj = cand.final_priority_score
+                if obj > best_obj:
+                    best_obj = obj
+                    best_cand = cand
+                    best_parent = parent_pick
+            if best_cand is None or best_parent is None:
+                break
+            p_id, p_acc, p_gene = best_parent
             prot_usage[p_acc] += 1
-            used_peptides.add(cand.epitope)
+            used_peptides.add(best_cand.epitope)
+            if etype in {"MHC-I", "MHC-II"}:
+                covered_alleles.update(_parse_alleles_set(best_cand.bound_alleles))
             class_selected.append(
                 SelectedEpitopeEntry(
                     selection_order=0,
                     class_selection_rank=len(class_selected) + 1,
-                    candidate=cand,
+                    candidate=best_cand,
                     primary_parent_id=p_id,
                     primary_accession=p_acc,
                     primary_gene=p_gene,
-                    selection_reason=f"Adaptive balanced top-ranked (cap={per_prot_cap}/protein)",
+                    selection_reason=(
+                        f"Greedy HLA-diverse & antigen-balanced (cap={per_prot_cap}/protein)"
+                        if etype in {"MHC-I", "MHC-II"}
+                        else f"Adaptive balanced top-ranked (cap={per_prot_cap}/protein)"
+                    ),
                 )
             )
 
-        # Pass 2: Fill remaining budget slots with next best non-overlapping safe candidates in same class
+        # Pass 2: Fill remaining budget slots with next best non-overlapping safe candidates
         if len(class_selected) < budget:
             for cand in pool:
                 if len(class_selected) >= budget:
@@ -450,7 +696,7 @@ def shortlist_automated_adaptive(
     for idx, entry in enumerate(selected_all, start=1):
         entry.selection_order = idx
 
-    return selected_all, applied_caps
+    return selected_all, applied_caps, unmet_balance_notes
 
 
 def shortlist_researcher_custom(
@@ -508,6 +754,9 @@ def compute_protein_selection_summary(
     all_parents: Sequence[Tuple[str, str, str]],
     passed_items: Sequence[PassedEpitopeCandidate],
     selected_entries: Sequence[SelectedEpitopeEntry],
+    parent_roles: Optional[Dict[str, str]] = None,
+    excluded_senolytic_accs: Optional[Set[str]] = None,
+    allow_overlap: bool = False,
 ) -> List[Dict[str, Any]]:
     avail: Dict[Tuple[str, str], int] = defaultdict(int)
     for c in passed_items:
@@ -516,21 +765,47 @@ def compute_protein_selection_summary(
 
     sel_primary: Dict[Tuple[str, str], int] = defaultdict(int)
     sel_peptides: Dict[str, List[str]] = defaultdict(list)
+    sel_by_class: Dict[str, List[SelectedEpitopeEntry]] = defaultdict(list)
     for e in selected_entries:
         sel_primary[(e.primary_accession, e.candidate.epitope_type)] += 1
         sel_peptides[e.primary_accession].append(f"{e.candidate.epitope} ({e.candidate.epitope_type})")
+        sel_by_class[e.candidate.epitope_type].append(e)
 
+    roles_map = parent_roles or {}
+    excl_sen = excluded_senolytic_accs or set()
     rows: List[Dict[str, Any]] = []
     for pid, acc, gene in all_parents:
         s_i = sel_primary[(acc, "MHC-I")]
         s_ii = sel_primary[(acc, "MHC-II")]
         s_b = sel_primary[(acc, "Linear-B-cell")]
         tot_sel = s_i + s_ii + s_b
+        role = roles_map.get(acc.upper()) or roles_map.get(gene.upper()) or "membrane_cytotoxic"
+
+        zero_reasons: List[str] = []
+        for etype, sel_cnt in (("MHC-I", s_i), ("MHC-II", s_ii), ("Linear-B-cell", s_b)):
+            if sel_cnt > 0:
+                continue
+            if acc.upper() in excl_sen:
+                zero_reasons.append(f"{etype}: Excluded in senolytic mode (Tier 2 secreted; pass --allow-secreted-senolytic)")
+            elif avail[(acc, etype)] == 0:
+                zero_reasons.append(f"{etype}: 0 candidates passed Step 2.2b safety/prediction gates")
+            else:
+                non_ov_left = [
+                    c for c in passed_items
+                    if c.epitope_type == etype and acc in c.parent_accessions
+                    and (allow_overlap or not _is_overlapping_with_selected(c, sel_by_class[etype]))
+                ]
+                if not non_ov_left:
+                    zero_reasons.append(f"{etype}: Passing candidate(s) overlapped an already-selected higher-scoring epitope")
+                else:
+                    zero_reasons.append(f"{etype}: Outranked under class budget cap ({avail[(acc, etype)]} available)")
+
         rows.append(
             {
                 "parent_id": pid,
                 "uniprot_accession": acc,
                 "gene_symbol": gene,
+                "mechanism_role": role,
                 "safe_passed_mhc_i": avail[(acc, "MHC-I")],
                 "selected_mhc_i": s_i,
                 "safe_passed_mhc_ii": avail[(acc, "MHC-II")],
@@ -539,6 +814,7 @@ def compute_protein_selection_summary(
                 "selected_bcell": s_b,
                 "total_selected_epitopes": tot_sel,
                 "contributed_to_vaccine": "YES" if tot_sel > 0 else "NO",
+                "zero_epitope_reasons": " | ".join(zero_reasons) if zero_reasons else "All classes represented",
                 "selected_epitope_sequences": "; ".join(sel_peptides[acc]),
             }
         )
@@ -786,7 +1062,7 @@ def generate_shortlisting_figure(
                     va="center",
                     fontsize=7.3,
                     color=c_color,
-                    fontweight="semibold",
+                    fontweight="bold",
                     bbox=dict(boxstyle="round,pad=0.18", fc="white", ec=c_color, alpha=0.88, lw=0.6),
                     zorder=4,
                 )
@@ -889,17 +1165,30 @@ def write_step_summary_markdown(
         )
 
     sq = metrics_payload.get("sequence_quality_summary", {})
+    cov = metrics_payload.get("estimated_population_coverage", {})
+    zero_lines = [
+        f"- **{r['gene_symbol']} (`{r['uniprot_accession']}`, {r.get('mechanism_role', 'membrane_cytotoxic')}):** {r.get('zero_epitope_reasons', '')}"
+        for r in protein_rows
+        if r.get("zero_epitope_reasons") and r.get("zero_epitope_reasons") != "All classes represented"
+    ]
+    zero_md = "\n".join(zero_lines) if zero_lines else "- Every target contributed epitopes in all 3 classes."
+
     md_text = f"""# Step 2.2c: Final Vaccine Epitope Shortlisting & Master Table
 
-- **Status:** `{metrics_payload['status']}` (`qc_status`: `{metrics_payload['qc_status']}`).
+- **Status:** `{metrics_payload['status']}` (`qc_status`: `{metrics_payload['qc_status']}`) | **Vaccine Context:** `{p.get('vaccine_context', 'cancer_taa')}`.
 - **Selection Mode:** `{p['selection_mode']}`.
 - **Selected Vaccine-Ready Epitopes:** **MHC-I (CTL): {c['selected_mhc_i']}**, **MHC-II (HTL): {c['selected_mhc_ii']}**, **Linear B-Cell: {c['selected_bcell']}** (Total: **{c['total_selected_epitopes']}** epitopes across **{c['contributing_proteins_count']}** / {c['total_parent_proteins']} parent proteins).
+- **Estimated Global HLA Population Coverage (Greedy AFND/IEDB):** Class I = **{cov.get('class_i_pct', 0.0)}%** | Class II = **{cov.get('class_ii_pct', 0.0)}%** | Combined = **{cov.get('combined_pct', 0.0)}%**.
 - **Adaptive Per-Protein Caps Applied:** MHC-I max `{p['applied_cap_mhc_i']}`/protein; MHC-II max `{p['applied_cap_mhc_ii']}`/protein; Linear B-Cell max `{p['applied_cap_bcell']}`/protein (within-class non-overlapping enforced: `{not p['allow_overlap']}`).
-- **Selected Epitope Sequence Quality Summary:** MHC-II IFN-γ Inducers **{sq.get('selected_mhc_ii_ifng_inducers', 0)}/{c['selected_mhc_ii']}** (**{sq.get('selected_mhc_ii_ifng_inducer_pct', 0.0)}%**); MHC-I High Processing Readiness **{sq.get('selected_mhc_i_high_processing', 0)}/{c['selected_mhc_i']}** (**{sq.get('selected_mhc_i_high_processing_pct', 0.0)}%**, Moderate: {sq.get('selected_mhc_i_moderate_processing', 0)}); N-glycosylation (`N[^P][ST]`) motif overlap **{sq.get('selected_nglyc_overlap_count', 0)}/{c['total_selected_epitopes']}** (**{sq.get('selected_nglyc_overlap_pct', 0.0)}%**).{ext_md}
+- **Selected Epitope Sequence Quality Summary:** MHC-II IFN-g Inducers **{sq.get('selected_mhc_ii_ifng_inducers', 0)}/{c['selected_mhc_ii']}** (**{sq.get('selected_mhc_ii_ifng_inducer_pct', 0.0)}%**); MHC-I High Processing Readiness **{sq.get('selected_mhc_i_high_processing', 0)}/{c['selected_mhc_i']}** (**{sq.get('selected_mhc_i_high_processing_pct', 0.0)}%**, Moderate: {sq.get('selected_mhc_i_moderate_processing', 0)}); N-glycosylation (`N[^P][ST]`) motif overlap **{sq.get('selected_nglyc_overlap_count', 0)}/{c['total_selected_epitopes']}** (**{sq.get('selected_nglyc_overlap_pct', 0.0)}%**).{ext_md}
 
 ## Per-Protein Epitope Contribution Breakdown
 
 {prot_table_md}
+
+## Zero-Epitope Class Audit Reasons
+
+{zero_md}
 
 ## Output Files (Handoff to Step 2.2d & Step 2.3)
 
@@ -926,22 +1215,50 @@ def parse_args() -> argparse.Namespace:
         help="Optional path to step2_2b_epitope_screening_passed.csv (default: <run-dir>/tables/step2_2b_epitope_screening_passed.csv).",
     )
     parser.add_argument(
+        "--max-ctl",
         "--target-ctl",
-        type=int,
-        default=10,
-        help="Target number of non-overlapping MHC-I (CTL) epitopes in Option 1 (default: 10).",
-    )
-    parser.add_argument(
-        "--target-htl",
-        type=int,
-        default=10,
-        help="Target number of non-overlapping MHC-II (HTL) epitopes in Option 1 (default: 10).",
-    )
-    parser.add_argument(
-        "--target-bcell",
+        dest="target_ctl",
         type=int,
         default=6,
-        help="Target number of non-overlapping Linear B-cell epitopes in Option 1 (default: 6).",
+        help="Compact MHC-I (CTL) epitope budget in Option 1 (default: 6).",
+    )
+    parser.add_argument(
+        "--max-htl",
+        "--target-htl",
+        dest="target_htl",
+        type=int,
+        default=6,
+        help="Compact MHC-II (HTL) epitope budget in Option 1 (default: 6).",
+    )
+    parser.add_argument(
+        "--max-bcell",
+        "--target-bcell",
+        dest="target_bcell",
+        type=int,
+        default=4,
+        help="Compact Linear B-cell epitope budget in Option 1 (default: 4).",
+    )
+    parser.add_argument(
+        "--min-bcell-per-membrane-target",
+        type=int,
+        default=1,
+        help="Minimum Linear B-cell epitopes guaranteed per membrane_cytotoxic target when passing candidates exist (default: 1).",
+    )
+    parser.add_argument(
+        "--vaccine-context",
+        choices=["cancer_taa", "senolytic", "host_surfaceome"],
+        default=None,
+        help="Override vaccine context (otherwise inherited from stage1_handoff.json or defaults to cancer_taa).",
+    )
+    parser.add_argument(
+        "--allow-secreted-senolytic",
+        action="store_true",
+        help="In senolytic mode, allow Tier 2 secreted_neutralizing targets (default: restricted to Tier 1 membrane targets).",
+    )
+    parser.add_argument(
+        "--allow-stale-handoff",
+        action="store_true",
+        help="Allow proceeding even if stage1_handoff.json reports STALE or FAILED Stage 1 steps.",
     )
     parser.add_argument(
         "--max-per-protein-per-class",
@@ -981,6 +1298,9 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> int:
+    started_at_utc = utc_now_iso()
+    t0 = time.monotonic()
+
     args = parse_args()
     run_dir = Path(args.run_dir)
     tables_dir = run_dir / "tables"
@@ -991,22 +1311,48 @@ def main() -> int:
     for d in (tables_dir, seqs_dir, metrics_dir, figs_dir):
         d.mkdir(parents=True, exist_ok=True)
 
+    vaccine_context, parent_roles, handoff_warns, handoff_data = _load_handoff_and_roles(
+        run_dir=run_dir,
+        allow_stale_handoff=args.allow_stale_handoff,
+        cli_context=args.vaccine_context,
+    )
+
     passed_csv = Path(args.passed_csv) if args.passed_csv else (tables_dir / "step2_2b_epitope_screening_passed.csv")
     raw_csv = tables_dir / "step2_2b_epitope_screening_raw.csv"
 
-    passed_items = load_passed_epitopes_csv(passed_csv)
-    if not passed_items:
+    all_passed_items = load_passed_epitopes_csv(passed_csv)
+    if not all_passed_items:
         raise RuntimeError(f"No passed epitopes found in {passed_csv}.")
 
-    all_parents = load_all_parent_proteins(run_dir, passed_items)
+    all_parents = load_all_parent_proteins(run_dir, all_passed_items)
+
+    # In senolytic mode, restrict default pool to Tier 1 membrane_cytotoxic targets unless --allow-secreted-senolytic
+    excluded_senolytic_accs: Set[str] = set()
+    if vaccine_context == "senolytic" and not args.allow_secreted_senolytic:
+        for _, acc, gene in all_parents:
+            role = parent_roles.get(acc.upper()) or parent_roles.get(gene.upper()) or "membrane_cytotoxic"
+            if role == "secreted_neutralizing":
+                excluded_senolytic_accs.add(acc.upper())
+        passed_items = [
+            c for c in all_passed_items
+            if any(a.upper() not in excluded_senolytic_accs for a in c.parent_accessions)
+        ]
+        if excluded_senolytic_accs:
+            handoff_warns.append(
+                f"Senolytic Tier-1 membrane lock excluded {len(excluded_senolytic_accs)} Tier-2 secreted target(s) "
+                f"(pass --allow-secreted-senolytic to include): {', '.join(sorted(excluded_senolytic_accs))}"
+            )
+    else:
+        passed_items = all_passed_items
 
     custom_seqs = parse_researcher_selected_sequences(args.selected_epitopes, args.selected_file)
+    unmet_balance_notes: Dict[str, str] = {}
     if custom_seqs:
         print(
             f"[Step 2.2c] Option 2: Verifying {len(custom_seqs)} researcher-selected epitope sequences...",
             flush=True,
         )
-        selected_entries = shortlist_researcher_custom(passed_items, raw_csv, custom_seqs)
+        selected_entries = shortlist_researcher_custom(all_passed_items, raw_csv, custom_seqs)
         applied_caps = {"MHC-I": 0, "MHC-II": 0, "Linear-B-cell": 0}
         mode_label = "Option 2: Researcher-Selected Sequences (Verified Against Step 2.2b)"
     else:
@@ -1016,19 +1362,28 @@ def main() -> int:
             "Linear-B-cell": args.target_bcell,
         }
         print(
-            f"[Step 2.2c] Option 1: Running adaptive antigen-balanced shortlisting "
-            f"(targets: CTL={args.target_ctl}, HTL={args.target_htl}, B-cell={args.target_bcell})...",
+            f"[Step 2.2c] Option 1 ({vaccine_context}): Greedy HLA-diverse & membrane-balanced shortlisting "
+            f"(max CTL={args.target_ctl}, HTL={args.target_htl}, B-cell={args.target_bcell})...",
             flush=True,
         )
-        selected_entries, applied_caps = shortlist_automated_adaptive(
+        selected_entries, applied_caps, unmet_balance_notes = shortlist_automated_adaptive(
             passed_items=passed_items,
             targets=targets,
             explicit_max_per_protein=args.max_per_protein_per_class,
             allow_overlap=args.allow_overlap,
+            parent_roles=parent_roles,
+            min_bcell_per_membrane_target=args.min_bcell_per_membrane_target,
         )
-        mode_label = "Option 1: Automated Top-Ranked & Adaptive Antigen-Balanced Shortlisting"
+        mode_label = "Option 1: Automated Greedy HLA-Diverse & Membrane-Balanced Shortlisting"
 
-    protein_rows = compute_protein_selection_summary(all_parents, passed_items, selected_entries)
+    protein_rows = compute_protein_selection_summary(
+        all_parents,
+        all_passed_items,
+        selected_entries,
+        parent_roles=parent_roles,
+        excluded_senolytic_accs=excluded_senolytic_accs,
+        allow_overlap=args.allow_overlap,
+    )
 
     master_csv = tables_dir / "step2_2c_master_selected_epitopes.csv"
     prot_summary_csv = tables_dir / "step2_2c_protein_selection_summary.csv"
@@ -1066,6 +1421,14 @@ def main() -> int:
 
     sel_mhc_i = [e for e in selected_entries if e.candidate.epitope_type == "MHC-I"]
     sel_mhc_ii = [e for e in selected_entries if e.candidate.epitope_type == "MHC-II"]
+    alleles_i_cov: Set[str] = set()
+    for e in sel_mhc_i:
+        alleles_i_cov.update(_parse_alleles_set(e.candidate.bound_alleles))
+    alleles_ii_cov: Set[str] = set()
+    for e in sel_mhc_ii:
+        alleles_ii_cov.update(_parse_alleles_set(e.candidate.bound_alleles))
+    est_pop_cov = estimate_population_coverage(alleles_i_cov, alleles_ii_cov)
+
     n_ifng_ind = sum(1 for e in sel_mhc_ii if e.candidate.ifng_verdict == "Inducer")
     n_high_proc = sum(1 for e in sel_mhc_i if e.candidate.processing_readiness == "High")
     n_mod_proc = sum(1 for e in sel_mhc_i if e.candidate.processing_readiness == "Moderate")
@@ -1082,9 +1445,11 @@ def main() -> int:
     }
 
     run_status = "PASS" if len(selected_entries) > 0 else "WARN"
-    warnings_list: List[str] = [str(w).strip() for w in (args.external_warning or []) if str(w).strip()]
+    warnings_list: List[str] = handoff_warns + [str(w).strip() for w in (args.external_warning or []) if str(w).strip()]
     if len(selected_entries) == 0:
         warnings_list.append("0 epitopes selected in Step 2.2c.")
+    for m_acc, b_note in unmet_balance_notes.items():
+        warnings_list.append(f"Membrane B-cell balancing ({m_acc}): {b_note}")
     bcell_nglyc = [
         e.candidate.epitope
         for e in selected_entries
@@ -1103,7 +1468,13 @@ def main() -> int:
     if ext_verification_summary is not None:
         tables_list.append(ext_verification_summary["external_scores_csv"])
 
-    metrics_payload = {
+    zero_epitope_reasons = {
+        r["gene_symbol"]: r["zero_epitope_reasons"]
+        for r in protein_rows
+        if r.get("zero_epitope_reasons") and r.get("zero_epitope_reasons") != "All classes represented"
+    }
+
+    metrics_payload: Dict[str, Any] = {
         "step": "2.2c_epitope_shortlisting",
         "step_name": "Final Vaccine Epitope Shortlisting & Master Table",
         "status": run_status,
@@ -1111,9 +1482,12 @@ def main() -> int:
         "input_passed_csv": str(passed_csv),
         "parameters": {
             "selection_mode": mode_label,
+            "vaccine_context": vaccine_context,
+            "allow_secreted_senolytic": bool(args.allow_secreted_senolytic),
             "target_ctl": args.target_ctl,
             "target_htl": args.target_htl,
             "target_bcell": args.target_bcell,
+            "min_bcell_per_membrane_target": args.min_bcell_per_membrane_target,
             "explicit_max_per_protein_per_class": args.max_per_protein_per_class,
             "applied_cap_mhc_i": applied_caps["MHC-I"],
             "applied_cap_mhc_ii": applied_caps["MHC-II"],
@@ -1121,7 +1495,8 @@ def main() -> int:
             "allow_overlap": args.allow_overlap,
         },
         "counts": {
-            "input_safe_passed_epitopes": len(passed_items),
+            "input_safe_passed_epitopes": len(all_passed_items),
+            "eligible_after_context_filter": len(passed_items),
             "total_parent_proteins": len(protein_rows),
             "contributing_proteins_count": contrib_prots,
             "selected_mhc_i": sel_ctl,
@@ -1129,6 +1504,8 @@ def main() -> int:
             "selected_bcell": sel_bc,
             "total_selected_epitopes": len(selected_entries),
         },
+        "estimated_population_coverage": est_pop_cov,
+        "zero_epitope_reasons": zero_epitope_reasons,
         "sequence_quality_summary": sequence_quality_summary,
         "outputs": {
             "tables": tables_list,
@@ -1143,8 +1520,17 @@ def main() -> int:
     }
     if ext_verification_summary is not None:
         metrics_payload["external_server_verification"] = ext_verification_summary
+    metrics_payload["execution_telemetry"] = build_execution_telemetry(
+        started_at_utc=started_at_utc,
+        ended_at_utc=utc_now_iso(),
+        elapsed_seconds=time.monotonic() - t0,
+        cli_args=vars(args),
+        warnings=warnings_list,
+        fallbacks_used=[],
+        input_files=[passed_csv],
+    )
 
-    metrics_path.write_text(json.dumps(metrics_payload, indent=2), encoding="utf-8")
+    write_json_atomic(metrics_path, metrics_payload)
     update_figure_captions_json(figs_dir, fig_path.name, metrics_payload)
     write_step_summary_markdown(summary_md_path, metrics_payload, protein_rows)
     print(

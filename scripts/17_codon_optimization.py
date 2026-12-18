@@ -91,6 +91,22 @@ DEFAULT_AVOID_MOTIFS: Dict[str, str] = {
 }
 
 BASELINE_METHOD_NAME = "deterministic_uniform_nonrare_synonymous_w_ge_0.10"
+ECOLI_RARE_CODONS = {"AGG", "AGA", "ATA", "CTA", "CGA", "CCC"}
+
+
+def compute_rare_codon_fraction(dna: str) -> float:
+    """Fraction of sense codons belonging to E. coli rare codons (AGG, AGA, AUA, CUA, CGA, CCC)."""
+    dna_u = re.sub(r"[^ACGT]", "", dna.upper()).replace("U", "T")
+    total = 0
+    rare = 0
+    for i in range(0, len(dna_u) - 2, 3):
+        codon = dna_u[i : i + 3]
+        if codon in STOP_CODONS:
+            break
+        total += 1
+        if codon in ECOLI_RARE_CODONS:
+            rare += 1
+    return round(rare / max(1, total), 4)
 MRNA_5P_WINDOW_NT = 54
 MRNA_5P_DG_WARN_THRESHOLD = -15.0
 
@@ -382,6 +398,124 @@ def optimize_sequence_jcat(
         if not fixed_any:
             break
 
+    return codons, substitutions
+
+
+def optimize_sequence_harmonized(
+    protein_seq: str,
+    avoid_motifs: Dict[str, str],
+    seed: int = 42,
+) -> Tuple[str, int]:
+    """
+    Harmonized E. coli K-12 codon sampling (deterministic seed) targeting:
+      - 0.80 <= CAI <= 0.92
+      - rare-codon fraction < 5% (AGG, AGA, ATA/AUA, CTA/CUA, CGA, CCC)
+      - GC content 45-58%
+      - 0 internal cloning restriction sites / avoided motifs
+    """
+    rng = random.Random(seed)
+    codons: List[str] = []
+    for aa in protein_seq:
+        if aa not in ECOLI_K12_WEIGHTS:
+            raise ValueError(f"Unsupported amino acid '{aa}' in construct sequence.")
+        items = [(c, w) for c, w in sorted(ECOLI_K12_WEIGHTS[aa].items()) if c not in ECOLI_RARE_CODONS]
+        if not items:
+            items = sorted(ECOLI_K12_WEIGHTS[aa].items())
+        choices = [c for c, _ in items]
+        weights = [w ** 1.35 for _, w in items]
+        codons.append(rng.choices(choices, weights=weights, k=1)[0])
+
+    # Tune CAI into [0.80, 0.92] and GC% into [45.0, 58.0] without introducing rare codons
+    for _ in range(len(codons) * 3):
+        dna_now = "".join(codons) + "TAA"
+        cur_cai = compute_cai(dna_now)
+        cur_gc = compute_gc_pct(dna_now)
+        if 0.80 <= cur_cai <= 0.92 and 45.0 <= cur_gc <= 58.0:
+            break
+
+        changed = False
+        indices = list(range(len(codons)))
+        rng.shuffle(indices)
+        for ci in indices:
+            aa = protein_seq[ci]
+            cur_c = codons[ci]
+            cur_w = ECOLI_K12_WEIGHTS[aa][cur_c]
+            cur_c_gc = cur_c.count("G") + cur_c.count("C")
+            alts = [(c, w) for c, w in ECOLI_K12_WEIGHTS[aa].items() if c != cur_c and c not in ECOLI_RARE_CODONS]
+            if not alts:
+                continue
+
+            best_alt = None
+            if cur_cai < 0.80:
+                higher = [(w, c) for c, w in alts if w > cur_w]
+                if higher:
+                    higher.sort(reverse=True)
+                    best_alt = higher[0][1]
+            elif cur_cai > 0.92:
+                lower = [(w, c) for c, w in alts if 0.25 <= w < cur_w]
+                if lower:
+                    lower.sort(reverse=True)
+                    best_alt = lower[0][1]
+            elif cur_gc < 45.0:
+                gc_up = [(c.count("G") + c.count("C"), w, c) for c, w in alts if (c.count("G") + c.count("C")) > cur_c_gc and w >= 0.25]
+                if gc_up:
+                    gc_up.sort(reverse=True)
+                    best_alt = gc_up[0][2]
+            elif cur_gc > 58.0:
+                gc_dn = [(c.count("G") + c.count("C"), -w, c) for c, w in alts if (c.count("G") + c.count("C")) < cur_c_gc and w >= 0.25]
+                if gc_dn:
+                    gc_dn.sort()
+                    best_alt = gc_dn[0][2]
+
+            if best_alt is not None:
+                codons[ci] = best_alt
+                changed = True
+                break
+        if not changed:
+            break
+
+    # Eliminate avoided cloning restriction sites & RBS motifs
+    substitutions = 0
+    for _ in range(50):
+        dna = "".join(codons) + "TAA"
+        hits = find_avoided_motifs(dna, avoid_motifs)
+        if not hits:
+            break
+        fixed_any = False
+        for motif_name, pos_list in hits.items():
+            motif_len = len(avoid_motifs[motif_name])
+            for pos1 in pos_list:
+                start_nt = pos1 - 1
+                end_nt = start_nt + motif_len
+                c_start = max(0, start_nt // 3)
+                c_end = min(len(codons) - 1, (end_nt - 1) // 3)
+
+                best_choice: Optional[Tuple[float, int, str]] = None
+                for ci in range(c_start, c_end + 1):
+                    aa = protein_seq[ci]
+                    cur_c = codons[ci]
+                    for alt_c, w in sorted(ECOLI_K12_WEIGHTS[aa].items(), key=lambda kv: -kv[1]):
+                        if alt_c == cur_c or alt_c in ECOLI_RARE_CODONS:
+                            continue
+                        trial = codons.copy()
+                        trial[ci] = alt_c
+                        trial_dna = "".join(trial) + "TAA"
+                        local_slice = trial_dna[max(0, start_nt - 6) : min(len(trial_dna), end_nt + 6)]
+                        if avoid_motifs[motif_name] not in local_slice:
+                            if best_choice is None or w > best_choice[0]:
+                                best_choice = (w, ci, alt_c)
+                            break
+                if best_choice is not None:
+                    _, ci, alt_c = best_choice
+                    codons[ci] = alt_c
+                    substitutions += 1
+                    fixed_any = True
+                    break
+            if fixed_any:
+                break
+        if not fixed_any:
+            break
+
     return "".join(codons) + "TAA", substitutions
 
 
@@ -508,7 +642,7 @@ def generate_codon_optimization_figure(
     ax0.set_ylim(0.0, 1.06)
     ax0.set_xlabel("Coding Sequence Position (bp)")
     ax0.set_ylabel("Codon Adaptation Index (CAI)")
-    ax0.set_title(f"A. E. coli K-12 CAI Profile ({cid} — {adj_name})")
+    ax0.set_title(f"A. E. coli K-12 CAI Profile ({cid} - {adj_name})")
     ax0.legend(
         frameon=True,
         facecolor="white",
@@ -523,8 +657,8 @@ def generate_codon_optimization_figure(
     # --- Panel B: Sliding-Window GC Content (%) Profile ---
     ax1 = axes[1]
     _add_domain_bands(ax1, y_text=82.8, va="top")
-    ax1.axhspan(30.0, 70.0, color="#e0f2fe", alpha=0.55, label="Acceptable GC Range (30%–70%)")
-    ax1.axhspan(45.0, 60.0, color="#bae6fd", alpha=0.45, label="Ideal E. coli GC Band (45%–60%)")
+    ax1.axhspan(30.0, 70.0, color="#e0f2fe", alpha=0.55, label="Acceptable GC Range (30%-70%)")
+    ax1.axhspan(45.0, 60.0, color="#bae6fd", alpha=0.45, label="Ideal E. coli GC Band (45%-60%)")
     ax1.plot(x_bp, b_gc, color="#64748b", lw=1.5, ls="--", label=f"Baseline GC ({summary['baseline_gc_pct']:.2f}%)")
     ax1.plot(x_bp, a_gc, color="#1d4ed8", lw=2.1, label=f"Optimized GC ({summary['optimized_gc_pct']:.2f}%)")
     ax1.set_xlim(1, x_max)
@@ -576,6 +710,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--min-cai", type=float, default=0.80, help="Minimum CAI for PASS (default: 0.80).")
     parser.add_argument(
+        "--cai-mode",
+        choices=["harmonized", "max"],
+        default="harmonized",
+        help="Codon optimization mode: 'harmonized' (weighted sampling targeting CAI 0.80-0.92, GC 45-58%%, <5%% rare codons) or 'max' (highest-frequency codon selection) (default: harmonized).",
+    )
+    parser.add_argument(
         "--balanced-sampling",
         action="store_true",
         default=False,
@@ -614,6 +754,15 @@ def main() -> int:
         optimized_dna = re.sub(r"[^ACGT]", "", "".join(lines).upper())
         source_mode = f"External JCat Server ({jcat_path.name})"
         avoidance_subs = 0
+        resolved_cai_mode = "external"
+    elif args.cai_mode == "harmonized" and not args.balanced_sampling:
+        optimized_dna, avoidance_subs = optimize_sequence_harmonized(
+            target_prot,
+            DEFAULT_AVOID_MOTIFS,
+            seed=args.seed,
+        )
+        resolved_cai_mode = "harmonized"
+        source_mode = f"Built-in Harmonized Codon Sampling (seed={args.seed}, target CAI 0.80-0.92, GC 45-58%, E. coli K-12)"
     else:
         optimized_dna, avoidance_subs = optimize_sequence_jcat(
             target_prot,
@@ -621,6 +770,7 @@ def main() -> int:
             balanced_sampling=args.balanced_sampling,
             seed=args.seed,
         )
+        resolved_cai_mode = "max" if not args.balanced_sampling else "balanced_sampling"
         if args.balanced_sampling:
             source_mode = f"Built-in JCat Balanced Sampling (w_i-proportional, seed={args.seed}, E. coli K-12)"
         else:
@@ -638,7 +788,9 @@ def main() -> int:
     opt_cai = compute_cai(optimized_dna)
     base_gc = compute_gc_pct(baseline_dna)
     opt_gc = compute_gc_pct(optimized_dna)
+    rare_codon_fraction = compute_rare_codon_fraction(optimized_dna)
     remaining_motifs = find_avoided_motifs(optimized_dna, DEFAULT_AVOID_MOTIFS)
+    internal_site_counts = {name: len(pos_list) for name, pos_list in remaining_motifs.items()}
     qc_metrics = compute_sequence_qc_metrics(optimized_dna, mrna_5p_window_nt=MRNA_5P_WINDOW_NT)
 
     # Save optimized CDS FASTA
@@ -655,12 +807,14 @@ def main() -> int:
         "construct_id": cid,
         "adjuvant_name": adj_name,
         "host_organism": "Escherichia coli (strain K-12)",
+        "cai_mode": resolved_cai_mode,
         "optimization_source": source_mode,
         "protein_length_aa": len(target_prot),
         "includes_6xHis_tag": use_his,
         "optimized_length_bp": len(optimized_dna),
         "baseline_cai": base_cai,
         "optimized_cai": opt_cai,
+        "rare_codon_fraction": rare_codon_fraction,
         "baseline_gc_pct": base_gc,
         "optimized_gc_pct": opt_gc,
         "motif_avoidance_substitutions": avoidance_subs,
@@ -726,8 +880,14 @@ def main() -> int:
         "qc_status": run_status,
         "construct_id": cid,
         "adjuvant_name": adj_name,
+        "cai_mode": resolved_cai_mode,
+        "cai": opt_cai,
+        "rare_codon_fraction": rare_codon_fraction,
+        "gc_content": opt_gc,
+        "internal_restriction_site_counts": internal_site_counts,
         "parameters": {
             "host_organism": "Escherichia coli (strain K-12)",
+            "cai_mode": resolved_cai_mode,
             "optimization_source": source_mode,
             "baseline_method": BASELINE_METHOD_NAME,
             "balanced_sampling": bool(args.balanced_sampling),

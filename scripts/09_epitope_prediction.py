@@ -130,6 +130,8 @@ class FastaRecord:
     header: str
     seq_id: str
     sequence: str
+    segment_id: str = ""
+    parent_gene: str = ""
 
 
 @dataclass
@@ -147,6 +149,8 @@ class RawPredictionHit:
     threshold: Optional[float]
     predictor: str
     source_table: str
+    segment_id: str = ""
+    parent_gene: str = ""
 
 
 @dataclass
@@ -155,6 +159,8 @@ class AggregatedEpitope:
     epitope: str
     length: int
     parent_ids: List[str] = field(default_factory=list)
+    segment_ids: List[str] = field(default_factory=list)
+    parent_genes: List[str] = field(default_factory=list)
     parent_positions: List[str] = field(default_factory=list)
     alleles: List[str] = field(default_factory=list)
     scores: List[float] = field(default_factory=list)
@@ -163,6 +169,45 @@ class AggregatedEpitope:
     predictor: str = ""
     composite_priority_score: float = 0.0
     rank_order: int = 0
+
+
+UNIPROT_ACC_TOKEN_RE = re.compile(
+    r"^(?:[OPQ][0-9][A-Z0-9]{3}[0-9]|[A-NR-Z][0-9](?:[A-Z][A-Z0-9]{2}[0-9]){1,2})$",
+    re.IGNORECASE,
+)
+
+
+def _parse_parent_metadata(seq_id: str, header: str = "") -> Tuple[str, str, str, str]:
+    """
+    Extract (segment_id, parent_gene, uniprot_accession, gene_symbol) from FASTA seq_id/header.
+    Supports multi-segment headers like `<GENE>_EC1|<UNIPROT>|parent_gene=<GENE>|...`
+    as well as legacy `<UNIPROT>|<GENE>` headers.
+    """
+    src = header.strip() if header.strip() else seq_id.strip()
+    parts = [p.strip() for p in re.split(r"[|\s]+", src) if p.strip()]
+    seg_id = parts[0] if parts else seq_id.strip()
+    parent_gene = ""
+    acc = ""
+    for p in parts:
+        low = p.lower()
+        if low.startswith("parent_gene=") and not parent_gene:
+            parent_gene = p.split("=", 1)[1].strip()
+        elif not acc and UNIPROT_ACC_TOKEN_RE.match(p):
+            acc = p.upper()
+    if not acc:
+        if len(parts) >= 2 and "=" not in parts[1]:
+            acc = parts[1]
+        else:
+            acc = seg_id
+    if not parent_gene:
+        if "_EC" in seg_id.upper():
+            parent_gene = re.sub(r"_EC\d+$", "", seg_id, flags=re.IGNORECASE)
+        elif len(parts) >= 2 and not UNIPROT_ACC_TOKEN_RE.match(parts[1]) and "=" not in parts[1]:
+            parent_gene = parts[1]
+        else:
+            parent_gene = acc
+    gene_symbol = parent_gene or acc
+    return seg_id, parent_gene, acc, gene_symbol
 
 
 def parse_fasta(fasta_path: Path) -> List[FastaRecord]:
@@ -181,11 +226,15 @@ def parse_fasta(fasta_path: Path) -> List[FastaRecord]:
                 if cur_header is not None:
                     seq_str = re.sub(r"[^A-Za-z]", "", "".join(cur_seq)).upper()
                     if seq_str:
+                        sid = cur_header.split()[0]
+                        seg_id, pg, _, _ = _parse_parent_metadata(sid, cur_header)
                         records.append(
                             FastaRecord(
                                 header=cur_header,
-                                seq_id=cur_header.split()[0],
+                                seq_id=sid,
                                 sequence=seq_str,
+                                segment_id=seg_id,
+                                parent_gene=pg,
                             )
                         )
                 cur_header = line[1:].strip()
@@ -196,11 +245,15 @@ def parse_fasta(fasta_path: Path) -> List[FastaRecord]:
     if cur_header is not None:
         seq_str = re.sub(r"[^A-Za-z]", "", "".join(cur_seq)).upper()
         if seq_str:
+            sid = cur_header.split()[0]
+            seg_id, pg, _, _ = _parse_parent_metadata(sid, cur_header)
             records.append(
                 FastaRecord(
                     header=cur_header,
-                    seq_id=cur_header.split()[0],
+                    seq_id=sid,
                     sequence=seq_str,
+                    segment_id=seg_id,
+                    parent_gene=pg,
                 )
             )
     return records
@@ -701,6 +754,8 @@ def _predict_single_mhc_i(
                     threshold=max_percentile_rank,
                     predictor=predictor,
                     source_table=t_name,
+                    segment_id=parent.segment_id or _parse_parent_metadata(parent.seq_id, parent.header)[0],
+                    parent_gene=parent.parent_gene or _parse_parent_metadata(parent.seq_id, parent.header)[1],
                 )
             )
     _save_cached_hits(cache_file, seq_hits)
@@ -823,6 +878,8 @@ def _predict_single_mhc_ii(
                     threshold=max_percentile_rank,
                     predictor=predictor,
                     source_table=t_name,
+                    segment_id=parent.segment_id or _parse_parent_metadata(parent.seq_id, parent.header)[0],
+                    parent_gene=parent.parent_gene or _parse_parent_metadata(parent.seq_id, parent.header)[1],
                 )
             )
     _save_cached_hits(cache_file, seq_hits)
@@ -946,6 +1003,8 @@ def _extract_bcell_sliding_peptides(
                 threshold=round(api_threshold, 6),
                 predictor="BepiPred-3.0 (bepipred-3.0/vt_pred)",
                 source_table="bcell_residue_sliding_window",
+                segment_id=parent.segment_id or _parse_parent_metadata(parent.seq_id, parent.header)[0],
+                parent_gene=parent.parent_gene or _parse_parent_metadata(parent.seq_id, parent.header)[1],
             )
         )
     return selected
@@ -1026,6 +1085,8 @@ def _predict_single_bcell(
                 if reg_pep:
                     seq_regions.append(
                         {
+                            "segment_id": parent.segment_id or _parse_parent_metadata(parent.seq_id, parent.header)[0],
+                            "parent_gene": parent.parent_gene or _parse_parent_metadata(parent.seq_id, parent.header)[1],
                             "parent_id": parent.seq_id,
                             "epitope_region": reg_pep,
                             "start": s_pos,
@@ -1134,6 +1195,12 @@ def aggregate_and_rank_epitopes(
         agg = grouped[key]
         if hit.parent_id not in agg.parent_ids:
             agg.parent_ids.append(hit.parent_id)
+        seg_id = hit.segment_id or _parse_parent_metadata(hit.parent_id, hit.parent_header)[0]
+        p_gene = hit.parent_gene or _parse_parent_metadata(hit.parent_id, hit.parent_header)[1]
+        if seg_id and seg_id not in agg.segment_ids:
+            agg.segment_ids.append(seg_id)
+        if p_gene and p_gene not in agg.parent_genes:
+            agg.parent_genes.append(p_gene)
         pos_tag = f"{hit.parent_id}:{hit.start}-{hit.end}"
         if pos_tag not in agg.parent_positions:
             agg.parent_positions.append(pos_tag)
@@ -1193,10 +1260,8 @@ def aggregate_and_rank_epitopes(
 
 def _parse_parent_label(seq_id: str) -> Tuple[str, str]:
     """Extract (uniprot_accession, gene_symbol) cleanly from FASTA seq_id."""
-    parts = [p.strip() for p in seq_id.split("|") if p.strip()]
-    if len(parts) >= 2:
-        return parts[0], parts[1]
-    return seq_id, seq_id
+    _, _, acc, gene = _parse_parent_metadata(seq_id)
+    return acc, gene
 
 
 def compute_per_protein_summary(
@@ -1212,7 +1277,12 @@ def compute_per_protein_summary(
 
     rows: List[Dict[str, Any]] = []
     for rec in records:
-        acc, gene = _parse_parent_label(rec.seq_id)
+        seg_id, parent_gene, acc, gene = _parse_parent_metadata(rec.seq_id, rec.header)
+        if rec.segment_id:
+            seg_id = rec.segment_id
+        if rec.parent_gene:
+            parent_gene = rec.parent_gene
+            gene = rec.parent_gene
         rc = raw_counts[rec.seq_id]
         us = uniq_sets[rec.seq_id]
         u_i = len(us["MHC-I"])
@@ -1220,6 +1290,8 @@ def compute_per_protein_summary(
         u_b = len(us["Linear-B-cell"])
         rows.append(
             {
+                "segment_id": seg_id,
+                "parent_gene": parent_gene,
                 "parent_id": rec.seq_id,
                 "uniprot_accession": acc,
                 "gene_symbol": gene,
@@ -1238,6 +1310,8 @@ def compute_per_protein_summary(
 
 def write_per_protein_summary_csv(path: Path, summary_rows: Sequence[Dict[str, Any]]) -> None:
     fieldnames = [
+        "segment_id",
+        "parent_gene",
         "parent_id",
         "uniprot_accession",
         "gene_symbol",
@@ -1260,6 +1334,8 @@ def write_per_protein_summary_csv(path: Path, summary_rows: Sequence[Dict[str, A
 def write_raw_predictions_csv(path: Path, hits: Sequence[RawPredictionHit]) -> None:
     fieldnames = [
         "epitope_type",
+        "segment_id",
+        "parent_gene",
         "parent_id",
         "epitope",
         "start",
@@ -1276,9 +1352,13 @@ def write_raw_predictions_csv(path: Path, hits: Sequence[RawPredictionHit]) -> N
         writer = csv.DictWriter(fh, fieldnames=fieldnames)
         writer.writeheader()
         for h in hits:
+            seg_id = h.segment_id or _parse_parent_metadata(h.parent_id, h.parent_header)[0]
+            p_gene = h.parent_gene or _parse_parent_metadata(h.parent_id, h.parent_header)[1]
             writer.writerow(
                 {
                     "epitope_type": h.epitope_type,
+                    "segment_id": seg_id,
+                    "parent_gene": p_gene,
                     "parent_id": h.parent_id,
                     "epitope": h.epitope,
                     "start": h.start,
@@ -1306,6 +1386,8 @@ def write_unique_epitopes_csv(
         "epitope",
         "length",
         "parent_count",
+        "segment_ids",
+        "parent_genes",
         "parent_ids",
         "parent_positions",
         "bound_alleles_count",
@@ -1345,6 +1427,8 @@ def write_unique_epitopes_csv(
                     "epitope": a.epitope,
                     "length": a.length,
                     "parent_count": len(a.parent_ids),
+                    "segment_ids": ";".join(a.segment_ids),
+                    "parent_genes": ";".join(a.parent_genes),
                     "parent_ids": ";".join(a.parent_ids),
                     "parent_positions": ";".join(a.parent_positions),
                     "bound_alleles_count": len(a.alleles) if a.epitope_type != "Linear-B-cell" else 1,
@@ -1366,9 +1450,16 @@ def write_epitopes_fasta(path: Path, aggregated: Sequence[AggregatedEpitope]) ->
             parents_tag = ",".join(a.parent_ids[:3])
             if len(a.parent_ids) > 3:
                 parents_tag += f"+{len(a.parent_ids) - 3}"
+            segs_tag = ",".join(a.segment_ids[:3])
+            if len(a.segment_ids) > 3:
+                segs_tag += f"+{len(a.segment_ids) - 3}"
+            genes_tag = ",".join(a.parent_genes[:3])
+            if len(a.parent_genes) > 3:
+                genes_tag += f"+{len(a.parent_genes) - 3}"
             alleles_cnt = len(a.alleles) if a.epitope_type != "Linear-B-cell" else 1
             header = (
                 f">{a.epitope_type}_rank{a.rank_order}|{a.epitope}"
+                f"|segments={segs_tag}|parent_genes={genes_tag}"
                 f"|parents={parents_tag}|alleles={alleles_cnt}"
                 f"|binding_score={a.composite_priority_score:.4f}"
             )
@@ -1523,9 +1614,13 @@ def _load_per_protein_csv(per_protein_csv_path: Path) -> List[Dict[str, Any]]:
         return rows
     with per_protein_csv_path.open("r", newline="", encoding="utf-8-sig") as fh:
         for r in csv.DictReader(fh):
+            pid = str(r.get("parent_id") or "").strip()
+            seg_id, p_gene, _, _ = _parse_parent_metadata(pid)
             rows.append(
                 {
-                    "parent_id": str(r.get("parent_id") or "").strip(),
+                    "segment_id": str(r.get("segment_id") or seg_id).strip(),
+                    "parent_gene": str(r.get("parent_gene") or p_gene).strip(),
+                    "parent_id": pid,
                     "uniprot_accession": str(r.get("uniprot_accession") or "").strip(),
                     "gene_symbol": str(r.get("gene_symbol") or "").strip(),
                     "protein_length_aa": _safe_int(r.get("protein_length_aa"), 0),
@@ -1954,6 +2049,8 @@ def main() -> int:
         writer = csv.DictWriter(
             fh,
             fieldnames=[
+                "segment_id",
+                "parent_gene",
                 "parent_id",
                 "epitope_region",
                 "start",
@@ -1965,6 +2062,9 @@ def main() -> int:
         )
         writer.writeheader()
         for reg in bcell_raw_regions:
+            if "segment_id" not in reg or "parent_gene" not in reg:
+                s_id, p_g, _, _ = _parse_parent_metadata(str(reg.get("parent_id") or ""))
+                reg = {"segment_id": s_id, "parent_gene": p_g, **reg}
             writer.writerow(reg)
 
     write_epitopes_fasta(unique_fasta_path, aggregated_epitopes)

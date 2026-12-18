@@ -879,7 +879,7 @@ def generate_docking_figure(
     ax0 = axes[0]
     labels = [
         "Salt Bridges\n(<= 4.0 Å)",
-        "Hydrogen Bonds\n(2.2–3.5 Å)",
+        "Hydrogen Bonds\n(2.2-3.5 A)",
         "Hydrophobic\nContacts",
         "Receptor Interface\nResidues",
         "Vaccine Interface\nResidues",
@@ -926,7 +926,7 @@ def generate_docking_figure(
     ax0.text(
         0.5, 1.14, "A. Intermolecular Bonds & Interface Summary",
         transform=ax0.transAxes, ha="center", va="bottom", fontsize=12,
-        fontweight="semibold", color="#0f172a",
+        fontweight="bold", color="#0f172a",
     )
     ax0.text(
         0.5, 1.095, score_summary, transform=ax0.transAxes,
@@ -946,8 +946,8 @@ def generate_docking_figure(
     ax1.set_xlim(0, 1)
     ax1.set_ylim(0, 1)
     ax1.axis("off")
-    ax1.text(0.5, 1.14, "B. Receptor–Vaccine Bond Ladder", transform=ax1.transAxes,
-             ha="center", va="bottom", fontsize=12, fontweight="semibold", color="#0f172a")
+    ax1.text(0.5, 1.14, "B. Receptor-Vaccine Bond Ladder", transform=ax1.transAxes,
+             ha="center", va="bottom", fontsize=12, fontweight="bold", color="#0f172a")
     ax1.text(0.16, 1.075, f"{receptor_label} Receptor", ha="center", va="bottom",
              fontsize=9, fontweight="bold", color="#1e3a8a")
     ax1.text(0.84, 1.075, f"{cid} Vaccine", ha="center", va="bottom",
@@ -968,7 +968,7 @@ def generate_docking_figure(
             ha="center", va="center", fontsize=8.2, color="#6b21a8", zorder=3,
             bbox=dict(boxstyle="round,pad=0.34", fc="#faf5ff", ec="#9333ea", lw=0.8),
         )
-        atom_pair_str = f"{row['receptor_atom']}–{row['vaccine_atom']}"
+        atom_pair_str = f"{row['receptor_atom']}-{row['vaccine_atom']}"
         ax1.text(
             0.50, y, f"{float(row['distance_angstrom']):.2f} Å ({atom_pair_str})",
             ha="center", va="center", fontsize=7.4, color="#334155", zorder=4,
@@ -1493,7 +1493,7 @@ def _try_render_3d_cartoon_tier1_pymol(
                         Patch(facecolor="#2563EB", edgecolor="none", label="Chain A: TLR4"),
                         Patch(facecolor="#0D9488", edgecolor="none", label="Chain C: MD-2"),
                         Patch(facecolor="#9333EA", edgecolor="none", label=f"Chain {', '.join(ligand_chains)}: {cid}"),
-                        Line2D([0], [0], color="#F59E0B", lw=2.5, ls="--", label="H-Bonds (2.2–3.5 Å)"),
+                        Line2D([0], [0], color="#F59E0B", lw=2.5, ls="--", label="H-Bonds (2.2-3.5 A)"),
                         Line2D([0], [0], color="#DC2626", lw=2.5, ls="--", label="Salt Bridges (<= 4.0 Å)"),
                     ]
                     fig.legend(
@@ -1514,7 +1514,7 @@ def _try_render_3d_cartoon_tier1_pymol(
                         f"Salt Bridges: {stats.get('salt_bridges', 0)}  |  "
                         f"Interface Pairs: {stats.get('interface_residue_pairs', 0)}"
                     )
-                    fig.text(0.5, 0.022, footer, ha="center", va="center", fontsize=8.8, fontweight="semibold", color="#334155")
+                    fig.text(0.5, 0.022, footer, ha="center", va="center", fontsize=8.8, fontweight="bold", color="#334155")
                     plt.tight_layout(rect=[0.0, 0.11, 1.0, 0.98])
                     fig_path.parent.mkdir(parents=True, exist_ok=True)
                     fig.savefig(fig_path, dpi=300, bbox_inches="tight", facecolor="white")
@@ -1929,7 +1929,7 @@ def generate_complex_3d_bond_figure(
     ax_global.set_ylim(*global_ylim)
     ax_global.set_aspect("equal", adjustable="box")
     ax_global.axis("off")
-    ax_global.set_title("A. Global 3D Docked Complex", fontsize=13, fontweight="semibold", pad=12)
+    ax_global.set_title("A. Global 3D Docked Complex", fontsize=13, fontweight="bold", pad=12)
 
     iface_xy = np.vstack((rec_iface[:, :2], lig_iface[:, :2]))
     zoom_pad = max(float(np.ptp(iface_xy[:, 0])), float(np.ptp(iface_xy[:, 1])), 10.0) * 0.17 + 5.0
@@ -1990,7 +1990,7 @@ def generate_complex_3d_bond_figure(
     ax_zoom.set_aspect("equal", adjustable="box")
     ax_zoom.axis("off")
     ax_zoom.set_title("B. Zoomed 3D Binding Interface & Intermolecular Bonds",
-                      fontsize=13, fontweight="semibold", pad=12)
+                      fontsize=13, fontweight="bold", pad=12)
 
     # Distance pills are positioned at bond midpoints with deterministic offset fallback.
     fig.canvas.draw()
@@ -2040,7 +2040,7 @@ def generate_complex_3d_bond_figure(
     fig.canvas.draw()
     renderer = fig.canvas.get_renderer()
     axes_box = ax_zoom.get_window_extent(renderer)
-    font_prop = FontProperties(size=7.4, weight="semibold")
+    font_prop = FontProperties(size=7.4, weight="bold")
     occupied: List[Tuple[float, float, float, float]] = [
         (box.x0 - axes_box.x0, box.y0 - axes_box.y0,
          box.x1 - axes_box.x0, box.y1 - axes_box.y0)
@@ -2088,7 +2088,7 @@ def generate_complex_3d_bond_figure(
             )
             label_artist = ax_zoom.annotate(
                 label, xy=target[:2], xycoords="data", xytext=(fx, fy), textcoords="axes fraction",
-                ha="center", va="center", fontsize=7.4, fontweight="semibold", color=ink,
+                ha="center", va="center", fontsize=7.4, fontweight="bold", color=ink,
                 bbox=dict(boxstyle="round,pad=0.3", fc=face, ec=edge, lw=0.8, alpha=0.98),
                 arrowprops=dict(arrowstyle="-", color=edge, lw=0.75, alpha=0.8),
                 zorder=10,
@@ -2212,6 +2212,11 @@ def parse_args() -> argparse.Namespace:
         default=4.5,
         help="Heavy-atom interface distance cutoff in Angstroms (default: 4.5).",
     )
+    parser.add_argument(
+        "--force-dock-flexible",
+        action="store_true",
+        help="Override WARN_FLEXIBLE_CHIMERA block from Step 2.5 and record override in telemetry.",
+    )
     return parser.parse_args()
 
 
@@ -2244,17 +2249,57 @@ def main() -> int:
     for d in (structures_dir, tables_dir, metrics_dir, figs_dir):
         d.mkdir(parents=True, exist_ok=True)
 
-    # Load construct metadata from Step 2.5
+    # Load construct metadata & enforce Step 2.5 license + fold hard gates
     cid = "MESV_Construct_1"
     adj_name = "hBD-3"
+    step25_gate_warnings: List[str] = []
+    step25_fold_status: Optional[str] = None
+    step25_structure_source: Optional[str] = None
+    step25_docking_permitted: Optional[bool] = None
     step25_metrics_path = metrics_dir / "step2_5_metrics.json"
     if step25_metrics_path.exists():
-        try:
-            m25 = json.loads(step25_metrics_path.read_text(encoding="utf-8"))
-            cid = m25.get("construct_id", cid)
-            adj_name = m25.get("adjuvant_name", adj_name)
-        except Exception:
-            pass
+        m25 = json.loads(step25_metrics_path.read_text(encoding="utf-8"))
+        cid = m25.get("construct_id", cid)
+        adj_name = m25.get("adjuvant_name", adj_name)
+        step25_fold_status = m25.get("fold_status")
+        step25_structure_source = m25.get("structure_source") or (m25.get("parameters") or {}).get("structure_source")
+        step25_docking_permitted = m25.get("docking_permitted")
+        if step25_docking_permitted is False:
+            print(
+                f"[Step 2.6] HARD GATE BLOCK: docking_permitted=False in {step25_metrics_path} "
+                f"(structure_source='{step25_structure_source}'). Structures from AlphaFold 3 Server "
+                f"cannot be used for downstream docking. Re-fold with an open-license predictor "
+                f"(esmfold, colabfold, boltz1, chai1).",
+                file=sys.stderr,
+                flush=True,
+            )
+            return 2
+        if step25_fold_status == "FAIL_LOW_CONFIDENCE_FOLD":
+            print(
+                f"[Step 2.6] HARD GATE BLOCK: fold_status='FAIL_LOW_CONFIDENCE_FOLD' in {step25_metrics_path}. "
+                f"Downstream docking is blocked. Shorten construct (<= 400 aa), use merged_consensus, "
+                f"or redesign linkers/adjuvant before re-folding.",
+                file=sys.stderr,
+                flush=True,
+            )
+            return 2
+        if step25_fold_status == "WARN_FLEXIBLE_CHIMERA":
+            if not args.force_dock_flexible:
+                print(
+                    f"[Step 2.6] FOLD GATE BLOCK: fold_status='WARN_FLEXIBLE_CHIMERA' in {step25_metrics_path}. "
+                    f"Docking is blocked by default; compact the construct / use merged_consensus, or pass "
+                    f"--force-dock-flexible to override.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return 2
+            step25_gate_warnings.append(
+                "FORCE_DOCK_FLEXIBLE_OVERRIDE: Docking proceeded despite fold_status=WARN_FLEXIBLE_CHIMERA."
+            )
+        elif step25_fold_status == "CONDITIONAL_REFINABLE":
+            step25_gate_warnings.append(
+                "CONDITIONAL_FOLD_WARNING: Step 2.5 fold_status=CONDITIONAL_REFINABLE; interpret docking pose with caution."
+            )
 
     # --- Phase 1: Prepare Receptor & Vaccine Ligand PDBs ---
     if args.prepare_docking:
@@ -2504,7 +2549,13 @@ def main() -> int:
         "salt_bridge_cutoff_angstrom": 4.0,
         "hdock_chains_autofixed": hdock_autofixed,
         "renderer_used": renderer_used,
+        "force_dock_flexible": bool(args.force_dock_flexible),
+        "step2_5_fold_status": step25_fold_status,
+        "step2_5_structure_source": step25_structure_source,
+        "step2_5_docking_permitted": step25_docking_permitted,
     }
+    if step25_gate_warnings:
+        warnings_list = step25_gate_warnings + warnings_list
     if args.confidence_score is not None:
         params_dict["confidence_score"] = args.confidence_score
     if args.ligand_rmsd is not None:
