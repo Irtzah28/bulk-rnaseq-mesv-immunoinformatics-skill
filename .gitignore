@@ -11,3 +11,4 @@ master plan.txt
 Sequence_*
 *.aac
 data/cache/
+tests/

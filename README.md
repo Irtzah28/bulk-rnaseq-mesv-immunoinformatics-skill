@@ -185,10 +185,6 @@ results/<run_name>/
 │   ├── cache/                             # Local compressed Swiss-Prot human proteome cache (gitignored)
 │   └── vectors/
 │       └── pET28a.fasta                   # Canonical pET-28a(+) cloning vector sequence
-├── docs/
-│   ├── BLUEPRINT.md.txt                   # Pipeline architectural blueprint
-│   ├── Dataset for MESV pipline.txt       # Benchmark dataset notes
-│   └── mesv-bio-skill-pipline.txt         # Stage 2 design notes
 ├── scripts/
 │   ├── setup_env.py                       # Automated Python 3.10-3.12 .venv bootstrapper
 │   ├── stage1_utils.py                    # Shared Stage 1 telemetry, SHA-256 config_hash & manifest utils
@@ -221,7 +217,4 @@ results/<run_name>/
 │   ├── 17_codon_optimization.py           # Step 2.7: E. coli K-12 CAI, GC & 5' mRNA folding
 │   ├── 18_insilico_cloning.py             # Step 2.8: pET-28a(+) cloning, primers & virtual gel
 │   └── 19_immune_simulation.py            # Step 2.9: C-ImmSim prep & PDF curve digitization
-└── tests/
-    ├── test_09_epitope_prediction.py      # Unit tests for Step 2.2a epitope prediction
-    └── test_stage1_upgrade.py             # Regression tests for Stage 1 upgrades & orchestration
 ```
