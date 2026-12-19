@@ -184,9 +184,10 @@ def parse_uniprot_entry(entry: dict) -> dict:
     is_membrane_text = any(
         kw in loc_lower for kw in ("cell membrane", "plasma membrane", "cell surface", "apical", "basolateral")
     )
+    is_generic_membrane = (not is_membrane_text) and ("membrane" in loc_lower)
     is_secreted_text = any(kw in loc_lower for kw in ("secreted", "extracellular"))
 
-    # Strict topology-aware tiering (BIO-01)
+    # Strict topology-aware tiering (BIO-01 / BIO-V2-04)
     if (is_membrane_text or is_gpi) and (is_gpi or (tm_count >= 1 and ec_domain_count >= 1)):
         tier_num = 1
         surface_tier = "Tier_1_Surface"
@@ -212,6 +213,11 @@ def parse_uniprot_entry(entry: dict) -> dict:
             surface_class = "Peripheral_or_Intracellular_Membrane"
         else:
             surface_class = "Membrane_No_Extracellular_Topology"
+        is_surface_accessible = False
+    elif is_generic_membrane and tm_count >= 1:
+        tier_num = 3
+        surface_tier = "Tier_3_Excluded_Membrane_Unverified"
+        surface_class = "Membrane_Unverified_Localization"
         is_surface_accessible = False
     elif loc_str == "Unknown":
         tier_num = 4
@@ -503,7 +509,7 @@ def resolve_unmapped_biotypes(
     from_db: str,
     cache_dir: Path,
 ) -> pd.DataFrame:
-    """Resolve biotype for unmapped DEGs using cached NCBI Gene esummary (fallback: unknown_unclassified)."""
+    """Resolve biotype for unmapped DEGs using Step 1.3 gene_biotype first, then cached NCBI Gene esummary, then prefix heuristics."""
     if unmapped_df.empty:
         return pd.DataFrame(columns=["gene_id", "gene_symbol", "log2FoldChange", "padj", "biotype", "exclusion_reason"])
 
@@ -515,8 +521,17 @@ def resolve_unmapped_biotypes(
         except Exception:
             biotype_cache = {}
 
-    raw_ids = [str(x).strip() for x in unmapped_df[gene_col].tolist()]
-    numeric_to_fetch = [x for x in dict.fromkeys(raw_ids) if re.fullmatch(r"\d+", x) and x not in biotype_cache]
+    has_s13_biotype = "gene_biotype" in unmapped_df.columns
+    numeric_to_fetch: list[str] = []
+    seen_num: set[str] = set()
+    for _, r in unmapped_df.iterrows():
+        gid = str(r[gene_col]).strip()
+        s13_bt = str(r.get("gene_biotype", "") or "").strip() if has_s13_biotype else ""
+        if s13_bt and s13_bt.lower() not in ("nan", "none", "unknown", "unknown_unclassified"):
+            continue
+        if re.fullmatch(r"\d+", gid) and gid not in biotype_cache and gid not in seen_num:
+            numeric_to_fetch.append(gid)
+            seen_num.add(gid)
 
     if numeric_to_fetch:
         for i in range(0, len(numeric_to_fetch), 200):
@@ -546,9 +561,13 @@ def resolve_unmapped_biotypes(
     for _, r in unmapped_df.iterrows():
         gid = str(r[gene_col]).strip()
         sym = str(r.get(sym_col, gid)).strip()
-        btype = biotype_cache.get(gid, "unknown_unclassified")
-        if btype == "unknown_unclassified" and re.match(r"^(LINC|LOC|MIR|SNOR|RNU)", sym, re.I):
-            btype = "non_coding_inferred_prefix"
+        s13_bt = str(r.get("gene_biotype", "") or "").strip() if has_s13_biotype else ""
+        if s13_bt and s13_bt.lower() not in ("nan", "none", "unknown", "unknown_unclassified"):
+            btype = s13_bt
+        else:
+            btype = biotype_cache.get(gid, "unknown_unclassified")
+            if btype == "unknown_unclassified" and re.match(r"^(LINC|LOC|MIR|SNOR|RNU)", sym, re.I):
+                btype = "non_coding_inferred_prefix"
         rows.append(
             {
                 "gene_id": gid,
@@ -599,7 +618,7 @@ def compute_composite_priority_scores(df: pd.DataFrame, vaccine_context: str) ->
 
 
 def apply_vaccine_context_annotations(df: pd.DataFrame, vaccine_context: str) -> pd.DataFrame:
-    """Attach strictly informational context tags (0 priority bonus weight)."""
+    """Attach strictly informational context and topology caution tags (0 priority bonus weight)."""
     out = df.copy()
     syms = out["gene_symbol"].fillna("").astype(str).str.upper()
     if vaccine_context == "senolytic":
@@ -615,6 +634,16 @@ def apply_vaccine_context_annotations(df: pd.DataFrame, vaccine_context: str) ->
     else:
         out["senolytic_marker_tag"] = ""
         out["context_caution_flag"] = ""
+
+    # BIO-V2-05: Multi-pass small-loop caution flag (without penalizing priority_score)
+    tm_vals = pd.to_numeric(out["transmembrane_helices"], errors="coerce").fillna(0)
+    ec_vals = pd.to_numeric(out["max_ec_domain_len"], errors="coerce").fillna(0)
+    is_small_loop_mp = (tm_vals >= 4) & (ec_vals < 40)
+    out["topology_caution_flag"] = np.where(is_small_loop_mp, "MULTI_PASS_SMALL_LOOPS", "")
+    out["context_caution_flag"] = [
+        f"{c};MULTI_PASS_SMALL_LOOPS" if (mp and c) else ("MULTI_PASS_SMALL_LOOPS" if mp else c)
+        for c, mp in zip(out["context_caution_flag"].tolist(), is_small_loop_mp.tolist())
+    ]
     return out
 
 
@@ -939,6 +968,9 @@ def main():
                         best_hits[qid] = parsed_entry
                         api_stats["gene_name_fallback_hits"] += 1
 
+    if api_stats["gene_name_fallback_hits"] > 0:
+        fallbacks_used.append(f"uniprot_gene_name_fallback (n={api_stats['gene_name_fallback_hits']})")
+
     if not best_hits:
         sys.exit(
             f"ERROR: UniProtKB returned 0 Reviewed Swiss-Prot matches for taxon {taxon_id}. "
@@ -999,14 +1031,17 @@ def main():
     # Export CSVs
     annot_csv = tables_dir / "step1_4_annotated_degs.csv"
     targets_csv = tables_dir / "step1_4_prioritized_surface_targets.csv"
+    excluded_t3_csv = tables_dir / "step1_4_excluded_tier3_membrane_unverified.csv"
     excluded_csv = tables_dir / "step1_4_excluded_peripheral_membrane.csv"
     sasp_csv = tables_dir / "step1_4_senolytic_sasp_tier2.csv"
 
     annot_df.drop(columns=["sequence"]).to_csv(annot_csv, index=False)
     targets_df.drop(columns=["sequence"]).to_csv(targets_csv, index=False)
+    excluded_tier3_df.drop(columns=["sequence"]).to_csv(excluded_t3_csv, index=False)
+    # Compatibility copy until report_builder.py and tests are updated in Batch S1-v2-B
     excluded_tier3_df.drop(columns=["sequence"]).to_csv(excluded_csv, index=False)
 
-    extra_tables = [str(targets_csv), str(annot_csv), str(excluded_csv), str(unmapped_csv)]
+    extra_tables = [str(targets_csv), str(annot_csv), str(excluded_t3_csv), str(excluded_csv), str(unmapped_csv)]
     if args.vaccine_context == "senolytic":
         tier2_df.drop(columns=["sequence"]).to_csv(sasp_csv, index=False)
         extra_tables.append(str(sasp_csv))
@@ -1099,6 +1134,7 @@ def main():
         "outputs": {
             "annotated_degs_table": str(annot_csv),
             "prioritized_targets_table": str(targets_csv),
+            "excluded_tier3_table": str(excluded_t3_csv),
             "excluded_peripheral_table": str(excluded_csv),
             "unmapped_degs_table": str(unmapped_csv),
             "stage2_handoff_fasta": str(fasta_path),

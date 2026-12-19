@@ -22,6 +22,7 @@ from stage1_utils import (
     collect_reproducibility_manifest,
     detect_candidate_pairing_columns,
     utc_now_iso,
+    write_failure_metrics,
     write_json_atomic,
 )
 
@@ -50,31 +51,62 @@ def validate_gse(gse_id: str) -> str:
     return gse
 
 
-def download_file(url: str, dest: Path) -> bool:
+def download_file_with_status(url: str, dest: Path) -> tuple[bool, int]:
     resp = requests.get(url, stream=True, timeout=60)
     if resp.status_code != 200:
-        return False
+        return False, resp.status_code
     with open(dest, "wb") as f:
         for chunk in resp.iter_content(chunk_size=8192):
             if chunk:
                 f.write(chunk)
-    return dest.exists() and dest.stat().st_size > 100
+    ok = dest.exists() and dest.stat().st_size > 100
+    return ok, resp.status_code
 
 
-def parse_series_matrix(matrix_gz: Path) -> tuple[pd.DataFrame, str | None]:
-    """Extract sample IDs, titles, source names, organism, and characteristics from NCBI Series Matrix."""
+def download_file(url: str, dest: Path) -> bool:
+    ok, _ = download_file_with_status(url, dest)
+    return ok
+
+
+def discover_multi_platform_matrices(matrix_dir_url: str, gse: str) -> list[tuple[str, str]]:
+    """
+    Fetch GEO `/matrix/` directory listing and return sorted list of (gpl_id, filename)
+    for all matching `GSE*-GPL*_series_matrix.txt.gz` files.
+    """
+    resp = requests.get(matrix_dir_url, timeout=60)
+    if resp.status_code != 200:
+        return []
+    pat = re.compile(rf"({re.escape(gse)}-(GPL\d+)_series_matrix\.txt\.gz)", re.IGNORECASE)
+    found: dict[str, str] = {}
+    for m in pat.finditer(resp.text):
+        fname = m.group(1)
+        gpl = m.group(2).upper()
+        found[gpl] = fname
+    return sorted(found.items(), key=lambda kv: kv[0])
+
+
+def parse_series_matrix(matrix_gz: Path, platform_id: str | None = None) -> tuple[pd.DataFrame, str | None]:
+    """Extract sample IDs, titles, source names, organism, platform_id, and characteristics from NCBI Series Matrix."""
     sample_ids = []
     titles = []
     source_names = []
     organisms = []
+    sample_platforms = []
+    series_platform = None
     char_rows = []
 
     with gzip.open(matrix_gz, "rt", encoding="utf-8", errors="ignore") as f:
         for line in f:
-            if line.startswith("!Sample_geo_accession"):
+            if line.startswith("!Series_platform_id"):
+                parts = [x.strip().strip('"') for x in line.rstrip("\n").split("\t")[1:] if x.strip().strip('"')]
+                if parts:
+                    series_platform = parts[0]
+            elif line.startswith("!Sample_geo_accession"):
                 sample_ids = [x.strip().strip('"') for x in line.rstrip("\n").split("\t")[1:]]
             elif line.startswith("!Sample_title"):
                 titles = [x.strip().strip('"') for x in line.rstrip("\n").split("\t")[1:]]
+            elif line.startswith("!Sample_platform_id"):
+                sample_platforms = [x.strip().strip('"') for x in line.rstrip("\n").split("\t")[1:]]
             elif line.startswith("!Sample_source_name_ch1"):
                 source_names = [x.strip().strip('"') for x in line.rstrip("\n").split("\t")[1:]]
             elif line.startswith("!Sample_organism_ch1"):
@@ -90,14 +122,21 @@ def parse_series_matrix(matrix_gz: Path) -> tuple[pd.DataFrame, str | None]:
 
     detected_organism = next((o for o in organisms if o), None)
 
-    data = {"sample_id": sample_ids}
+    data: dict[str, list[str]] = {"sample_id": sample_ids}
     if len(titles) == len(sample_ids):
         data["title"] = titles
+
+    if platform_id:
+        data["platform_id"] = [platform_id] * len(sample_ids)
+    elif len(sample_platforms) == len(sample_ids) and any(sample_platforms):
+        data["platform_id"] = sample_platforms
+    elif series_platform:
+        data["platform_id"] = [series_platform] * len(sample_ids)
 
     for idx, row in enumerate(char_rows):
         if len(row) != len(sample_ids):
             continue
-        first_val = row[0]
+        first_val = next((v for v in row if v), row[0])
         if ":" in first_val:
             col_name = first_val.split(":", 1)[0].strip().lower().replace(" ", "_")
             cleaned_vals = [v.split(":", 1)[1].strip() if ":" in v else v for v in row]
@@ -114,6 +153,25 @@ def parse_series_matrix(matrix_gz: Path) -> tuple[pd.DataFrame, str | None]:
             data["source_name"] = source_names
 
     return pd.DataFrame(data), detected_organism
+
+
+def merge_multi_platform_metadata(dfs: list[pd.DataFrame]) -> pd.DataFrame:
+    """Merge per-platform Series Matrix metadata DataFrames by GSM sample_id (column union)."""
+    if not dfs:
+        return pd.DataFrame()
+    if len(dfs) == 1:
+        return dfs[0].copy()
+    merged = pd.concat(dfs, ignore_index=True, sort=False)
+    # Consolidate duplicate sample_id rows if any GSM appears across platforms, preferring non-empty values
+    if merged["sample_id"].duplicated().any():
+        def _first_nonempty(series: pd.Series) -> str:
+            for val in series:
+                if pd.notna(val) and str(val).strip() != "":
+                    return str(val).strip()
+            return ""
+        merged = merged.groupby("sample_id", as_index=False, sort=False).agg(_first_nonempty)
+    merged = merged.fillna("")
+    return merged
 
 
 def write_step0_summary(metrics: dict, meta_df: pd.DataFrame, out_path: Path) -> None:
@@ -182,63 +240,142 @@ def main():
 
     # 1. Download official Series Matrix for metadata & organism detection
     prefix = gse[:-3] + "nnn" if len(gse) > 6 else "GSEnnn"
-    matrix_url = (
-        f"https://ftp.ncbi.nlm.nih.gov/geo/series/{prefix}/{gse}/matrix/"
-        f"{gse}_series_matrix.txt.gz"
-    )
+    matrix_dir_url = f"https://ftp.ncbi.nlm.nih.gov/geo/series/{prefix}/{gse}/matrix/"
+    matrix_url = f"{matrix_dir_url}{gse}_series_matrix.txt.gz"
     matrix_gz_path = data_dir / f"{gse}_series_matrix.txt.gz"
     meta_csv_path = data_dir / f"{gse}_metadata.csv"
 
-    print(f"[Step 0.0] Fetching official Series Matrix metadata for {gse}...")
-    if not download_file(matrix_url, matrix_gz_path):
-        sys.exit(f"ERROR: Could not download Series Matrix from {matrix_url}")
-
-    meta_df, detected_organism = parse_series_matrix(matrix_gz_path)
-    meta_df.to_csv(meta_csv_path, index=False)
-
-    suggested_taxon_id, suggested_gprofiler_organism = ORGANISM_MAP.get(
-        detected_organism, (None, None)
-    )
-
-    # 2. Download official NCBI GEO RNA-seq raw counts (matching genome build first, then fallback)
-    if detected_organism == "Mus musculus":
-        builds = [
-            ("GRCm39", f"{gse}_raw_counts_GRCm39_NCBI.tsv.gz"),
-            ("GRCh38.p13", f"{gse}_raw_counts_GRCh38.p13_NCBI.tsv.gz"),
-        ]
-    else:
-        builds = [
-            ("GRCh38.p13", f"{gse}_raw_counts_GRCh38.p13_NCBI.tsv.gz"),
-            ("GRCm39", f"{gse}_raw_counts_GRCm39_NCBI.tsv.gz"),
-        ]
-
-    counts_tsv_path = data_dir / f"{gse}_raw_counts.tsv"
-    genome_build = None
-    counts_gz_path = None
-
-    print(f"[Step 0.0] Fetching official NCBI RNA-seq counts for {gse} (organism: {detected_organism or 'Unknown'})...")
-    for build_name, counts_filename in builds:
-        counts_url = (
-            f"https://www.ncbi.nlm.nih.gov/geo/download/"
-            f"?type=rnaseq_counts&acc={gse}&format=file&file={counts_filename}"
+    def _fail_and_exit(err_msg: str, err_url: str = "") -> None:
+        write_failure_metrics(
+            run_dir=run_dir,
+            step_key="step0_0",
+            step_name="0.0_fetch_geo_dataset",
+            error_message=err_msg,
+            started_at_utc=started_at_utc,
+            elapsed_seconds=time.monotonic() - t0,
+            cli_args=vars(args),
+            error_url=err_url,
+            extra={"gse_accession": gse},
         )
-        candidate_gz = data_dir / counts_filename
-        if download_file(counts_url, candidate_gz):
-            genome_build = build_name
-            counts_gz_path = candidate_gz
-            break
-        if candidate_gz.exists():
-            candidate_gz.unlink()
+        sys.exit(f"ERROR: {err_msg}")
 
-    if genome_build is None or counts_gz_path is None:
-        sys.exit(
-            f"ERROR: Official NCBI RNA-seq counts (GRCh38.p13 or GRCm39) not available for {gse} "
-            f"(organism: {detected_organism or 'Unknown'}). "
-            "Please provide a local counts matrix directly to Step 1.1 (scripts/01_ingest_clean.py)."
+    multi_platform_info: dict = {
+        "is_multi_platform": False,
+        "platforms_detected": [],
+        "matrix_files_downloaded": [],
+        "samples_per_platform": {},
+    }
+
+    try:
+        print(f"[Step 0.0] Fetching official Series Matrix metadata for {gse}...")
+        ok_single, status_single = download_file_with_status(matrix_url, matrix_gz_path)
+        if ok_single:
+            meta_df, detected_organism = parse_series_matrix(matrix_gz_path)
+            multi_platform_info["matrix_files_downloaded"] = [matrix_gz_path.name]
+            if "platform_id" in meta_df.columns:
+                plats = sorted(set(meta_df["platform_id"].astype(str).str.strip()) - {""})
+                multi_platform_info["platforms_detected"] = plats
+                multi_platform_info["samples_per_platform"] = {
+                    str(k): int(v) for k, v in meta_df["platform_id"].value_counts().items()
+                }
+        elif status_single == 404:
+            print(
+                f"[Step 0.0] Single-platform Series Matrix returned HTTP 404; "
+                f"checking multi-platform directory listing at {matrix_dir_url}..."
+            )
+            gpl_files = discover_multi_platform_matrices(matrix_dir_url, gse)
+            if not gpl_files:
+                _fail_and_exit(
+                    f"Could not download Series Matrix from {matrix_url} (HTTP 404) and no multi-platform "
+                    f"GSE-GPL matrices found at {matrix_dir_url}",
+                    err_url=matrix_dir_url,
+                )
+            plat_dfs: list[pd.DataFrame] = []
+            detected_organism = None
+            for gpl_id, fname in gpl_files:
+                gpl_url = f"{matrix_dir_url}{fname}"
+                gpl_dest = data_dir / fname
+                ok_gpl, st_gpl = download_file_with_status(gpl_url, gpl_dest)
+                if not ok_gpl:
+                    _fail_and_exit(
+                        f"Failed to download multi-platform Series Matrix {gpl_url} (HTTP {st_gpl})",
+                        err_url=gpl_url,
+                    )
+                df_part, org_part = parse_series_matrix(gpl_dest, platform_id=gpl_id)
+                if not detected_organism and org_part:
+                    detected_organism = org_part
+                plat_dfs.append(df_part)
+                multi_platform_info["platforms_detected"].append(gpl_id)
+                multi_platform_info["matrix_files_downloaded"].append(fname)
+                multi_platform_info["samples_per_platform"][gpl_id] = int(len(df_part))
+
+            meta_df = merge_multi_platform_metadata(plat_dfs)
+            multi_platform_info["is_multi_platform"] = True
+            fallbacks_used.append(
+                f"multi_platform_series_matrix_merge ({','.join(multi_platform_info['platforms_detected'])})"
+            )
+            print(
+                f"[Step 0.0] Merged {len(gpl_files)} platform matrices "
+                f"({', '.join(multi_platform_info['platforms_detected'])}) -> {len(meta_df)} total samples."
+            )
+        else:
+            _fail_and_exit(
+                f"Could not download Series Matrix from {matrix_url} (HTTP {status_single})",
+                err_url=matrix_url,
+            )
+
+        meta_df.to_csv(meta_csv_path, index=False)
+
+        suggested_taxon_id, suggested_gprofiler_organism = ORGANISM_MAP.get(
+            detected_organism, (None, None)
         )
 
-    with gzip.open(counts_gz_path, "rb") as f_in, open(counts_tsv_path, "wb") as f_out:
-        f_out.write(f_in.read())
+        # 2. Download official NCBI GEO RNA-seq raw counts (matching genome build first, then fallback)
+        if detected_organism == "Mus musculus":
+            builds = [
+                ("GRCm39", f"{gse}_raw_counts_GRCm39_NCBI.tsv.gz"),
+                ("GRCh38.p13", f"{gse}_raw_counts_GRCh38.p13_NCBI.tsv.gz"),
+            ]
+        else:
+            builds = [
+                ("GRCh38.p13", f"{gse}_raw_counts_GRCh38.p13_NCBI.tsv.gz"),
+                ("GRCm39", f"{gse}_raw_counts_GRCm39_NCBI.tsv.gz"),
+            ]
+
+        counts_tsv_path = data_dir / f"{gse}_raw_counts.tsv"
+        genome_build = None
+        counts_gz_path = None
+        last_counts_url = ""
+
+        print(f"[Step 0.0] Fetching official NCBI RNA-seq counts for {gse} (organism: {detected_organism or 'Unknown'})...")
+        for build_name, counts_filename in builds:
+            counts_url = (
+                f"https://www.ncbi.nlm.nih.gov/geo/download/"
+                f"?type=rnaseq_counts&acc={gse}&format=file&file={counts_filename}"
+            )
+            last_counts_url = counts_url
+            candidate_gz = data_dir / counts_filename
+            if download_file(counts_url, candidate_gz):
+                genome_build = build_name
+                counts_gz_path = candidate_gz
+                break
+            if candidate_gz.exists():
+                candidate_gz.unlink()
+
+        if genome_build is None or counts_gz_path is None:
+            _fail_and_exit(
+                f"Official NCBI RNA-seq counts (GRCh38.p13 or GRCm39) not available for {gse} "
+                f"(organism: {detected_organism or 'Unknown'}). "
+                "Please provide a local counts matrix directly to Step 1.1 (scripts/01_ingest_clean.py).",
+                err_url=last_counts_url,
+            )
+
+        with gzip.open(counts_gz_path, "rb") as f_in, open(counts_tsv_path, "wb") as f_out:
+            f_out.write(f_in.read())
+    except SystemExit:
+        raise
+    except Exception as exc:
+        _fail_and_exit(f"Unhandled Step 0.0 fetch error for {gse}: {exc}", err_url=matrix_url)
 
     # 3. Export authentic metrics.json & manuscript-ready step0_0_summary.md into <run_dir>/metrics/
     candidate_pairing = detect_candidate_pairing_columns(meta_df, "sample_id")
@@ -255,6 +392,7 @@ def main():
         "source": f"NCBI GEO Official RNA-Seq Counts ({genome_build}) & Series Matrix",
         "samples_found": len(meta_df),
         "metadata_columns": list(meta_df.columns),
+        "multi_platform_merge": multi_platform_info,
         "candidate_pairing_columns": candidate_pairing,
         "outputs": {
             "raw_counts_tsv": str(counts_tsv_path),

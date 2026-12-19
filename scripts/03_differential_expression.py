@@ -20,6 +20,7 @@ Routes outputs to the 5-folder standard:
 import argparse
 import inspect
 import json
+import os
 import re
 import sys
 import time
@@ -41,6 +42,10 @@ from stage1_utils import (
 try:
     from pydeseq2.dds import DeseqDataSet
     from pydeseq2.ds import DeseqStats
+    try:
+        from pydeseq2.default_inference import DefaultInference
+    except ImportError:
+        DefaultInference = None  # type: ignore[assignment]
 except ImportError:
     sys.exit(
         "ERROR: 'pydeseq2' is not installed in this Python environment.\n"
@@ -114,23 +119,25 @@ def map_ids_to_gene_symbols(
     taxon_id: int | None,
     cache_dir: Path,
     warnings_list: list[str],
-) -> tuple[dict[str, str], int, float, str]:
+) -> tuple[dict[str, str], dict[str, str], int, float, str]:
     """
-    Deterministically map Entrez/Ensembl IDs to official species Gene Symbols via MyGene.info v3 POST API.
+    Deterministically map Entrez/Ensembl IDs to official species Gene Symbols and gene biotypes
+    via MyGene.info v3 POST API (`fields=symbol,type_of_gene,taxid`, zero extra API calls).
     Zero Fabrication: IDs without an official symbol retain their original ID cleanly.
-    Returns (id_to_symbol_dict, mapped_official_count, mapping_rate_pct, source_description).
+    Returns (id_to_symbol, id_to_biotype, mapped_official_count, mapping_rate_pct, source_description).
     """
     total = len(gene_ids)
     if total == 0:
-        return {}, 0, 0.0, "Empty gene list"
+        return {}, {}, 0, 0.0, "Empty gene list"
 
     if id_format == "gene_symbol":
         direct = {g: g for g in gene_ids}
-        return direct, total, 100.0, "Native input Gene Symbols (no ID conversion required)"
+        unknown_bt = {g: "" for g in gene_ids}
+        return direct, unknown_bt, total, 100.0, "Native input Gene Symbols (no ID conversion required)"
 
     cache_dir.mkdir(parents=True, exist_ok=True)
     cache_file = cache_dir / "step1_3_mygene_symbols.json"
-    cache_data: dict[str, str | None] = {}
+    cache_data: dict[str, str | dict[str, str | None] | None] = {}
     if cache_file.exists():
         try:
             cache_data = json.loads(cache_file.read_text(encoding="utf-8"))
@@ -140,11 +147,20 @@ def map_ids_to_gene_symbols(
     tax_key = str(taxon_id) if taxon_id is not None else "all"
     clean_map = {g: strip_ensembl_version(g) for g in gene_ids}
     unique_clean = list(dict.fromkeys(clean_map.values()))
-    to_query = [cid for cid in unique_clean if f"{tax_key}:{cid}" not in cache_data]
+
+    def _cache_needs_query(cid: str) -> bool:
+        key = f"{tax_key}:{cid}"
+        if key not in cache_data:
+            return True
+        val = cache_data.get(key)
+        # Upgrade legacy string-only cache entries lazily when absent type_of_gene
+        return isinstance(val, str)
+
+    to_query = [cid for cid in unique_clean if _cache_needs_query(cid)]
 
     if to_query:
         print(
-            f"[Step 1.3] Mapping {len(to_query):,} {id_format} identifiers to official Gene Symbols "
+            f"[Step 1.3] Mapping {len(to_query):,} {id_format} identifiers to official Gene Symbols & biotypes "
             f"via MyGene.info REST API (species={tax_key})..."
         )
         batch_size = 1000
@@ -154,7 +170,7 @@ def map_ids_to_gene_symbols(
             payload = {
                 "q": chunk,
                 "scopes": "entrezgene,ensembl.gene",
-                "fields": "symbol,taxid",
+                "fields": "symbol,type_of_gene,taxid",
                 "species": tax_key,
             }
             resp_json = None
@@ -175,18 +191,23 @@ def map_ids_to_gene_symbols(
                         time.sleep(1.5 * (attempt + 1))
 
             if isinstance(resp_json, list):
-                best_for_q: dict[str, tuple[float, str]] = {}
+                best_for_q: dict[str, tuple[float, str, str]] = {}
                 for hit in resp_json:
                     if not isinstance(hit, dict) or hit.get("notfound"):
                         continue
                     q_str = str(hit.get("query", "")).strip()
                     sym = str(hit.get("symbol", "")).strip()
+                    btype = str(hit.get("type_of_gene", "") or "").strip()
                     sc = float(hit.get("_score", 0.0) or 0.0)
-                    if q_str and sym:
+                    if q_str and (sym or btype):
                         if q_str not in best_for_q or sc > best_for_q[q_str][0]:
-                            best_for_q[q_str] = (sc, sym)
+                            best_for_q[q_str] = (sc, sym, btype)
                 for cid in chunk:
-                    cache_data[f"{tax_key}:{cid}"] = best_for_q[cid][1] if cid in best_for_q else None
+                    if cid in best_for_q:
+                        _, sym_v, bt_v = best_for_q[cid]
+                        cache_data[f"{tax_key}:{cid}"] = {"symbol": sym_v or None, "type_of_gene": bt_v}
+                    else:
+                        cache_data[f"{tax_key}:{cid}"] = None
             elif not api_ok:
                 break
 
@@ -196,19 +217,27 @@ def map_ids_to_gene_symbols(
             pass
 
     id_to_symbol: dict[str, str] = {}
+    id_to_biotype: dict[str, str] = {}
     mapped_count = 0
     for orig_id in gene_ids:
         cid = clean_map[orig_id]
-        sym = cache_data.get(f"{tax_key}:{cid}")
+        entry = cache_data.get(f"{tax_key}:{cid}")
+        if isinstance(entry, dict):
+            sym = entry.get("symbol")
+            btype = str(entry.get("type_of_gene") or "").strip()
+        else:
+            sym = entry
+            btype = ""
         if sym and str(sym).strip():
             id_to_symbol[orig_id] = str(sym).strip()
             mapped_count += 1
         else:
             id_to_symbol[orig_id] = orig_id
+        id_to_biotype[orig_id] = btype
 
     rate_pct = round((mapped_count / total) * 100.0, 2) if total else 0.0
     src_desc = f"MyGene.info v3 Official Gene Annotation API (species={tax_key})"
-    return id_to_symbol, mapped_count, rate_pct, src_desc
+    return id_to_symbol, id_to_biotype, mapped_count, rate_pct, src_desc
 
 
 def auto_detect_condition_col(meta_df: pd.DataFrame, sample_col: str, user_col: str | None) -> str:
@@ -633,7 +662,7 @@ def write_step1_3_summary(metrics: dict, out_path: Path) -> None:
     lfc_info = metrics.get("lfc_shrinkage") or {}
 
     batch_clause = (
-        f" while controlling for paired/batch variation across `{des['batch_levels_count']}` `{des['batch_column']}` levels"
+        f" while controlling for paired/blocking variation across `{des['batch_levels_count']}` `{des['batch_column']}` levels"
         if des["batch_column"]
         else " under a single-factor generalized linear model"
     )
@@ -695,7 +724,7 @@ def main():
     parser.add_argument("--taxon-id", type=int, default=None, help="Optional NCBI Taxonomy ID for Gene Symbol lookup (auto-detected if omitted)")
     parser.add_argument("--padj", type=float, default=0.05, help="BH-adjusted p-value threshold (default: 0.05)")
     parser.add_argument("--lfc", type=float, default=1.0, help="Absolute log2FoldChange threshold (default: 1.0)")
-    parser.add_argument("--n-cpus", type=int, default=1, help="CPU cores for PyDESeq2 (default: 1 for Windows stability)")
+    parser.add_argument("--n-cpus", default="auto", help="CPU cores for PyDESeq2: 'auto' (min(4, os.cpu_count()) on Windows) or integer (default: auto)")
     args = parser.parse_args()
 
     run_dir = Path(args.run_dir)
@@ -746,10 +775,12 @@ def main():
             if c not in requested_covs:
                 requested_covs.append(c)
 
-    # Pre-flight pairing audit on primary paired/batch column
+    # Pre-flight pairing / blocking audit on primary paired/batch column
     pairing_audit: dict = {
         "paired_column": None,
         "paired_donors": 0,
+        "paired_or_blocking_groups": 0,
+        "blocking_levels": 0,
         "singleton_donors": 0,
         "dropped_unpaired_samples": 0,
     }
@@ -761,6 +792,8 @@ def main():
         singleton_levels = set(ct_pair.index[(ct_pair > 0).sum(axis=1) < 2].tolist())
         pairing_audit["paired_column"] = primary_pair_col
         pairing_audit["paired_donors"] = len(paired_levels)
+        pairing_audit["paired_or_blocking_groups"] = len(paired_levels)
+        pairing_audit["blocking_levels"] = len(paired_levels) + len(singleton_levels)
         pairing_audit["singleton_donors"] = len(singleton_levels)
 
         if singleton_levels:
@@ -835,25 +868,43 @@ def main():
             f"(found {case_orig}: {n_case}, {ctrl_orig}: {n_ctrl})."
         )
 
-    # 3. Fit PyDESeq2 model (with automatic unadjusted fallback if design still fails rank/fitting)
+    # 3. Resolve CPU count & fit PyDESeq2 model (with automatic unadjusted fallback if design still fails rank/fitting)
+    raw_cpus = str(args.n_cpus).strip().lower()
+    if raw_cpus == "auto":
+        n_cpus_used = min(4, os.cpu_count() or 1)
+    else:
+        try:
+            n_cpus_used = max(1, int(raw_cpus))
+        except ValueError:
+            sys.exit(f"ERROR: Invalid --n-cpus value '{args.n_cpus}'. Use 'auto' or a positive integer.")
+
     display_formula = "~ " + " + ".join(design_cols)
     internal_formula = "~ " + " + ".join(safe_design_cols)
     dds_sig = inspect.signature(DeseqDataSet.__init__).parameters
+    ds_sig = inspect.signature(DeseqStats.__init__).parameters
+    inference_obj = DefaultInference(n_cpus=n_cpus_used) if DefaultInference is not None else None
 
     def _make_dds(m_df: pd.DataFrame, d_cols_safe: list[str], f_str: str) -> DeseqDataSet:
         kw = {
             "counts": counts_mat,
             "metadata": m_df[d_cols_safe],
             "refit_cooks": True,
-            "n_cpus": args.n_cpus,
         }
+        if inference_obj is not None and "inference" in dds_sig:
+            kw["inference"] = inference_obj
+        else:
+            kw["n_cpus"] = n_cpus_used
         if "design" in dds_sig:
             kw["design"] = f_str
         else:
             kw["design_factors"] = d_cols_safe
         return DeseqDataSet(**kw)
 
-    print(f"[Step 1.3] Fitting PyDESeq2 model ({display_formula}) on {len(common_samples)} samples x {counts_mat.shape[1]:,} genes...")
+    print(
+        f"[Step 1.3] Fitting PyDESeq2 model ({display_formula}) on {len(common_samples)} samples x "
+        f"{counts_mat.shape[1]:,} genes (n_cpus={n_cpus_used})..."
+    )
+    t_fit_start = time.monotonic()
     try:
         dds = _make_dds(meta_clean, safe_design_cols, internal_formula)
         dds.deseq2()
@@ -873,15 +924,19 @@ def main():
 
     # 4. Run Wald test + apeGLM LFC shrinkage (Zhu et al., 2019)
     print(f"[Step 1.3] Running Wald test: {case_orig} vs {ctrl_orig} (reference)...")
-    stat_res = DeseqStats(
-        dds,
-        contrast=[cond_col_safe, case_clean, ctrl_clean],
-        alpha=args.padj,
-        cooks_filter=True,
-        independent_filter=True,
-        n_cpus=args.n_cpus,
-    )
+    ds_kw = {
+        "contrast": [cond_col_safe, case_clean, ctrl_clean],
+        "alpha": args.padj,
+        "cooks_filter": True,
+        "independent_filter": True,
+    }
+    if inference_obj is not None and "inference" in ds_sig:
+        ds_kw["inference"] = inference_obj
+    else:
+        ds_kw["n_cpus"] = n_cpus_used
+    stat_res = DeseqStats(dds, **ds_kw)
     stat_res.summary()
+    fit_seconds = round(time.monotonic() - t_fit_start, 4)
     raw_df = stat_res.results_df.copy()
     raw_lfc_series = raw_df["log2FoldChange"].copy()
 
@@ -892,13 +947,22 @@ def main():
         "coeff_used": None,
         "status": "disabled_by_flag" if args.no_lfc_shrink else "pending",
     }
+    shrinkage_diagnostics: dict = {
+        "pct_genes_inflated_after_shrink": 0.0,
+        "max_positive_delta": 0.0,
+        "median_abs_shrink_ratio": None,
+        "inflated_top_genes": [],
+    }
+    shrink_seconds = 0.0
 
     if not args.no_lfc_shrink:
         target_coeff = f"{cond_col_safe}[T.{case_clean}]"
         avail_coeffs = list(getattr(getattr(stat_res, "LFC", None), "columns", []))
         coeff_arg = target_coeff if target_coeff in avail_coeffs else None
+        t_shrink_start = time.monotonic()
         try:
             stat_res.lfc_shrink(coeff=coeff_arg)
+            shrink_seconds = round(time.monotonic() - t_shrink_start, 4)
             shrunk_df = stat_res.results_df.copy()
             shrunk_lfc_series = shrunk_df["log2FoldChange"].copy()
             lfc_shrinkage_info["applied"] = True
@@ -908,7 +972,46 @@ def main():
             res_df["log2FoldChange_raw"] = raw_lfc_series
             res_df["log2FoldChange_shrunk"] = shrunk_lfc_series
             res_df["log2FoldChange"] = shrunk_lfc_series
+
+            # BIO-V2-03: Shrinkage sanity diagnostic
+            valid_cmp = (
+                raw_lfc_series.notna()
+                & shrunk_lfc_series.notna()
+                & np.isfinite(raw_lfc_series.values)
+                & np.isfinite(shrunk_lfc_series.values)
+                & (raw_lfc_series.abs() > 1e-6)
+            )
+            if bool(valid_cmp.any()):
+                abs_raw = raw_lfc_series.loc[valid_cmp].abs()
+                abs_sh = shrunk_lfc_series.loc[valid_cmp].abs()
+                delta = abs_sh - abs_raw
+                pct_infl = round(float((delta > 1e-6).mean() * 100.0), 2)
+                max_pos_d = round(float(delta.max()), 4)
+                med_ratio = round(float((abs_sh / abs_raw).median()), 4)
+                top_infl_idx = delta[delta > 0].sort_values(ascending=False).head(5).index
+                top_infl = [
+                    {
+                        "gene_id": str(gid),
+                        "lfc_raw": round(float(raw_lfc_series.loc[gid]), 4),
+                        "lfc_shrunk": round(float(shrunk_lfc_series.loc[gid]), 4),
+                        "delta_abs": round(float(delta.loc[gid]), 4),
+                    }
+                    for gid in top_infl_idx
+                ]
+                shrinkage_diagnostics = {
+                    "pct_genes_inflated_after_shrink": pct_infl,
+                    "max_positive_delta": max_pos_d,
+                    "median_abs_shrink_ratio": med_ratio,
+                    "inflated_top_genes": top_infl,
+                }
+                if max_pos_d > 0.25:
+                    warnings_list.append(
+                        f"Multi-factor MAP shrinkage diagnostic: max |LFC| upward shift = +{max_pos_d:.3f} "
+                        f"({pct_infl:.2f}% genes shifted upward). Multi-factor MAP shrinkage can slightly shift "
+                        "LFC upward on sparse genes when unpenalized nuisance covariates re-optimize."
+                    )
         except Exception as exc:
+            shrink_seconds = round(time.monotonic() - t_shrink_start, 4)
             warnings_list.append(f"apeGLM lfc_shrink failed ({exc}); retaining raw MLE log2FoldChange.")
             fallbacks_used.append("raw_lfc_fallback_shrink_error")
             lfc_shrinkage_info["status"] = f"fallback_raw ({exc})"
@@ -920,17 +1023,20 @@ def main():
         res_df["log2FoldChange_raw"] = raw_lfc_series
         res_df["log2FoldChange_shrunk"] = np.nan
 
+    lfc_shrinkage_info["shrinkage_diagnostics"] = shrinkage_diagnostics
+
     res_df.index = res_df.index.astype(str).str.strip()
     res_df.index.name = "gene_id"
 
-    # 5. Deterministic Gene ID -> Official Gene Symbol Mapping
+    # 5. Deterministic Gene ID -> Official Gene Symbol & Biotype Mapping
     all_gene_ids = list(res_df.index)
     id_format = detect_gene_id_format(all_gene_ids)
     taxon_used = resolve_taxon_id(run_dir, args.taxon_id, all_gene_ids)
-    id_to_sym, mapped_sym_count, sym_rate_pct, sym_source = map_ids_to_gene_symbols(
+    id_to_sym, id_to_biotype, mapped_sym_count, sym_rate_pct, sym_source = map_ids_to_gene_symbols(
         all_gene_ids, id_format, taxon_used, cache_dir, warnings_list
     )
     res_df.insert(0, "gene_symbol", [id_to_sym.get(g, g) for g in all_gene_ids])
+    res_df.insert(1, "gene_biotype", [id_to_biotype.get(g, "") for g in all_gene_ids])
 
     # Sort by adjusted p-value ascending, then |log2FC| descending
     res_df["abs_lfc"] = res_df["log2FoldChange"].abs()
@@ -1017,6 +1123,7 @@ def main():
         },
         "pairing_audit": pairing_audit,
         "lfc_shrinkage": lfc_shrinkage_info,
+        "shrinkage_diagnostics": shrinkage_diagnostics,
         "thresholds": {
             "padj_cutoff": args.padj,
             "abs_log2fc_cutoff": args.lfc,
@@ -1068,6 +1175,9 @@ def main():
         fallbacks_used=fallbacks_used,
         input_files=[counts_path, meta_path],
     )
+    metrics["execution_telemetry"]["n_cpus_used"] = n_cpus_used
+    metrics["execution_telemetry"]["fit_seconds"] = fit_seconds
+    metrics["execution_telemetry"]["shrink_seconds"] = shrink_seconds
 
     metrics_path = metrics_dir / "step1_3_metrics.json"
     summary_path = metrics_dir / "step1_3_summary.md"

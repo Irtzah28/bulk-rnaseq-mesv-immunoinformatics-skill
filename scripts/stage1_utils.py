@@ -111,6 +111,63 @@ def build_execution_telemetry(
     }
 
 
+def write_failure_metrics(
+    run_dir: Path,
+    step_key: str,
+    step_name: str,
+    error_message: str,
+    started_at_utc: str,
+    elapsed_seconds: float,
+    cli_args: Dict[str, Any],
+    error_url: str = "",
+    extra: Dict[str, Any] | None = None,
+) -> Path:
+    """
+    Write structured failure metrics JSON (`qc_status: "FAILED"`) and mark `run_state.json`
+    as FAILED before a step exits non-zero.
+    """
+    metrics_dir = run_dir / "metrics"
+    metrics_dir.mkdir(parents=True, exist_ok=True)
+    metrics_path = metrics_dir / f"{step_key}_metrics.json"
+    ended_at = utc_now_iso()
+    telemetry = build_execution_telemetry(
+        started_at_utc=started_at_utc,
+        ended_at_utc=ended_at,
+        elapsed_seconds=elapsed_seconds,
+        cli_args=cli_args,
+        warnings=[str(error_message)],
+        fallbacks_used=[],
+        input_files=[],
+    )
+    payload: Dict[str, Any] = {
+        "step": step_name,
+        "qc_status": "FAILED",
+        "error_message": str(error_message),
+        "error_url": str(error_url),
+        "elapsed_seconds": round(float(elapsed_seconds), 4),
+        "warnings": [str(error_message)],
+        "execution_telemetry": telemetry,
+    }
+    if extra:
+        payload.update(extra)
+    write_json_atomic(metrics_path, payload)
+    try:
+        from run_state import update_step_state
+
+        update_step_state(
+            run_dir,
+            step_key,
+            "FAILED",
+            config_hash=telemetry["config_hash"],
+            warnings_count=1,
+            metrics_path=str(metrics_path),
+            note=str(error_message)[:240],
+        )
+    except Exception:
+        pass
+    return metrics_path
+
+
 def _safe_pkg_version(pkg: str) -> str:
     try:
         return importlib.metadata.version(pkg)

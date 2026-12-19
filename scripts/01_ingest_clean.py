@@ -283,6 +283,38 @@ def generate_figures(
     return captions, svg_files
 
 
+def detect_nested_covariates(meta_df: pd.DataFrame, candidate_cols: list[str]) -> list[dict]:
+    """Detect strictly nested or 1:1 redundant metadata covariate pairs (e.g., tissue nested inside cell_line)."""
+    nested: list[dict] = []
+    cols = [c for c in candidate_cols if c in meta_df.columns]
+    for i, col_a in enumerate(cols):
+        sa = meta_df[col_a].astype(str).str.strip()
+        na = int(sa.nunique(dropna=True))
+        if na < 2:
+            continue
+        for j, col_b in enumerate(cols):
+            if i == j:
+                continue
+            sb = meta_df[col_b].astype(str).str.strip()
+            nb = int(sb.nunique(dropna=True))
+            if nb < 2 or na < nb:
+                continue
+            # Check if every level of col_a maps to strictly 1 unique level of col_b
+            max_b_per_a = int(pd.DataFrame({"a": sa, "b": sb}).groupby("a")["b"].nunique().max())
+            if max_b_per_a == 1:
+                rel = "strictly_nested" if na > nb else "one_to_one_redundant"
+                nested.append(
+                    {
+                        "nested_column": str(col_b),
+                        "parent_column": str(col_a),
+                        "parent_levels": na,
+                        "nested_levels": nb,
+                        "relationship": rel,
+                    }
+                )
+    return nested
+
+
 def write_step1_1_summary(metrics: dict, out_path: Path) -> None:
     """Write manuscript-ready Methods & Results summary grounded strictly in step1_1_metrics.json."""
     inp = metrics["inputs"]
@@ -319,9 +351,30 @@ def write_step1_1_summary(metrics: dict, out_path: Path) -> None:
     if inp.get("derived_metadata_column"):
         dc = inp["derived_metadata_column"]
         derived_note = (
-            f" Paired donor/batch covariate `{dc['new_column']}` was deterministically extracted from "
+            f" Pairing / blocking covariate `{dc['new_column']}` was deterministically extracted from "
             f"`{dc['source_column']}` via regex `{dc['regex']}` (`{dc['unique_levels']}` unique levels)."
         )
+    if inp.get("derived_group_mapping"):
+        gm = inp["derived_group_mapping"]
+        derived_note += (
+            f" Derived consolidated group column `{gm['derived_column']}` was mapped from `{gm['source_column']}` "
+            f"(`{gm['unique_levels']}` levels: {gm['value_counts']})."
+        )
+
+    nested_covs = metrics.get("nested_covariates") or []
+    nested_note = ""
+    if nested_covs:
+        pairs_txt = ", ".join(
+            f"`{nc['nested_column']}` in `{nc['parent_column']}` ({nc['relationship']})" for nc in nested_covs
+        )
+        nested_note = f"\n- **Nested / Redundant Covariates Flagged:** {pairs_txt}."
+
+    cand_covs = metrics.get("candidate_blocking_covariates") or metrics.get("candidate_pairing_columns") or []
+    cand_txt = (
+        ", ".join(f"`{c['column']}` ({c['unique_levels']} levels)" for c in cand_covs)
+        if cand_covs
+        else "none detected"
+    )
 
     warn_text = (
         "None (`0` unexpected data-integrity warnings)."
@@ -337,6 +390,7 @@ Raw gene-level count matrices require rigorous pre-filtering and metadata synchr
 ## Key Deterministic Findings
 - **Gene Identifier Format & Retention:** Detected input identifier namespace **`{gs['gene_id_format']}`** (column `{inp['gene_column']}`). From `{gs['initial_rows']:,}` initial rows (`{gs['dropped_invalid_ids']}` invalid IDs dropped; `{gs['duplicate_genes_merged']}` duplicate IDs merged), **`{gs['genes_retained']:,}`** of `{gs['genes_before_filtering']:,}` genes (**`{gs['retention_percent']}%`**) passed expression filtering, while `{gs['genes_removed_low_count']:,}` low-abundance genes were excluded.
 - **Cohort Alignment & Sequencing Depth:** **`{ss['aligned_samples']}`** samples aligned cleanly between counts and metadata (`{ss['unmatched_in_metadata']}` unmatched metadata rows; `{ss['unmatched_in_counts']}` unaligned count columns dropped). Post-filter sequencing depth ranged from **`{ss['min_library_size']:,}`** to **`{ss['max_library_size']:,}`** reads per sample (median = **`{ss['median_library_size']:,}`** reads).
+- **Candidate pairing / blocking covariates:** {cand_txt}.{nested_note}
 
 ## QC Assessment & Transparency Notes
 - **QC Status:** `{metrics['qc_status']}` | Integer count matrix verified: `{di['was_integer_matrix']}` | Missing cells imputed to zero: `{di['nan_cells_filled']}`.
@@ -363,6 +417,8 @@ def main():
     parser.add_argument("--extract-col-from", default=None, help="Optional metadata column to extract a covariate from (e.g., title)")
     parser.add_argument("--extract-col-name", default=None, help="Name for the extracted metadata column (e.g., patient_id)")
     parser.add_argument("--extract-regex", default=None, help="Regex with capture group to extract covariate (e.g., '(AMC_\\d+)')")
+    parser.add_argument("--derived-group-col", default=None, help="Name of derived consolidated group column created from --group-map-json (e.g., condition)")
+    parser.add_argument("--group-map-json", default=None, help="JSON string or path to JSON file mapping source group values (or {\"source_col\": col, \"mapping\": {...}}) to consolidated group labels")
     parser.add_argument("--filter-mode", choices=["edger", "fixed"], default="edger", help="Low-count filter mode: Chen et al. 2016 edgeR::filterByExpr (default) or fixed counts/samples")
     parser.add_argument("--min-count", type=int, default=10, help="Minimum count threshold (default: 10)")
     parser.add_argument("--min-total-count", type=int, default=15, help="Minimum total count across samples for edgeR filter (default: 15)")
@@ -431,6 +487,60 @@ def main():
             "new_column": args.extract_col_name,
             "regex": args.extract_regex,
             "unique_levels": int(meta_raw[args.extract_col_name].nunique()),
+        }
+
+    # Optional deterministic group mapping consolidation (e.g., multi-arm treatment -> binary condition)
+    derived_group_info = None
+    if args.derived_group_col or args.group_map_json:
+        if not (args.derived_group_col and args.group_map_json):
+            sys.exit("ERROR: --derived-group-col and --group-map-json must be provided together.")
+        gm_raw_str = str(args.group_map_json).strip()
+        gm_path = Path(gm_raw_str)
+        if gm_path.exists() and gm_path.is_file():
+            gm_obj = json.loads(gm_path.read_text(encoding="utf-8"))
+        else:
+            try:
+                gm_obj = json.loads(gm_raw_str)
+            except json.JSONDecodeError as exc:
+                sys.exit(f"ERROR: Could not parse --group-map-json as file or JSON string: {exc}")
+        if not isinstance(gm_obj, dict):
+            sys.exit("ERROR: --group-map-json must decode to a JSON object.")
+
+        if "source_col" in gm_obj and "mapping" in gm_obj and isinstance(gm_obj["mapping"], dict):
+            src_group_col = str(gm_obj["source_col"]).strip()
+            g_mapping = {str(k).strip(): str(v).strip() for k, v in gm_obj["mapping"].items()}
+        else:
+            src_group_col = args.group_col or args.filter_col
+            g_mapping = {str(k).strip(): str(v).strip() for k, v in gm_obj.items()}
+
+        if not src_group_col or src_group_col not in meta_raw.columns:
+            sys.exit(
+                f"ERROR: Source column '{src_group_col}' for --group-map-json not found in metadata columns: {list(meta_raw.columns)}"
+            )
+        default_val = g_mapping.pop("__default__", None)
+        src_vals = meta_raw[src_group_col].astype(str).str.strip()
+        mapped_vals: list[str] = []
+        unmapped_vals: set[str] = set()
+        for sv in src_vals:
+            if sv in g_mapping:
+                mapped_vals.append(g_mapping[sv])
+            elif default_val is not None:
+                mapped_vals.append(default_val)
+            else:
+                unmapped_vals.add(sv)
+                mapped_vals.append("")
+        if unmapped_vals:
+            sys.exit(
+                f"ERROR: Unmapped value(s) in '{src_group_col}' for --group-map-json: {sorted(unmapped_vals)}"
+            )
+        meta_raw[args.derived_group_col] = mapped_vals
+        vc_derived = {str(k): int(v) for k, v in meta_raw[args.derived_group_col].value_counts().items()}
+        derived_group_info = {
+            "source_column": src_group_col,
+            "derived_column": args.derived_group_col,
+            "mapping": g_mapping,
+            "unique_levels": len(vc_derived),
+            "value_counts": vc_derived,
         }
 
     # Optional deterministic multi-group subsetting BEFORE count alignment
@@ -565,7 +675,8 @@ def main():
         }
         filter_desc = f"fixed: counts >= {args.min_count} in >= {effective_min_samples} samples"
     else:
-        group_col_used = resolve_group_col(meta_aligned, sample_col, args.group_col or args.filter_col)
+        group_col_override = args.derived_group_col if (args.derived_group_col and args.derived_group_col in meta_aligned.columns) else (args.group_col or args.filter_col)
+        group_col_used = resolve_group_col(meta_aligned, sample_col, group_col_override)
         if not group_col_used:
             fallbacks_used.append("edger_filterByExpr_ungrouped_n_samples")
         keep_mask, filtering_rule = compute_edger_filter_mask(
@@ -589,9 +700,39 @@ def main():
     genes_after_dedup = len(counts_aligned)
     genes_retained = len(counts_filtered)
     genes_removed_low = genes_after_dedup - genes_retained
-    candidate_pairing = detect_candidate_pairing_columns(
-        meta_aligned, sample_col, filtering_rule.get("group_column_used")
+    eff_group_col = filtering_rule.get("group_column_used") or (
+        args.derived_group_col
+        if (args.derived_group_col and args.derived_group_col in meta_aligned.columns)
+        else (args.group_col if (args.group_col and args.group_col in meta_aligned.columns) else None)
     )
+    group_value_counts: dict[str, int] = {}
+    if eff_group_col and eff_group_col in meta_aligned.columns:
+        grp_ser = meta_aligned[eff_group_col].astype(str).str.strip()
+        group_value_counts = {str(k): int(v) for k, v in grp_ser.value_counts().items()}
+        filtering_rule["group_value_counts"] = group_value_counts
+        if group_value_counts and (len(group_value_counts) > 2 or min(group_value_counts.values()) < 3):
+            warnings_list.append(
+                f"MULTI_ARM_OR_TINY_GROUP_WARN: Group column '{eff_group_col}' has {len(group_value_counts)} levels "
+                f"with counts {group_value_counts} (smallest group n={min(group_value_counts.values())}). "
+                "Consider --derived-group-col / --group-map-json or --filter-col/--keep-values."
+            )
+
+    candidate_pairing = detect_candidate_pairing_columns(
+        meta_aligned, sample_col, eff_group_col
+    )
+    nested_covariates = detect_nested_covariates(
+        meta_aligned, [c["column"] for c in candidate_pairing]
+    )
+    if candidate_pairing:
+        print(
+            "[Step 1.1] Candidate pairing / blocking covariates: "
+            + ", ".join(f"{c['column']} ({c['unique_levels']} levels)" for c in candidate_pairing)
+        )
+    if nested_covariates:
+        print(
+            "[Step 1.1] Nested / redundant covariates detected: "
+            + ", ".join(f"{nc['nested_column']} in {nc['parent_column']}" for nc in nested_covariates)
+        )
 
     if args.dry_run:
         print(
@@ -644,9 +785,12 @@ def main():
             "min_samples": effective_min_samples,
             "filter_mode": filtering_rule["filter_mode"],
             "derived_metadata_column": derived_col_info,
+            "derived_group_mapping": derived_group_info,
         },
         "filtering_rule": filtering_rule,
         "candidate_pairing_columns": candidate_pairing,
+        "candidate_blocking_covariates": candidate_pairing,
+        "nested_covariates": nested_covariates,
         "subsetting": {
             "subsetting_applied": subsetting_applied,
             "filter_column": args.filter_col,

@@ -27,6 +27,7 @@ import json
 import mimetypes
 import re
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Sequence
@@ -34,7 +35,12 @@ from typing import Any, Sequence
 import pandas as pd
 
 from run_state import update_step_state, write_stage1_handoff
-from stage1_utils import write_text_atomic
+from stage1_utils import (
+    build_execution_telemetry,
+    utc_now_iso,
+    write_json_atomic,
+    write_text_atomic,
+)
 
 
 def encode_image_b64(img_path: Path) -> str:
@@ -479,6 +485,20 @@ def discover_steps(run_dir: Path, max_preview_rows: int = 200) -> list[dict[str,
         table_entries = collect_output_paths(outputs, "tables", (".csv",))
         if not table_entries and tables_dir.exists():
             table_entries = [str(p) for p in sorted(tables_dir.glob(f"{prefix}_*.csv"))]
+
+        # BIO-V2-04: Prefer step1_4_excluded_tier3_membrane_unverified.csv over the
+        # compatibility copy step1_4_excluded_peripheral_membrane.csv (with fallback).
+        if prefix == "step1_4":
+            new_t3_name = "step1_4_excluded_tier3_membrane_unverified.csv"
+            compat_t3_name = "step1_4_excluded_peripheral_membrane.csv"
+            new_t3_path = tables_dir / new_t3_name
+            compat_t3_path = tables_dir / compat_t3_name
+            if new_t3_path.exists():
+                table_entries = [t for t in table_entries if Path(str(t)).name != compat_t3_name]
+                if not any(Path(str(t)).name == new_t3_name for t in table_entries):
+                    table_entries.append(str(new_t3_path))
+            elif compat_t3_path.exists() and not any(Path(str(t)).name == compat_t3_name for t in table_entries):
+                table_entries.append(str(compat_t3_path))
 
         tables: list[dict[str, Any]] = []
         seen_tables: set[str] = set()
@@ -1231,6 +1251,8 @@ def main() -> int:
     parser.add_argument("--max-preview-rows", type=int, default=200, help="Max rows per CSV table preview (default: 200)")
     args = parser.parse_args()
 
+    t0 = time.monotonic()
+    started_at_utc = utc_now_iso()
     run_dir = Path(args.run_dir)
     steps = discover_steps(run_dir, max_preview_rows=args.max_preview_rows)
     if not steps:
@@ -1241,22 +1263,57 @@ def main() -> int:
     out_path = out_dir / "pipeline_report.html"
     html_doc, stats = build_html(run_dir, steps)
     write_text_atomic(out_path, html_doc, encoding="utf-8")
-    size_kb = out_path.stat().st_size / 1024.0
+    html_bytes = int(out_path.stat().st_size)
+    size_kb = html_bytes / 1024.0
+    elapsed_seconds = round(time.monotonic() - t0, 4)
+    ended_at_utc = utc_now_iso()
+
+    metrics_dir = run_dir / "metrics"
+    metrics_dir.mkdir(parents=True, exist_ok=True)
+    input_metric_files = [metrics_dir / s["metrics_filename"] for s in steps]
+    telemetry = build_execution_telemetry(
+        started_at_utc=started_at_utc,
+        ended_at_utc=ended_at_utc,
+        elapsed_seconds=elapsed_seconds,
+        cli_args=vars(args),
+        warnings=[f"{stats['warnings']} total warning(s) rolled up from Stage 1 steps"] if stats["warnings"] > 0 else [],
+        fallbacks_used=[],
+        input_files=input_metric_files,
+    )
+    report_metrics_path = metrics_dir / "stage1_report_metrics.json"
+    report_metrics = {
+        "step": "stage1_report",
+        "qc_status": "PASS",
+        "elapsed_seconds": elapsed_seconds,
+        "steps_included": stats["steps"],
+        "figures_embedded": stats["figures"],
+        "tables_embedded": stats["tables"],
+        "verified_pmids": stats["unique_pmids"],
+        "html_bytes": html_bytes,
+        "warnings_rolled_up": stats["warnings"],
+        "outputs": {
+            "report_html": str(out_path),
+            "metrics_json": str(report_metrics_path),
+        },
+        "execution_telemetry": telemetry,
+    }
+    write_json_atomic(report_metrics_path, report_metrics)
 
     rep_status = "COMPLETED_WITH_WARNINGS" if stats["warnings"] > 0 else "COMPLETED"
     update_step_state(
         run_dir,
         "stage1_report",
         rep_status,
+        config_hash=telemetry["config_hash"],
         warnings_count=stats["warnings"],
-        metrics_path=str(out_path),
+        metrics_path=str(report_metrics_path),
         note=f"{stats['steps']} steps, {stats['figures']} figures, {stats['tables']} tables",
     )
     handoff = write_stage1_handoff(run_dir)
     print(
         f"[Stage 1 Dashboard] Generated ({stats['steps']} steps, {stats['warnings']} warnings, "
         f"{stats['unique_pmids']} verified PMIDs, {stats['figures']} figures, {stats['tables']} tables, "
-        f"{size_kb:,.1f} KB, handoff={handoff['run_state_status']}) -> {out_path}"
+        f"{size_kb:,.1f} KB, {elapsed_seconds:.2f}s, handoff={handoff['run_state_status']}) -> {out_path}"
     )
     return 0
 

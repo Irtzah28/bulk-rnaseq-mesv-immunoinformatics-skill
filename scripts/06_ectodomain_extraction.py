@@ -249,6 +249,7 @@ def main():
 
     warnings_list: list[str] = []
     input_records: list[dict[str, Any]] = []
+    selected_fasta_str = ""
 
     if args.uniprot_ids:
         raw_ids = [x.strip() for x in args.uniprot_ids.split(",") if x.strip()]
@@ -261,9 +262,29 @@ def main():
             seq = entry.get("sequence", {}).get("value", "")
             input_records.append({"header": f"sp|{acc}", "uniprot_id": acc, "seq": seq, "entry": entry})
     else:
-        fasta_path = Path(args.fasta) if args.fasta else (tables_dir / "step1_4_target_proteins.fasta")
+        if args.fasta:
+            fasta_path = Path(args.fasta)
+        else:
+            fasta_path = tables_dir / "step1_4_target_proteins.fasta"
+            handoff_path = run_dir / "stage1_handoff.json"
+            if handoff_path.exists():
+                try:
+                    handoff_data = json.loads(handoff_path.read_text(encoding="utf-8"))
+                    rec_raw = (handoff_data.get("targets") or {}).get("recommended_fasta")
+                    if rec_raw:
+                        rec_p = Path(str(rec_raw))
+                        if not rec_p.exists():
+                            alt_p = tables_dir / rec_p.name
+                            if alt_p.exists():
+                                rec_p = alt_p
+                        if rec_p.exists():
+                            fasta_path = rec_p
+                            print(f"[Step 2.1a] Using recommended_fasta from stage1_handoff.json: {fasta_path}")
+                except Exception:
+                    pass
         if not fasta_path.exists():
             sys.exit(f"ERROR: Input FASTA not found at '{fasta_path}'. Provide --fasta or --uniprot-ids.")
+        selected_fasta_str = str(fasta_path)
         print(f"[Step 2.1a] Loading sequences from {fasta_path}...")
         for rec in SeqIO.parse(str(fasta_path), "fasta"):
             uid = extract_uniprot_id(rec.description)
@@ -477,6 +498,7 @@ def main():
         "qc_status": qc_status,
         "authenticity_note": "Deterministically computed by 06_ectodomain_extraction.py. Multi-pass loops are exported independently without concatenation.",
         "parameters": {
+            "input_fasta": selected_fasta_str,
             "min_ectodomain_len": args.min_ectodomain_len,
             "include_secreted": args.include_secreted,
             "allow_unverified_topology": args.allow_unverified_topology,

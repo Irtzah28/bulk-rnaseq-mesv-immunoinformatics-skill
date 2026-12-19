@@ -133,11 +133,14 @@ Every run MUST use a single `--run-dir` / `--output-dir` (e.g., `results/GSE5277
 
 ### Step 1.1: Dynamic RNA-Seq Ingestion, Group-Aware `edgeR::filterByExpr` & Cleaning
 
+* **Pre-Step 1.1 Multi-Arm Group Mapping Rule:** When multi-arm GEO metadata has `> 2` `treatment` labels, verify a clean binary `condition` mapping with the researcher **first**, then pass `--derived-group-col condition --group-map-json ...` to `01_ingest_clean.py` while keeping `cell_line`/`platform_id` as covariates.
+
 ```bash
 <PYTHON_EXE> scripts/01_ingest_clean.py \
   --counts <run_dir>/data/<GSE_ID>_raw_counts.tsv \
   --metadata <run_dir>/data/<GSE_ID>_metadata.csv \
-  [--group-col <condition_col>] [--filter-mode edger|fixed] \
+  [--group-col <condition_col>] [--derived-group-col <col> --group-map-json <json_or_path>] \
+  [--filter-mode edger|fixed] \
   [--filter-col <col> --keep-values "<val1,val2>" | --exclude-values "<val3>"] \
   [--extract-col-from <src_col> --extract-col-name <new_col> --extract-regex "<pattern_with_group>"] \
   --min-count 10 [--min-total-count 15 --large-n 10 --min-prop 0.7 | --min-samples <N>] [--dry-run] --run-dir <run_dir>

@@ -343,6 +343,61 @@ def record_decision(
     return save_run_state(run_dir, state)
 
 
+def mark_workaround(
+    run_dir: Path,
+    step_key: str,
+    reason: str,
+    artifacts: Sequence[str | Path],
+) -> Dict[str, Any]:
+    """
+    Verify workaround artifacts exist and are non-empty on disk, then transition a step
+    (typically FAILED) to COMPLETED_WITH_WARNINGS while logging the decision.
+    """
+    if step_key not in ALL_STEPS:
+        raise ValueError(f"Unknown step '{step_key}'. Expected one of {ALL_STEPS}")
+    reason_clean = str(reason or "").strip()
+    if not reason_clean:
+        raise ValueError("--reason must be non-empty for --mark-workaround.")
+    raw_items = [str(a).strip() for a in artifacts if str(a).strip()]
+    if not raw_items:
+        raise ValueError("--artifacts must list at least one non-empty artifact file.")
+
+    verified_names: List[str] = []
+    missing_or_empty: List[str] = []
+    for raw in raw_items:
+        p = Path(raw)
+        if not p.is_absolute() and not p.exists():
+            p = run_dir / raw
+        if not p.exists() or not p.is_file() or p.stat().st_size == 0:
+            missing_or_empty.append(str(raw))
+        else:
+            verified_names.append(p.name)
+
+    if missing_or_empty:
+        raise ValueError(
+            f"Workaround artifact verification failed (missing or empty): {', '.join(missing_or_empty)}"
+        )
+
+    state = load_run_state(run_dir)
+    entry = state["steps"][step_key]
+    prev_status = entry.get("status", "PENDING")
+    note_msg = f"WORKAROUND: {reason_clean} (artifacts: {', '.join(verified_names)})"
+
+    entry["status"] = "COMPLETED_WITH_WARNINGS"
+    entry["warnings_count"] = max(1, int(entry.get("warnings_count", 0)))
+    entry["updated_at_utc"] = utc_now_iso()
+    entry["note"] = note_msg
+
+    state["decisions"].append(
+        {
+            "timestamp_utc": utc_now_iso(),
+            "step": step_key,
+            "decision": f"Marked workaround ({prev_status} -> COMPLETED_WITH_WARNINGS): {note_msg}",
+        }
+    )
+    return save_run_state(run_dir, state)
+
+
 def format_status_snapshot(run_dir: Path) -> str:
     state = load_run_state(run_dir)
     lines = [
@@ -412,6 +467,8 @@ def write_stage1_handoff(run_dir: Path) -> Dict[str, Any]:
     ann = m14.get("annotation_stats") or {}
     v_ctx = (m14.get("inputs") or {}).get("vaccine_context") or state.get("vaccine_context", "cancer_taa")
 
+    # step0_0 == SKIPPED or COMPLETED_WITH_WARNINGS is intentionally non-blocking
+    # when step1_1..step1_4 are completed.
     statuses = {sk: state["steps"][sk]["status"] for sk in STAGE1_STEPS}
     has_bad = any(st in ("STALE", "FAILED") for st in statuses.values())
     has_missing = any(statuses[sk] in ("PENDING", "AWAITING_USER_GATE") for sk in ("step0_0", "step1_1", "step1_2", "step1_3", "step1_4"))
@@ -425,6 +482,14 @@ def write_stage1_handoff(run_dir: Path) -> Dict[str, Any]:
     else:
         run_state_status = "CLEAN"
 
+    combined_fasta = str(tables_dir / "step1_4_target_proteins.fasta")
+    tier1_fasta = str(tables_dir / "step1_4_tier1_surface_targets.fasta")
+    tier2_fasta = str(tables_dir / "step1_4_tier2_secreted_targets.fasta")
+    tier3_new = tables_dir / "step1_4_excluded_tier3_membrane_unverified.csv"
+    tier3_compat = tables_dir / "step1_4_excluded_peripheral_membrane.csv"
+    excluded_tier3_csv = str(tier3_new if tier3_new.exists() else tier3_compat)
+    recommended_fasta = tier1_fasta if v_ctx == "senolytic" else combined_fasta
+
     handoff = {
         "generated_at_utc": utc_now_iso(),
         "run_id": state["run_id"],
@@ -432,10 +497,11 @@ def write_stage1_handoff(run_dir: Path) -> Dict[str, Any]:
         "run_state_status": run_state_status,
         "step_statuses": statuses,
         "targets": {
-            "combined_handoff_fasta": str(tables_dir / "step1_4_target_proteins.fasta"),
-            "tier1_surface_fasta": str(tables_dir / "step1_4_tier1_surface_targets.fasta"),
-            "tier2_secreted_fasta": str(tables_dir / "step1_4_tier2_secreted_targets.fasta"),
-            "excluded_tier3_csv": str(tables_dir / "step1_4_excluded_peripheral_membrane.csv"),
+            "recommended_fasta": recommended_fasta,
+            "combined_handoff_fasta": combined_fasta,
+            "tier1_surface_fasta": tier1_fasta,
+            "tier2_secreted_fasta": tier2_fasta,
+            "excluded_tier3_csv": excluded_tier3_csv,
             "tier1_count": int(ann.get("tier1_surface_count", 0)),
             "tier2_count": int(ann.get("tier2_secreted_count", 0)),
             "excluded_tier3_count": int(ann.get("excluded_tier3_peripheral_count", 0)),
@@ -459,6 +525,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--update-step", default=None, help="Update status of a Stage 1/2 step key")
     parser.add_argument("--set-status", default=None, choices=list(ALLOWED_STATUSES), help="Status for --update-step")
     parser.add_argument("--note", default="", help="Optional note for --update-step")
+    parser.add_argument("--mark-workaround", default=None, help="Transition a step (e.g. FAILED) to COMPLETED_WITH_WARNINGS after verifying artifacts")
+    parser.add_argument("--reason", default="", help="Reason note for --mark-workaround")
+    parser.add_argument("--artifacts", default="", help="Comma-separated artifact file paths to verify for --mark-workaround")
     parser.add_argument("--write-handoff", action="store_true", help="Generate stage1_handoff.json")
     args = parser.parse_args(argv)
 
@@ -471,12 +540,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not args.set_status:
             raise ValueError("--set-status is required when --update-step is provided.")
         update_step_state(run_dir, args.update_step, args.set_status, note=args.note)
+    if args.mark_workaround:
+        artifact_list = [x.strip() for x in str(args.artifacts or "").split(",") if x.strip()]
+        try:
+            mark_workaround(run_dir, args.mark_workaround, args.reason, artifact_list)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
     if args.record_decision:
         record_decision(run_dir, args.step, args.record_decision, propagate_stale=not args.no_propagate_stale)
     if args.write_handoff:
         handoff = write_stage1_handoff(run_dir)
         print(f"Handoff written: {run_dir / 'stage1_handoff.json'} (status={handoff['run_state_status']})")
-    if args.status or not any([args.set_mode, args.set_context, args.update_step, args.record_decision, args.write_handoff]):
+    if args.status or not any(
+        [args.set_mode, args.set_context, args.update_step, args.mark_workaround, args.record_decision, args.write_handoff]
+    ):
         print(format_status_snapshot(run_dir))
     return 0
 

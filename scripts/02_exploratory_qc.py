@@ -27,6 +27,7 @@ from matplotlib.lines import Line2D
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from scipy.stats import f_oneway, pearsonr
 
 from run_state import update_step_state
 from stage1_utils import (
@@ -358,6 +359,100 @@ def plot_correlation_heatmap(
     )
 
 
+def compute_pca_covariate_attribution(
+    pca_df: pd.DataFrame,
+    meta_df: pd.DataFrame,
+    sample_col: str,
+    group_col: str | None,
+) -> tuple[dict, list[str]]:
+    """
+    Compute PC1-PC3 variance explained by each metadata covariate:
+      - Numeric columns (>=3 unique numeric values): Pearson r^2 + p-value.
+      - Categorical columns: one-way ANOVA eta^2 (SS_between / SS_total) + p-value.
+    Emits BATCH_OR_LINEAGE_CONFOUNDING_DETECTED if a non-condition covariate explains
+    R^2 >= 0.50 (p < 0.01) on PC1 or PC2.
+    """
+    attribution: dict[str, dict] = {}
+    confounding_warnings: list[str] = []
+    n_samples = len(pca_df)
+    if n_samples < 4:
+        return attribution, confounding_warnings
+
+    merged = pca_df[["sample_id", "PC1", "PC2", "PC3"]].merge(
+        meta_df, left_on="sample_id", right_on=sample_col, how="left"
+    )
+    skip_cols = {sample_col, "sample_id", "title", "PC1", "PC2", "PC3"}
+
+    for col in meta_df.columns:
+        if col in skip_cols or str(col).startswith("within_group_") or str(col).startswith("global_"):
+            continue
+        raw_s = merged[col]
+        valid_mask = raw_s.notna() & (raw_s.astype(str).str.strip() != "")
+        s_valid = raw_s.loc[valid_mask]
+        if len(s_valid) < 4:
+            continue
+        n_uniq = int(s_valid.astype(str).str.strip().nunique())
+        if n_uniq < 2 or n_uniq >= len(s_valid):
+            continue
+
+        num_s = pd.to_numeric(s_valid, errors="coerce")
+        is_numeric = bool(num_s.notna().all() and num_s.nunique() >= 3)
+        entry: dict = {
+            "type": "numeric" if is_numeric else "categorical",
+            "unique_levels": n_uniq,
+            "is_condition_col": (col == group_col),
+        }
+
+        for pc in ("PC1", "PC2", "PC3"):
+            y = merged.loc[valid_mask, pc].values.astype(float)
+            if float(np.std(y)) < 1e-12:
+                entry[pc] = {"r2": 0.0, "p_value": 1.0, "method": "constant_pc"}
+                continue
+            if is_numeric:
+                x = num_s.values.astype(float)
+                if float(np.std(x)) < 1e-12:
+                    entry[pc] = {"r2": 0.0, "p_value": 1.0, "method": "constant_covariate"}
+                    continue
+                r_val, p_val = pearsonr(x, y)
+                entry[pc] = {
+                    "r2": round(float(r_val * r_val), 4),
+                    "p_value": round(float(p_val), 6),
+                    "method": "pearson_r2",
+                }
+            else:
+                labels = s_valid.astype(str).str.strip().values
+                grand_mean = float(np.mean(y))
+                ss_tot = float(np.sum((y - grand_mean) ** 2))
+                groups = [y[labels == lv] for lv in dict.fromkeys(labels)]
+                groups = [g for g in groups if len(g) >= 1]
+                ss_bet = float(sum(len(g) * ((float(np.mean(g)) - grand_mean) ** 2) for g in groups))
+                eta2 = (ss_bet / ss_tot) if ss_tot > 1e-12 else 0.0
+                if len(groups) >= 2 and len(y) > len(groups) and all(len(g) >= 1 for g in groups):
+                    _, p_val = f_oneway(*groups)
+                    p_out = 1.0 if np.isnan(p_val) else float(p_val)
+                else:
+                    p_out = 1.0
+                entry[pc] = {
+                    "r2": round(float(eta2), 4),
+                    "p_value": round(p_out, 6),
+                    "method": "anova_eta2",
+                }
+
+        attribution[str(col)] = entry
+        if col != group_col:
+            pc1 = entry["PC1"]
+            pc2 = entry["PC2"]
+            if (pc1["r2"] >= 0.50 and pc1["p_value"] < 0.01) or (pc2["r2"] >= 0.50 and pc2["p_value"] < 0.01):
+                confounding_warnings.append(
+                    f"BATCH_OR_LINEAGE_CONFOUNDING_DETECTED: Non-condition covariate '{col}' explains "
+                    f"substantial variance on PC1 (R2={pc1['r2']:.3f}, p={pc1['p_value']:.2g}) / "
+                    f"PC2 (R2={pc2['r2']:.3f}, p={pc2['p_value']:.2g}); include it via "
+                    f"--paired-col {col} or --covariate-cols {col} in Step 1.3."
+                )
+
+    return attribution, confounding_warnings
+
+
 def write_step1_2_summary(metrics: dict, out_path: Path) -> None:
     """Write manuscript-ready Methods & Results summary grounded strictly in step1_2_metrics.json."""
     inp = metrics["inputs"]
@@ -370,7 +465,9 @@ def write_step1_2_summary(metrics: dict, out_path: Path) -> None:
         outs = ", ".join(f"`{s}`" for s in ginfo["outliers_flagged"]) if ginfo["outliers_flagged"] else "none"
         per_grp_lines.append(
             f"  - **`{grp_name}`** (`n = {ginfo['n_samples']}`, scope: `{ginfo['evaluation_scope']}`): "
-            f"median within-group `r = {ginfo['median_off_diagonal_r']}` (min `r = {ginfo['min_off_diagonal_r']}`, "
+            f"median within-group `r = {ginfo['median_off_diagonal_r']}` "
+            f"(min per-sample median `r = {ginfo.get('min_per_sample_median_r', ginfo['min_off_diagonal_r'])}`, "
+            f"min single-pair `r = {ginfo['min_off_diagonal_r']}`, "
             f"max `r = {ginfo['max_off_diagonal_r']}`) | Within-group outliers: {outs}."
         )
     per_grp_block = "\n".join(per_grp_lines) if per_grp_lines else "  - No biological grouping column provided; evaluated globally."
@@ -414,9 +511,29 @@ Unsupervised Principal Component Analysis (PCA) and pairwise sample correlation 
             )
         md += "\n".join(tbl_lines) + "\n"
 
+    pca_attr = metrics.get("pca_covariate_attribution") or {}
+    if pca_attr:
+        attr_lines = [
+            "",
+            "### PC1-PC3 Covariate Variance Attribution",
+            "",
+            "| Covariate | Type | Levels | PC1 R² (p) | PC2 R² (p) | PC3 R² (p) |",
+            "| :--- | :---: | :---: | :---: | :---: | :---: |",
+        ]
+        for cname, cinfo in pca_attr.items():
+            tag = f"`{cname}` (condition)" if cinfo.get("is_condition_col") else f"`{cname}`"
+            attr_lines.append(
+                f"| {tag} | {cinfo['type']} | {cinfo['unique_levels']} | "
+                f"{cinfo['PC1']['r2']:.3f} ({cinfo['PC1']['p_value']:.2g}) | "
+                f"{cinfo['PC2']['r2']:.3f} ({cinfo['PC2']['p_value']:.2g}) | "
+                f"{cinfo['PC3']['r2']:.3f} ({cinfo['PC3']['p_value']:.2g}) |"
+            )
+        md += "\n".join(attr_lines) + "\n"
+
     md += f"""
 ## QC Assessment & Transparency Notes
 - **QC Status:** `{metrics['qc_status']}` | True within-group outliers flagged: **`{wg['within_group_outlier_count']}`** ({wg_out_str}).
+- **Within-Group Threshold Scope:** `--min-within-r` (`{metrics['parameters']['min_within_group_r']}`) gates each sample's median/mean within-group Pearson `r` (`min_per_sample_median_r`), not the single-pair minimum (`min_off_diagonal_r`).
 - **Within-Group vs. Pooled Global Distinction:** In pooled global comparison, {glob_out_str}. Basing `qc_status` strictly on within-group replicate consistency prevents false rejection of heterogeneous disease/treatment samples while transparently surfacing genuine replicate deviations.
 """
     out_path.write_text(md, encoding="utf-8")
@@ -595,6 +712,7 @@ def main():
                 per_group_stats[grp_val] = {
                     "n_samples": len(grp_samples),
                     "evaluation_scope": "within_group",
+                    "min_per_sample_median_r": round(float(min(within_median_corr[s] for s in grp_samples)), 4),
                     "min_off_diagonal_r": round(float(grp_off.min()), 4),
                     "median_off_diagonal_r": round(float(np.median(grp_off)), 4),
                     "max_off_diagonal_r": round(float(grp_off.max()), 4),
@@ -634,6 +752,7 @@ def main():
                 per_group_stats[grp_val] = {
                     "n_samples": len(grp_samples),
                     "evaluation_scope": "global_fallback_n_lt_3",
+                    "min_per_sample_median_r": round(float(min(within_median_corr[s] for s in grp_samples)), 4),
                     "min_off_diagonal_r": round(float(g_min), 4),
                     "median_off_diagonal_r": round(float(g_med), 4),
                     "max_off_diagonal_r": round(float(g_max), 4),
@@ -778,6 +897,8 @@ def main():
     merge_captions(figures_dir, {pca_fig_name: cap_pca, corr_fig_name: cap_corr})
 
     # 8. Export deterministic metrics.json & manuscript-ready step1_2_summary.md
+    pca_cov_attr, conf_warnings = compute_pca_covariate_attribution(pca_df, meta_df, sample_col, group_col)
+    warnings_list.extend(conf_warnings)
     qc_status = "WARN" if (within_group_outliers or low_corr_samples) else "PASS"
     metrics = {
         "step": "1.2_exploratory_qc_pca_correlation",
@@ -811,8 +932,10 @@ def main():
             "pc3_variance_percent": explained_pct[2] if len(explained_pct) > 2 else 0.0,
             "cumulative_pc1_pc2_percent": round(sum(explained_pct[:2]), 2),
         },
+        "pca_covariate_attribution": pca_cov_attr,
         "within_group_correlation_stats": {
             "grouping_column": group_col,
+            "threshold_scope_note": "Note: --min-within-r gates each sample's median/mean within-group Pearson r (min_per_sample_median_r), not single-pair min_off_diagonal_r.",
             "within_group_outlier_samples": within_group_outliers,
             "within_group_outlier_count": len(within_group_outliers),
             "severe_low_correlation_samples": low_corr_samples,
