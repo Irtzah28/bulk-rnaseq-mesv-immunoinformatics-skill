@@ -252,8 +252,16 @@ def render_step2_2b(run_dir: Path) -> str:
         all_rows = _load_csv(legacy_path)
     c = m.get("counts") or {}
 
+    def _is_passed(r: Dict[str, Any]) -> bool:
+        for col in ("overall_status", "final_status", "status"):
+            val = str(r.get(col) or "").strip().upper()
+            if val:
+                return val == "PASS"
+        fg = str(r.get("failed_gate") or "").strip().upper()
+        return fg == "NONE"
+
     n_total = len(all_rows)
-    n_pass = sum(1 for r in all_rows if r.get("final_status") == "PASS")
+    n_pass = sum(1 for r in all_rows if _is_passed(r))
     n_fail = n_total - n_pass
     if not using_passed_only:
         _assert_equal("step2_2b all_rows vs input_unique_epitopes", n_total, int(c.get("input_unique_epitopes", n_total)))
@@ -261,7 +269,7 @@ def render_step2_2b(run_dir: Path) -> str:
 
     cls_counts = {}
     for cls in ("MHC-I", "MHC-II", "Linear-B-cell"):
-        cls_counts[cls] = sum(1 for r in all_rows if r.get("epitope_type") == cls and r.get("final_status") == "PASS")
+        cls_counts[cls] = sum(1 for r in all_rows if r.get("epitope_type") == cls and _is_passed(r))
     _assert_equal("step2_2b passed per-class sum vs n_pass", sum(cls_counts.values()), n_pass)
 
     lines = [
