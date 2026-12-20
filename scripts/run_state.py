@@ -420,13 +420,11 @@ def format_status_snapshot(run_dir: Path) -> str:
             s2_counts[st] = s2_counts.get(st, 0) + 1
         summary_str = ", ".join(f"{k}={v}" for k, v in sorted(s2_counts.items()))
         lines.append(f"--- Stage 2 ({summary_str}) ---")
-        for sk in s2_non_pending[:10]:
+        for sk in s2_non_pending:
             e = state["steps"][sk]
             lines.append(
                 f"  {sk:14s} | {e['status']:23s} | warns={e['warnings_count']} | {e.get('note', '')}"
             )
-        if len(s2_non_pending) > 10:
-            lines.append(f"  ... (+{len(s2_non_pending) - 10} more Stage 2 steps; see RUN_PROGRESS.md)")
     recent_dec = (state.get("decisions") or [])[-3:]
     if recent_dec:
         lines.append("--- Recent Decisions ---")

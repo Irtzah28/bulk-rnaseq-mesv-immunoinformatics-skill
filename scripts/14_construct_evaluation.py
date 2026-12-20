@@ -56,6 +56,12 @@ try:
 except Exception:  # pragma: no cover
     plt = None
 
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+from stage2_schema import STAGE2_FILES, attach_stage2_telemetry, write_stage2_failure_metrics
+
 
 UNIPROT_STREAM_URL = "https://rest.uniprot.org/uniprotkb/stream"
 ALLERGEN_QUERY = "(keyword:KW-0020) AND (reviewed:true)"
@@ -429,7 +435,9 @@ def compute_protparam(seq: str) -> Dict[str, Any]:
 
     neg_charged = counts.get("D", 0) + counts.get("E", 0)
     pos_charged = counts.get("R", 0) + counts.get("K", 0)
-    hl_mam, hl_yeast, hl_ecoli = HALF_LIFE_TABLE.get(seq[0], ("Unknown", "Unknown", "Unknown"))
+    # BIO-V2-21: Compute N-end rule half-life on M + seq if seq does not start with M
+    eff_nterm = "M" if not seq.startswith("M") else seq[0]
+    hl_mam, hl_yeast, hl_ecoli = HALF_LIFE_TABLE.get(eff_nterm, ("Unknown", "Unknown", "Unknown"))
 
     return {
         "length_aa": length,
@@ -445,19 +453,23 @@ def compute_protparam(seq: str) -> Dict[str, Any]:
         "half_life_mammalian": hl_mam,
         "half_life_yeast": hl_yeast,
         "half_life_ecoli": hl_ecoli,
+        "half_life_assumed_initiator_m": not seq.startswith("M"),
     }
 
 
-def predict_recombinant_solubility(seq: str, pp: Dict[str, Any]) -> Tuple[float, str]:
+def predict_recombinant_solubility(seq: str, pp: Dict[str, Any], total_cys: Optional[int] = None) -> Tuple[float, str]:
     """
-    Deterministic Protein-Sol / Wilkinson-Harrison style recombinant solubility score in [0.0, 1.0]
+    Local heuristic recombinant solubility proxy (`local_solubility_proxy`) in [0.0, 1.0]
     from net charge density, charged residue fraction, GRAVY hydropathy, turn-forming residue
-    fraction (N/G/P/S), and aromaticity (F/W/Y). Threshold: >= 0.45 -> SOLUBLE, < 0.45 -> LOW_SOLUBILITY.
+    fraction (N/G/P/S), aromaticity (F/W/Y), with BIO-V2-23 penalties for high-Cys (total_cys >= 8)
+    and strongly cationic (pI > 8.5) constructs. Threshold: >= 0.45 -> SOLUBLE, < 0.45 -> LOW_SOLUBILITY.
     """
     n = max(1, len(seq))
     neg = int(pp.get("neg_charged_residues", 0))
     pos = int(pp.get("pos_charged_residues", 0))
     gravy = float(pp.get("gravy", 0.0))
+    pi_val = float(pp.get("theoretical_pi", 7.0))
+    cys_cnt = int(total_cys) if total_cys is not None else seq.upper().count("C")
 
     abs_net_charge = abs(pos - neg) / float(n)
     charged_frac = (pos + neg) / float(n)
@@ -472,30 +484,35 @@ def predict_recombinant_solubility(seq: str, pp: Dict[str, Any]) -> Tuple[float,
         - 0.55 * max(0.0, arom_frac - 0.10)
         - 0.35 * max(0.0, turn_frac - 0.28)
     )
+    # BIO-V2-23: Penalize high-Cys (disulfide scrambling/aggregation) and strongly cationic pI > 8.5
+    if cys_cnt >= 8:
+        raw_score -= 0.12
+    if pi_val > 8.5:
+        raw_score -= 0.08
+
     score = round(max(0.0, min(1.0, raw_score)), 4)
     sol_class = "SOLUBLE" if score >= 0.45 else "LOW_SOLUBILITY"
     return score, sol_class
 
 
+def export_external_server_fasta(fasta_out: Path, constructs: Sequence[ConstructInput]) -> None:
+    fasta_out.parent.mkdir(parents=True, exist_ok=True)
+    with fasta_out.open("w", encoding="utf-8") as fh:
+        for c in constructs:
+            header = f">{c.construct_id}|adjuvant={c.adjuvant_name}|uniprot={c.adjuvant_uniprot_id}|len={len(c.sequence)}aa"
+            wrapped = "\n".join(c.sequence[i : i + 80] for i in range(0, len(c.sequence), 80))
+            fh.write(f"{header}\n{wrapped}\n")
+
+
 def export_external_template(template_path: Path, constructs: Sequence[ConstructInput]) -> None:
     fieldnames = [
-        "construct_id",
-        "adjuvant_name",
-        "length_aa",
-        "allergenicity_status",
-        "allergenicity_score",
-        "allergenicity_method",
-        "toxicity_status",
-        "toxicity_score",
-        "toxicity_method",
+        "candidate_id",
         "antigenicity_score",
-        "antigenicity_status",
-        "antigenicity_method",
-        "instability_index",
-        "aliphatic_index",
-        "gravy",
-        "molecular_weight_kda",
-        "theoretical_pi",
+        "antigen_verdict",
+        "allergen_verdict",
+        "toxin_verdict",
+        "protein_sol_score",
+        "tools_used",
     ]
     template_path.parent.mkdir(parents=True, exist_ok=True)
     with template_path.open("w", newline="", encoding="utf-8") as fh:
@@ -504,23 +521,13 @@ def export_external_template(template_path: Path, constructs: Sequence[Construct
         for c in constructs:
             writer.writerow(
                 {
-                    "construct_id": c.construct_id,
-                    "adjuvant_name": c.adjuvant_name,
-                    "length_aa": len(c.sequence),
-                    "allergenicity_status": "",
-                    "allergenicity_score": "",
-                    "allergenicity_method": "AllerTOP v2.0 / AlgPred 2.0",
-                    "toxicity_status": "",
-                    "toxicity_score": "",
-                    "toxicity_method": "ToxinPred",
+                    "candidate_id": c.construct_id,
                     "antigenicity_score": "",
-                    "antigenicity_status": "",
-                    "antigenicity_method": "VaxiJen v2.0",
-                    "instability_index": "",
-                    "aliphatic_index": "",
-                    "gravy": "",
-                    "molecular_weight_kda": "",
-                    "theoretical_pi": "",
+                    "antigen_verdict": "",
+                    "allergen_verdict": "",
+                    "toxin_verdict": "",
+                    "protein_sol_score": "",
+                    "tools_used": "VaxiJen v2.0; AllerTOP v2.0; ToxinPred2; Protein-Sol",
                 }
             )
 
@@ -531,7 +538,7 @@ def load_external_scores(csv_path: Path) -> Dict[str, Dict[str, str]]:
     out: Dict[str, Dict[str, str]] = {}
     with csv_path.open("r", newline="", encoding="utf-8-sig") as fh:
         for row in csv.DictReader(fh):
-            cid = str(row.get("construct_id") or row.get("id") or "").strip()
+            cid = str(row.get("candidate_id") or row.get("construct_id") or row.get("id") or "").strip()
             if cid:
                 out[cid] = {k.strip(): str(v or "").strip() for k, v in row.items() if k}
     return out
@@ -543,15 +550,17 @@ def compute_composite_score(row: Dict[str, Any], max_instability: float) -> floa
     constructs (higher is better):
       - 25% Stability margin (Instability Index < 40)
       - 20% Hydrophilicity (negative GRAVY)
-      - 20% Recombinant Solubility proxy
+      - 20% Recombinant Solubility (Protein-Sol or local_solubility_proxy)
       - 15% Unpaired Cysteine safety (0-4 optimal, >4 WARN, >8 HIGH_AGGREGATION_RISK)
       - 10% Junction cleanliness (0 unresolved junction hits)
       - 10% B-cell Antigenicity score
+    Applies BIO-V2-22 -0.10 penalty when total_cys >= 8 or estimated_unpaired_cys >= 4.
     """
     inst = float(row["instability_index"])
     gravy = float(row["gravy"])
-    sol = float(row.get("solubility_score", 0.5))
+    sol = float(row.get("solubility_score", row.get("local_solubility_proxy", 0.5)))
     antig = float(row["antigenicity_score"])
+    total_cys = int(row.get("total_cys_count", 0))
     unpaired_cys = int(row.get("estimated_unpaired_cys", 0))
     j_hits = int(row.get("junction_total_hits", 0))
 
@@ -559,7 +568,7 @@ def compute_composite_score(row: Dict[str, Any], max_instability: float) -> floa
     s_stab = max(0.0, min(1.0, (60.0 - inst) / 40.0))
     # Hydrophilicity: 1.0 at <= -0.5, 0.5 at 0.0, 0.0 at >= +0.5
     s_grav = max(0.0, min(1.0, (0.5 - gravy) / 1.0))
-    # Solubility proxy
+    # Solubility
     s_sol = max(0.0, min(1.0, sol))
     # Unpaired Cys: 1.0 at <=4, 0.5 at 5-8, 0.0 at >8
     s_cys = 1.0 if unpaired_cys <= 4 else (0.5 if unpaired_cys <= 8 else 0.0)
@@ -577,6 +586,9 @@ def compute_composite_score(row: Dict[str, Any], max_instability: float) -> floa
         score *= 0.85
     if unpaired_cys > 8:
         score *= 0.80
+    # BIO-V2-22: Explicit -0.10 developability penalty for high-Cys / unpaired-Cys risk
+    if total_cys >= 8 or unpaired_cys >= 4:
+        score = max(0.0, score - 0.10)
     return round(score, 4)
 
 
@@ -795,14 +807,20 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--export-template",
         action="store_true",
-        help="Option 2a: Export external server CSV template and print official server URLs, then exit.",
+        help="Export external server FASTA & CSV template and print official server URLs (now also the default when no --external-scores/--local-prescreen-only is passed).",
     )
     parser.add_argument(
         "--external-scores",
         "--external-scores-csv",
+        "--ingest-screening",
         dest="external_scores",
         default=None,
-        help="Option 2b: Path to researcher-filled external scores CSV.",
+        help="Path to researcher-filled external screening CSV (VaxiJen, AllerTOP, ToxinPred, Protein-Sol).",
+    )
+    parser.add_argument(
+        "--local-prescreen-only",
+        action="store_true",
+        help="Run preliminary non-publication local allergen/toxin/Kolaskar-Tongaonkar pre-screen instead of waiting for external server scores.",
     )
     parser.add_argument(
         "--external-warning",
@@ -866,6 +884,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> int:
+    start_time = time.perf_counter()
     args = parse_args()
     run_dir = Path(args.run_dir)
     data_dir = run_dir / "data"
@@ -888,24 +907,105 @@ def main() -> int:
         tables_dir / "step2_3_junction_audit.csv",
     )
 
-    if args.export_template:
+    use_external = bool(args.external_scores)
+    local_prescreen_only = bool(args.local_prescreen_only)
+    export_only_gate = bool(args.export_template) or (not use_external and not local_prescreen_only)
+
+    if export_only_gate:
+        # ARCH-V2-01 & BIO-V2-23: Always run deterministic local ProtParam, Unpaired Cys, and junction mimicry,
+        # then export FASTA + template for external web servers and pause at AWAITING_EXTERNAL_SCREENING.
+        ext_fasta = seqs_dir / "step2_4_for_external_servers.fasta"
         tpl_path = tables_dir / "step2_4_external_template.csv"
+        metrics_path = metrics_dir / "step2_4_metrics.json"
+        export_external_server_fasta(ext_fasta, constructs)
         export_external_template(tpl_path, constructs)
-        print(f"[Step 2.4] Exported external server template -> {tpl_path}")
-        print(f"[Step 2.4] Submit constructs FASTA -> {fasta_path}")
-        print("[Step 2.4] Official External Web Servers:")
+
+        prelim_rows: List[Dict[str, Any]] = []
+        gate_warnings: List[str] = [str(w).strip() for w in (args.external_warning or []) if str(w).strip()]
+        for c in constructs:
+            pp = compute_protparam(c.sequence)
+            total_cys, unpaired_cys, cys_flag = compute_cys_profile(c.sequence, c.adjuvant_name, c.adjuvant_uniprot_id)
+            proxy_score, proxy_class = predict_recombinant_solubility(c.sequence, pp, total_cys=total_cys)
+            j_info = junction_hits_map.get(c.construct_id, {"allergen_hits": 0, "toxin_hits": 0, "human_mimicry_hits": 0, "total_hits": 0})
+            if unpaired_cys >= 3:
+                gate_warnings.append(
+                    f"{c.construct_id} ({c.adjuvant_name}): {unpaired_cys} estimated unpaired Cys (total Cys={total_cys}, flag={cys_flag})."
+                )
+            if total_cys >= 8 and float(pp["theoretical_pi"]) > 8.5:
+                gate_warnings.append(
+                    f"{c.construct_id} ({c.adjuvant_name}): High-Cys cationic construct (total_cys={total_cys}, pI={pp['theoretical_pi']}); "
+                    f"E. coli soluble expression caution — consider oxidizing strain (SHuffle/Origami), mRNA/mammalian delivery, "
+                    f"or non-anchor Cys->Ser/Ala mutagenesis."
+                )
+            prelim_rows.append(
+                {
+                    "construct_id": c.construct_id,
+                    "adjuvant_name": c.adjuvant_name,
+                    "length_aa": pp["length_aa"],
+                    "molecular_weight_kda": pp["molecular_weight_kda"],
+                    "theoretical_pi": pp["theoretical_pi"],
+                    "instability_index": pp["instability_index"],
+                    "aliphatic_index": pp["aliphatic_index"],
+                    "gravy": pp["gravy"],
+                    "half_life_mammalian": pp["half_life_mammalian"],
+                    "total_cys_count": total_cys,
+                    "estimated_unpaired_cys": unpaired_cys,
+                    "cys_aggregation_flag": cys_flag,
+                    "local_solubility_proxy": proxy_score,
+                    "local_solubility_proxy_class": proxy_class,
+                    "junction_self_match_hits": j_info["human_mimicry_hits"],
+                    "junction_total_hits": j_info["total_hits"],
+                }
+            )
+
+        gate_metrics: Dict[str, Any] = {
+            "step": "2.4_construct_evaluation",
+            "step_name": "MESV Construct Safety, Antigenicity & Physicochemical Evaluation",
+            "status": "AWAITING_EXTERNAL_SCREENING",
+            "qc_status": "AWAITING_EXTERNAL_SCREENING",
+            "input_constructs_fasta": str(fasta_path),
+            "parameters": {
+                "evaluation_mode": "External Server Export-and-Ingest (Awaiting External Screening)",
+                "max_instability": args.max_instability,
+                "max_gravy": args.max_gravy,
+                "vaxijen_threshold": args.vaxijen_threshold,
+            },
+            "counts": {
+                "total_constructs_evaluated": len(prelim_rows),
+            },
+            "local_physicochemical_summary": prelim_rows,
+            "outputs": {
+                "external_servers_fasta": str(ext_fasta),
+                "external_template_csv": str(tpl_path),
+            },
+            "warnings": gate_warnings,
+        }
+        attach_stage2_telemetry(
+            gate_metrics,
+            start_time=start_time,
+            step_id="step2_4",
+            run_dir=run_dir,
+            status="AWAITING_USER_GATE",
+            summary="Awaiting external VaxiJen/AllerTOP/ToxinPred/Protein-Sol screening",
+            input_files=[fasta_path],
+        )
+        metrics_path.write_text(json.dumps(gate_metrics, indent=2), encoding="utf-8")
+
+        print(f"[Step 2.4] Exported FASTA for external servers -> {ext_fasta}")
+        print(f"[Step 2.4] Exported external screening template -> {tpl_path}")
+        print("[Step 2.4] Official External Web Servers (Zero-Key Researcher Workflow):")
         print("  - Antigenicity (VaxiJen v2.0): https://www.ddg-pharmfac.net/vaxijen/VaxiJen/VaxiJen.html")
         print("  - Allergenicity (AllerTOP v2.0 / AlgPred 2.0): https://www.ddg-pharmfac.net/AllerTOP/ | https://webs.iiitd.edu.in/raghava/algpred2/")
         print("  - Toxicity (ToxinPred2): https://webs.iiitd.edu.in/raghava/toxinpred2/")
-        print("  - Physicochemical (ExPASy ProtParam): https://web.expasy.org/protparam/")
+        print("  - Solubility (Protein-Sol): https://protein-sol.manchester.ac.uk/")
+        print(f"[Step 2.4] Resume after filling CSV: python scripts/14_construct_evaluation.py --run-dir {run_dir} --ingest-screening {tpl_path}")
         return 0
 
     external_map: Dict[str, Dict[str, str]] = {}
-    use_external = bool(args.external_scores)
     if use_external:
         external_map = load_external_scores(Path(args.external_scores))
 
-    need_local_dbs = (not use_external) or args.fill_missing_local
+    need_local_dbs = local_prescreen_only or args.fill_missing_local
     allergen_records: List[Tuple[str, str]] = []
     allergen_kmer_idx: Dict[str, str] = {}
     toxin_kmer_idx: Dict[str, str] = {}
@@ -942,17 +1042,20 @@ def main() -> int:
         pp = compute_protparam(c.sequence)
         ext = external_map.get(c.construct_id, {})
 
+        tools_used = ext.get("tools_used", "") if use_external else ""
+
         # --- Gate 1a: Allergenicity ---
-        alg_status = _normalize_status(ext.get("allergenicity_status")) if use_external else None
+        alg_raw = ext.get("allergen_verdict") or ext.get("allergenicity_status") if use_external else None
+        alg_status = _normalize_status(alg_raw) if use_external else None
         alg_score_str = ext.get("allergenicity_score", "") if use_external else ""
-        alg_method = ext.get("allergenicity_method", "") if use_external else ""
+        alg_method = (ext.get("allergenicity_method") or tools_used) if use_external else ""
         alg_hit_acc = ""
         alg_window_id = 0.0
 
         if alg_status is None:
             if use_external and not args.fill_missing_local:
                 raise ValueError(
-                    f"Missing external allergenicity_status for {c.construct_id}. "
+                    f"Missing external allergen_verdict / allergenicity_status for {c.construct_id}. "
                     "Fill the CSV or pass --fill-missing-local."
                 )
             kmer_acc, kmer_seq = _scan_kmer_match(c.sequence, allergen_kmer_idx, args.allergen_kmer)
@@ -965,17 +1068,20 @@ def main() -> int:
                 alg_status = "PASS"
             alg_method = f"Codex/EFSA ({args.allergen_kmer}-mer + 80aa>=35% vs UniProt KW-0020)"
             alg_score_str = f"max_80aa_id={win_id}%"
+        elif not alg_method:
+            alg_method = "External Server (AllerTOP v2.0 / AlgPred 2.0)"
 
         # --- Gate 1b: Toxicity ---
-        tox_status = _normalize_status(ext.get("toxicity_status")) if use_external else None
+        tox_raw = ext.get("toxin_verdict") or ext.get("toxicity_status") if use_external else None
+        tox_status = _normalize_status(tox_raw) if use_external else None
         tox_score_str = ext.get("toxicity_score", "") if use_external else ""
-        tox_method = ext.get("toxicity_method", "") if use_external else ""
+        tox_method = (ext.get("toxicity_method") or tools_used) if use_external else ""
         tox_hit_acc = ""
 
         if tox_status is None:
             if use_external and not args.fill_missing_local:
                 raise ValueError(
-                    f"Missing external toxicity_status for {c.construct_id}. "
+                    f"Missing external toxin_verdict / toxicity_status for {c.construct_id}. "
                     "Fill the CSV or pass --fill-missing-local."
                 )
             t_acc, t_kmer = _scan_kmer_match(c.sequence, toxin_kmer_idx, args.toxin_kmer)
@@ -986,11 +1092,14 @@ def main() -> int:
                 tox_status = "PASS"
             tox_method = f"Exact {args.toxin_kmer}-mer vs UniProt KW-0800"
             tox_score_str = "0_hits" if tox_status == "PASS" else f"hit:{t_acc}"
+        elif not tox_method:
+            tox_method = "External Server (ToxinPred2)"
 
         # --- Gate 1c: Antigenicity ---
         antig_score = _safe_float(ext.get("antigenicity_score")) if use_external else None
-        antig_status = _normalize_status(ext.get("antigenicity_status")) if use_external else None
-        antig_method = ext.get("antigenicity_method", "") if use_external else ""
+        antig_raw = ext.get("antigen_verdict") or ext.get("antigenicity_status") if use_external else None
+        antig_status = _normalize_status(antig_raw) if use_external else None
+        antig_method = (ext.get("antigenicity_method") or tools_used) if use_external else ""
 
         if antig_score is None:
             if use_external and not args.fill_missing_local:
@@ -1018,8 +1127,17 @@ def main() -> int:
 
         stability_status = "STABLE" if inst_val < args.max_instability else "UNSTABLE"
         solubility_status = "HYDROPHILIC" if gravy_val < args.max_gravy else "HYDROPHOBIC"
-        sol_score, sol_class = predict_recombinant_solubility(c.sequence, pp)
         total_cys, unpaired_cys, cys_flag = compute_cys_profile(c.sequence, c.adjuvant_name, c.adjuvant_uniprot_id)
+        local_sol_proxy, local_sol_proxy_class = predict_recombinant_solubility(c.sequence, pp, total_cys=total_cys)
+        ext_protein_sol = _safe_float(ext.get("protein_sol_score")) if use_external else None
+        if ext_protein_sol is not None:
+            sol_score = round(ext_protein_sol, 4)
+            sol_class = "SOLUBLE" if sol_score >= 0.45 else "LOW_SOLUBILITY"
+            sol_method = "Protein-Sol (external)"
+        else:
+            sol_score = local_sol_proxy
+            sol_class = local_sol_proxy_class
+            sol_method = "local_solubility_proxy (heuristic)"
 
         j_info = junction_hits_map.get(c.construct_id, {"allergen_hits": 0, "toxin_hits": 0, "human_mimicry_hits": 0, "total_hits": 0})
         j_self_hits = j_info["human_mimicry_hits"]
@@ -1075,6 +1193,9 @@ def main() -> int:
             "hydrophilicity_class": solubility_status,
             "solubility_score": sol_score,
             "solubility_class": sol_class,
+            "solubility_method": sol_method,
+            "local_solubility_proxy": local_sol_proxy,
+            "local_solubility_proxy_class": local_sol_proxy_class,
             "half_life_mammalian": pp["half_life_mammalian"],
             "half_life_yeast": pp["half_life_yeast"],
             "half_life_ecoli": pp["half_life_ecoli"],
@@ -1135,13 +1256,18 @@ def main() -> int:
 
     run_status = "PASS" if gate1_passed >= 1 else "WARN"
     mode_label = (
-        "Option 2: Researcher-Assisted External Web Servers"
+        "External Server Screening (Ingested)"
         if use_external
-        else "Option 1: Automated Local Safety, Antigenicity & ProtParam Profiling"
+        else "Preliminary Local Pre-Screen (--local-prescreen-only)"
     )
     top_row = evaluated_rows[0]
 
     warnings_list: List[str] = [str(w).strip() for w in (args.external_warning or []) if str(w).strip()]
+    if local_prescreen_only and not use_external:
+        warnings_list.append(
+            "Preliminary non-publication local pre-screen: local allergen/toxin/Kolaskar-Tongaonkar heuristics "
+            "were used instead of external web servers (VaxiJen v2.0, AllerTOP v2.0, ToxinPred2, Protein-Sol)."
+        )
     if gate1_passed == 0:
         warnings_list.append("0 constructs passed Gate 1 (Safety + Antigenicity).")
     for r in evaluated_rows:
@@ -1157,6 +1283,26 @@ def main() -> int:
         elif float(r["instability_index"]) >= args.max_instability:
             warnings_list.append(
                 f"{cid} ({r['adjuvant_name']}): Instability Index={r['instability_index']} (>= {args.max_instability})."
+            )
+        # BIO-V2-22: Explicit unpaired Cys >= 3 warning & high-Cys cationic E. coli caution
+        u_cys = int(r.get("estimated_unpaired_cys", 0))
+        t_cys = int(r.get("total_cys_count", 0))
+        r_pi = float(r.get("theoretical_pi", 7.0))
+        if u_cys >= 3:
+            warnings_list.append(
+                f"{cid} ({r['adjuvant_name']}): Unpaired Cysteine risk — estimated_unpaired_cys={u_cys} "
+                f"(total_cys={t_cys}, flag={r['cys_aggregation_flag']})."
+            )
+        is_hbd3_row = (
+            "hbd-3" in str(r["adjuvant_name"]).lower()
+            or "hbd3" in str(r["adjuvant_name"]).lower()
+            or str(r.get("adjuvant_uniprot_id", "")).upper() == "P81534"
+        )
+        if (t_cys >= 8 and r_pi > 8.5) or is_hbd3_row:
+            warnings_list.append(
+                f"{cid} ({r['adjuvant_name']}): E. coli expression caution for high-Cys cationic construct "
+                f"(total_cys={t_cys}, pI={r_pi}); consider oxidizing strain (SHuffle/Origami), inclusion-body refolding, "
+                f"mRNA/mammalian delivery, or non-anchor Cys->Ser/Ala mutation guidance for unpaired epitope Cysteines."
             )
 
     step23_metrics_path = metrics_dir / "step2_3_metrics.json"
@@ -1179,6 +1325,9 @@ def main() -> int:
         r["construct_id"]: {
             "solubility_score": r["solubility_score"],
             "solubility_class": r["solubility_class"],
+            "solubility_method": r["solubility_method"],
+            "local_solubility_proxy": r["local_solubility_proxy"],
+            "local_solubility_proxy_class": r["local_solubility_proxy_class"],
         }
         for r in evaluated_rows
     }
@@ -1223,6 +1372,8 @@ def main() -> int:
             "gravy": top_row["gravy"],
             "solubility_score": top_row["solubility_score"],
             "solubility_class": top_row["solubility_class"],
+            "local_solubility_proxy": top_row["local_solubility_proxy"],
+            "local_solubility_proxy_class": top_row["local_solubility_proxy_class"],
             "total_cys_count": top_row["total_cys_count"],
             "estimated_unpaired_cys": top_row["estimated_unpaired_cys"],
             "cys_aggregation_flag": top_row["cys_aggregation_flag"],
@@ -1243,6 +1394,15 @@ def main() -> int:
         "warnings": warnings_list,
     }
 
+    attach_stage2_telemetry(
+        metrics_payload,
+        start_time=start_time,
+        fallbacks_used=(["local_prescreen_only"] if (local_prescreen_only and not use_external) else []),
+        step_id="step2_4",
+        run_dir=run_dir,
+        summary=f"Evaluated {len(evaluated_rows)} construct(s): PASS={fully_passed}, CONDITIONAL={conditional_cnt}, FAIL={failed_cnt}",
+        input_files=[fasta_path],
+    )
     metrics_path.write_text(json.dumps(metrics_payload, indent=2), encoding="utf-8")
     update_figure_captions_json(figs_dir, fig_path.name, metrics_payload)
     write_step_summary_markdown(summary_md_path, metrics_payload, evaluated_rows)

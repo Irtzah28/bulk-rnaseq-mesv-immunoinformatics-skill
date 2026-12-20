@@ -50,6 +50,12 @@ try:
 except Exception:  # pragma: no cover
     plt = None  # type: ignore[assignment]
 
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+from stage2_schema import STAGE2_FILES, attach_stage2_telemetry, write_stage2_failure_metrics
+
 
 AA_THREE_TO_ONE: Dict[str, str] = {
     "ALA": "A", "ARG": "R", "ASN": "N", "ASP": "D", "CYS": "C",
@@ -126,8 +132,30 @@ def _safe_pearson(x: np.ndarray, y: np.ndarray) -> Optional[float]:
     return round(corr, 4)
 
 
+def detect_chain_breaks(residues: Sequence[Dict[str, Any]], max_ca_dist: float = 4.2) -> Tuple[int, List[str]]:
+    """BIO-V2-31: Detect sequential residue-number gaps and CA-CA > 4.2 A chain breaks."""
+    breaks: List[str] = []
+    for i in range(1, len(residues)):
+        prev = residues[i - 1]
+        cur = residues[i]
+        if prev["chain_id"] != cur["chain_id"]:
+            continue
+        seq_gap = int(cur["resnum"]) - int(prev["resnum"])
+        ca_dist = float(np.linalg.norm(cur["coord"] - prev["coord"]))
+        if seq_gap > 1 or ca_dist > max_ca_dist:
+            reasons: List[str] = []
+            if seq_gap > 1:
+                reasons.append(f"resnum_gap={seq_gap}")
+            if ca_dist > max_ca_dist:
+                reasons.append(f"CA-CA={ca_dist:.2f}A>{max_ca_dist:.1f}A")
+            breaks.append(
+                f"Chain {cur['chain_id']} ({cur['role']}): {prev['resname']}{prev['resnum']}->{cur['resname']}{cur['resnum']} ({', '.join(reasons)})"
+            )
+    return len(breaks), breaks
+
+
 def load_step26_context(run_dir: Path) -> Dict[str, Any]:
-    """Read upstream Step 2.6 context metadata if present."""
+    """Read upstream Step 2.6 context metadata & clash/truncation warnings if present."""
     metrics_path = run_dir / "metrics" / "step2_6_metrics.json"
     ctx: Dict[str, Any] = {
         "construct_id": "MESV_Construct",
@@ -135,6 +163,11 @@ def load_step26_context(run_dir: Path) -> Dict[str, Any]:
         "receptor": "TLR4/MD-2 (4G8A)",
         "receptor_chains": {"A", "C"},
         "vaccine_chains": {"B"},
+        "step26_heavy_clashes": 0,
+        "step26_ca_clashes": 0,
+        "step26_missing_vac_aa": 0,
+        "step26_missing_vac_pct": 0.0,
+        "step26_status": "",
     }
     if not metrics_path.exists():
         return ctx
@@ -143,6 +176,7 @@ def load_step26_context(run_dir: Path) -> Dict[str, Any]:
         ctx["construct_id"] = data.get("construct_id", ctx["construct_id"])
         ctx["adjuvant_name"] = data.get("adjuvant_name", ctx["adjuvant_name"])
         ctx["receptor"] = data.get("receptor", ctx["receptor"])
+        ctx["step26_status"] = str(data.get("status") or "")
         stats = data.get("docking_stats", {})
         rec_raw = str(stats.get("receptor_chains", "")).strip()
         vac_raw = str(stats.get("vaccine_chains", "")).strip()
@@ -150,6 +184,10 @@ def load_step26_context(run_dir: Path) -> Dict[str, Any]:
             ctx["receptor_chains"] = {c.strip() for c in rec_raw.split(",") if c.strip()}
         if vac_raw:
             ctx["vaccine_chains"] = {c.strip() for c in vac_raw.split(",") if c.strip()}
+        ctx["step26_heavy_clashes"] = int(stats.get("interchain_heavy_atom_clashes", 0) or 0)
+        ctx["step26_ca_clashes"] = int(stats.get("interchain_ca_clashes", 0) or 0)
+        ctx["step26_missing_vac_aa"] = int(stats.get("missing_vaccine_aa", 0) or 0)
+        ctx["step26_missing_vac_pct"] = float(stats.get("missing_vaccine_pct", 0.0) or 0.0)
     except Exception:
         pass
     return ctx
@@ -377,17 +415,36 @@ def compute_nma_metrics(
     nma_rmsf = np.sqrt(np.maximum(scale_c * msf_raw, 0.0))
     nma_bfactor = prefactor_b * scale_c * msf_raw
 
-    bfactor_pearson_all = _safe_pearson(nma_bfactor, pdb_bfactors)
+    # BIO-V2-30: Check per-chain B-factor variance; exclude constant/zero-variance or pLDDT (Vaccine)
+    # chains from crystallographic B-factor correlation pooling and report receptor_bfactor_pearson_r as primary.
+    chain_ids_arr = np.array([r["chain_id"] for r in residues])
+    cryst_mask = np.zeros(n_res, dtype=bool)
+    excluded_bfactor_chains: List[Dict[str, Any]] = []
+    for cid in dict.fromkeys(chain_ids):
+        cmask = chain_ids_arr == cid
+        c_roles = set(roles[cmask].tolist())
+        c_b = pdb_bfactors[cmask]
+        c_std = float(np.std(c_b)) if c_b.size else 0.0
+        if "Vaccine" in c_roles:
+            excluded_bfactor_chains.append(
+                {"chain_id": cid, "reason": "plddt_or_predicted_model_chain", "bfactor_std": round(c_std, 4)}
+            )
+            continue
+        if c_std < 1e-6:
+            excluded_bfactor_chains.append(
+                {"chain_id": cid, "reason": "zero_variance_constant_bfactor", "bfactor_std": round(c_std, 6)}
+            )
+            continue
+        cryst_mask |= cmask
+
     bfactor_pearson_rec = (
-        _safe_pearson(nma_bfactor[rec_mask], pdb_bfactors[rec_mask])
-        if np.sum(rec_mask) >= 3
+        _safe_pearson(nma_bfactor[cryst_mask], pdb_bfactors[cryst_mask])
+        if np.sum(cryst_mask) >= 3
         else None
     )
-    bfactor_pearson_vac = (
-        _safe_pearson(nma_bfactor[vac_mask], pdb_bfactors[vac_mask])
-        if np.sum(vac_mask) >= 3
-        else None
-    )
+    # Do not report a misleading pooled negative overall r across mixed crystallographic + pLDDT chains
+    bfactor_pearson_primary = bfactor_pearson_rec
+    bfactor_pearson_vac = None
 
     # (c) & (d) Eigenvalues & Mode Variance
     var_pct = 100.0 * inv_evals / float(np.sum(inv_evals))
@@ -468,9 +525,10 @@ def compute_nma_metrics(
             "receptor_mean_nma_rmsf_angstrom": round(float(np.mean(nma_rmsf[rec_mask])), 3) if np.any(rec_mask) else 0.0,
             "vaccine_mean_nma_rmsf_angstrom": round(float(np.mean(nma_rmsf[vac_mask])), 3) if np.any(vac_mask) else 0.0,
             "mean_nma_bfactor": round(float(np.mean(nma_bfactor)), 2),
-            "bfactor_pearson_r": bfactor_pearson_all,
+            "bfactor_pearson_r": bfactor_pearson_primary,
             "receptor_bfactor_pearson_r": bfactor_pearson_rec,
             "vaccine_bfactor_pearson_r": bfactor_pearson_vac,
+            "excluded_bfactor_chains": excluded_bfactor_chains,
             "mean_interchain_dccm": round(mean_inter_dccm, 4),
             "mean_abs_interchain_dccm": round(mean_abs_inter_dccm, 4),
             "max_positive_interchain_dccm": round(max_pos_inter_dccm, 4),
@@ -1028,7 +1086,7 @@ print(f"Saved MD CSVs & summary figure. Intermolecular H-bonds (>10% freq): {len
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """Execute Step 2.6b ANM NMA dynamics analysis and artifact generation."""
-    t0 = time.perf_counter()
+    start_time = time.perf_counter()
     args = parse_args(argv)
     run_dir = Path(args.run_dir)
     nma_mode = args.mode
@@ -1086,6 +1144,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     residues, chain_spans = extract_ca_residues(complex_path, ctx["receptor_chains"], ctx["vaccine_chains"])
     bfactor_source = enrich_receptor_pdb_bfactors(run_dir, residues)
+    chain_breaks_count, chain_break_details = detect_chain_breaks(residues, max_ca_dist=4.2)
     coords = np.vstack([r["coord"] for r in residues])
 
     hessian, pairs, n_components = build_anm_hessian(coords, float(args.cutoff))
@@ -1093,11 +1152,38 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     imods_ingested = ingest_imods_directory(args.imods_dir)
 
     summary = nma["summary"]
+    summary["chain_breaks_count"] = chain_breaks_count
     warnings_list: List[str] = list(fold_warnings)
     if n_components > 1:
         warnings_list.append(
             f"ANM elastic network split into {n_components} connected components at cutoff {args.cutoff:.1f} A."
         )
+    # BIO-V2-31: Chain-break & excessive RMSF warnings
+    if chain_breaks_count > 0:
+        preview = "; ".join(chain_break_details[:5])
+        warnings_list.append(
+            f"CHAIN_BREAK_DETECTED: Found {chain_breaks_count} sequential residue-number gap or CA-CA > 4.2 A chain break(s) "
+            f"({preview}); repair missing loops/breaks before MD."
+        )
+    if float(summary["max_nma_rmsf_angstrom"]) > 10.0:
+        warnings_list.append(
+            f"EXCESSIVE_NMA_RMSF: max_nma_rmsf_angstrom={summary['max_nma_rmsf_angstrom']:.2f} A (> 10.0 A); "
+            "indicates weakly constrained termini/loops or chain-break artifact."
+        )
+    # BIO-V2-32: Propagate unresolved steric-clash or ligand-truncation warnings from Step 2.6
+    if nma_mode == "complex":
+        if ctx.get("step26_heavy_clashes", 0) > 0 or ctx.get("step26_ca_clashes", 0) > 0:
+            warnings_list.append(
+                f"PROPAGATED_STEP2_6_STERIC_CLASHES: Upstream Step 2.6 reported "
+                f"{ctx['step26_heavy_clashes']} heavy-atom and {ctx['step26_ca_clashes']} CA-CA steric clash(es); "
+                "run OpenMM energy minimization before interpreting dynamics or binding stability."
+            )
+        if ctx.get("step26_missing_vac_aa", 0) > 0 or ctx.get("step26_missing_vac_pct", 0.0) > 0.0:
+            warnings_list.append(
+                f"PROPAGATED_STEP2_6_LIGAND_TRUNCATION: Upstream Step 2.6 reported "
+                f"{ctx['step26_missing_vac_aa']} missing vaccine residue(s) ({ctx['step26_missing_vac_pct']}%); "
+                "verify full-length docked complex and run OpenMM energy minimization."
+            )
     if summary["mean_interchain_dccm"] < 0.0:
         warnings_list.append(
             f"Net mean receptor-vaccine DCCM is negative ({summary['mean_interchain_dccm']:+.4f}), "
@@ -1219,8 +1305,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         for i in range(nma["k_modes"])
     ]
 
-    elapsed_sec = round(time.perf_counter() - t0, 2)
-    qc_status = "PASS" if (n_components == 1 and summary["interchain_rec_lig_springs"] > 0) else "WARN"
+    elapsed_sec = round(time.perf_counter() - start_time, 3)
+    # BIO-V2-31: Downgrade qc_status to WARN if chain_breaks > 0 or max_rmsf > 10.0 A
+    has_chain_or_rmsf_issue = (chain_breaks_count > 0) or (float(summary["max_nma_rmsf_angstrom"]) > 10.0)
+    if nma_mode == "monomer":
+        qc_status = "PASS" if (n_components == 1 and not has_chain_or_rmsf_issue) else "WARN"
+    else:
+        qc_status = (
+            "PASS"
+            if (n_components == 1 and summary["interchain_rec_lig_springs"] > 0 and not has_chain_or_rmsf_issue)
+            else "WARN"
+        )
 
     outputs_dict: Dict[str, Any] = {
         "tables": [str(nma_summary_csv), str(fluct_csv)],
@@ -1257,6 +1352,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "runtime_seconds": elapsed_sec,
         },
         "nma_stats": summary,
+        "chain_break_details": chain_break_details,
         "mode_spectrum": mode_table,
         "chain_spans": [
             {"chain_id": cid, "role": role, "start_idx": s, "end_idx": e, "ca_count": e - s + 1}
@@ -1267,6 +1363,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     }
     if imods_ingested is not None:
         metrics_payload["imods_ingested"] = imods_ingested
+
+    # ENG-V2-23: Standardize runtime under top-level elapsed_seconds + execution_telemetry (keep runtime_seconds as alias)
+    attach_stage2_telemetry(
+        metrics_payload,
+        start_time=start_time,
+        step_id="step2_6b",
+        run_dir=run_dir,
+        summary=f"{nma_mode} NMA: qc={qc_status}, N={nma['n_residues']} CA, rec_r={summary['receptor_bfactor_pearson_r']}, breaks={chain_breaks_count}",
+        input_files=[complex_path],
+    )
+    metrics_payload["parameters"]["runtime_seconds"] = metrics_payload["elapsed_seconds"]
 
     metrics_dir.mkdir(parents=True, exist_ok=True)
     metrics_json_path.write_text(json.dumps(metrics_payload, indent=2), encoding="utf-8")

@@ -27,6 +27,11 @@ import pandas as pd
 import requests
 from Bio import SeqIO
 
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+from stage2_schema import attach_stage2_telemetry
+
 STANDARD_AA = set("ACDEFGHIKLMNPQRSTVWY")
 UNIPROT_ACC_RE = re.compile(
     r"\b([OPQ][0-9][A-Z0-9]{3}[0-9]|[A-NR-Z][0-9](?:[A-Z][A-Z0-9]{2}[0-9]){1,2})\b"
@@ -56,7 +61,9 @@ def fetch_uniprot_entry(accession: str, retries: int = 3) -> dict[str, Any] | No
     return None
 
 
-def parse_uniprot_topology(entry: dict[str, Any], full_seq: str, min_ecto_len: int) -> dict[str, Any]:
+def parse_uniprot_topology(
+    entry: dict[str, Any], full_seq: str, min_ecto_len: int, header_hint: str = ""
+) -> dict[str, Any]:
     seq_len = len(full_seq)
     gene_name = ""
     genes = entry.get("genes", [])
@@ -76,7 +83,16 @@ def parse_uniprot_topology(entry: dict[str, Any], full_seq: str, min_ecto_len: i
     tm_regions: list[tuple[int, int]] = []
     ecto_regions: list[tuple[int, int]] = []
     signal_regions: list[tuple[int, int]] = []
+    propeptide_regions: list[tuple[int, int]] = []
+    chain_regions: list[tuple[int, int]] = []
     uniprot_glyc_positions: list[int] = []
+    is_gpi_anchored = "gpi_surface" in header_hint.lower()
+
+    for kw in entry.get("keywords", []) or []:
+        kw_id = str(kw.get("id", "")).upper()
+        kw_name = str(kw.get("name", "")).lower()
+        if kw_id == "KW-0336" or "gpi-anchor" in kw_name or "gpi anchor" in kw_name:
+            is_gpi_anchored = True
 
     for feat in entry.get("features", []):
         ftype = feat.get("type", "")
@@ -93,8 +109,14 @@ def parse_uniprot_topology(entry: dict[str, Any], full_seq: str, min_ecto_len: i
         elif ftype == "Topological domain":
             if "extracellular" in desc.lower() or "lumenal" in desc.lower():
                 ecto_regions.append((start, end))
-        elif ftype in ("Signal", "Propeptide"):
+        elif ftype == "Signal":
             signal_regions.append((start, end))
+        elif ftype == "Propeptide":
+            propeptide_regions.append((start, end))
+        elif ftype == "Chain":
+            chain_regions.append((start, end))
+        elif ftype == "Lipidation" and ("gpi-anchor" in desc.lower() or "gpi anchor" in desc.lower()):
+            is_gpi_anchored = True
         elif ftype == "Glycosylation" and "n-linked" in desc.lower():
             uniprot_glyc_positions.append(start)
 
@@ -102,14 +124,41 @@ def parse_uniprot_topology(entry: dict[str, Any], full_seq: str, min_ecto_len: i
     for comment in entry.get("comments", []):
         if comment.get("commentType") == "SUBCELLULAR LOCATION":
             for sl in comment.get("subcellularLocations", []):
-                loc_val = sl.get("location", {}).get("value", "").lower()
+                loc_obj = sl.get("location", {}) or {}
+                loc_val = str(loc_obj.get("value", "")).lower()
+                loc_id = str(loc_obj.get("id", "")).upper()
                 if "secreted" in loc_val:
                     is_secreted_comment = True
+                if "gpi-anchor" in loc_val or "gpi anchor" in loc_val or loc_id == "SL-9902":
+                    is_gpi_anchored = True
+                top_obj = sl.get("topology", {}) or {}
+                top_val = str(top_obj.get("value", "")).lower()
+                top_id = str(top_obj.get("id", "")).upper()
+                if "gpi-anchor" in top_val or "gpi anchor" in top_val or top_id == "SL-9902":
+                    is_gpi_anchored = True
 
     tm_count = len(tm_regions)
     extracted_segments: list[tuple[int, int, str]] = []
+    excluded_regions_list = tm_regions + signal_regions + propeptide_regions
 
-    if tm_count == 1:
+    if is_gpi_anchored and tm_count == 0:
+        topo_class = "GPI_Surface_Ectodomain"
+        if chain_regions:
+            cs, ce = max(chain_regions, key=lambda r: r[1] - r[0])
+            mature_start, mature_end = cs, ce
+        else:
+            mature_start = max((e for _, e in signal_regions), default=0) + 1
+            c_term_propeps = [s for s, e in propeptide_regions if s > mature_start and e >= seq_len - 5]
+            mature_end = (min(c_term_propeps) - 1) if c_term_propeps else seq_len
+            # Also handle N-terminal propeptide if present
+            n_term_propeps = [e for s, e in propeptide_regions if s <= mature_start + 5 and e < mature_end]
+            if n_term_propeps:
+                mature_start = max(mature_start, max(n_term_propeps) + 1)
+        if mature_start <= mature_end <= seq_len:
+            sub = full_seq[mature_start - 1 : mature_end]
+            if len(sub) >= min_ecto_len:
+                extracted_segments.append((mature_start, mature_end, sub))
+    elif tm_count == 1:
         topo_class = "Single-pass membrane"
         for s, e in ecto_regions:
             sub = full_seq[s - 1 : e]
@@ -123,7 +172,7 @@ def parse_uniprot_topology(entry: dict[str, Any], full_seq: str, min_ecto_len: i
                 extracted_segments.append((s, e, sub))
     elif is_secreted_comment or (len(signal_regions) > 0 and tm_count == 0):
         topo_class = "Secreted / SASP"
-        mature_start = max((e for _, e in signal_regions), default=0) + 1
+        mature_start = max((e for _, e in signal_regions + propeptide_regions), default=0) + 1
         if mature_start <= seq_len:
             sub = full_seq[mature_start - 1 :]
             if len(sub) >= min_ecto_len:
@@ -137,7 +186,7 @@ def parse_uniprot_topology(entry: dict[str, Any], full_seq: str, min_ecto_len: i
     )
 
     excluded_positions: set[int] = set()
-    for s, e in tm_regions + signal_regions:
+    for s, e in excluded_regions_list:
         excluded_positions.update(range(s, e + 1))
     ecto_positions: set[int] = set()
     for s, e, _ in extracted_segments:
@@ -148,6 +197,7 @@ def parse_uniprot_topology(entry: dict[str, Any], full_seq: str, min_ecto_len: i
         "gene": gene_name,
         "ensembl_gene_id": ensembl_gene_id,
         "topology_class": topo_class,
+        "topology_type": topo_class,
         "tm_count": tm_count,
         "segments": extracted_segments,
         "uniprot_glyc_positions": uniprot_glyc_positions,
@@ -229,6 +279,7 @@ def plot_ectodomain_overview(df: pd.DataFrame, out_path: Path) -> bool:
 
 
 def main():
+    start_time = time.perf_counter()
     parser = argparse.ArgumentParser(
         description="Step 2.1a: Sequence QC, UniProt Topology & Extracellular Ectodomain Extraction."
     )
@@ -248,6 +299,7 @@ def main():
         d.mkdir(parents=True, exist_ok=True)
 
     warnings_list: list[str] = []
+    info_notes: list[str] = []
     input_records: list[dict[str, Any]] = []
     selected_fasta_str = ""
 
@@ -328,6 +380,7 @@ def main():
             "full_len": len(raw_seq),
             "qc_pass": qc_pass,
             "topology_class": "Unknown",
+            "topology_type": "Unknown",
             "tm_count": 0,
             "segment_index": 0,
             "segment_count": 0,
@@ -356,12 +409,13 @@ def main():
         uniprot_glyc_positions: list[int] = []
         excluded_positions: set[int] = set()
         if entry:
-            topo = parse_uniprot_topology(entry, raw_seq, args.min_ectodomain_len)
+            topo = parse_uniprot_topology(entry, raw_seq, args.min_ectodomain_len, header_hint=header)
             parent_gene = topo["gene"] or fallback_gene or uid or "CUSTOM"
             base_row["gene"] = topo["gene"]
             base_row["parent_gene"] = parent_gene
             base_row["ensembl_gene_id"] = topo["ensembl_gene_id"]
             base_row["topology_class"] = topo["topology_class"]
+            base_row["topology_type"] = topo["topology_type"]
             base_row["tm_count"] = topo["tm_count"]
             segments = list(topo["segments"])
             uniprot_glyc_positions = list(topo.get("uniprot_glyc_positions", []))
@@ -384,7 +438,7 @@ def main():
         segments.sort(key=lambda x: x[0])
         seg_total = len(segments)
         if seg_total > 1:
-            warnings_list.append(
+            info_notes.append(
                 f"{parent_gene} ({base_row['uniprot_id']}): {seg_total} independent extracellular segments exported without concatenation."
             )
 
@@ -521,9 +575,18 @@ def main():
             "figures": fig_list,
         },
         "warnings": sorted(set(warnings_list)),
+        "info_notes": sorted(set(info_notes)),
     }
 
     metrics_path = metrics_dir / "step2_1a_metrics.json"
+    attach_stage2_telemetry(
+        metrics,
+        start_time,
+        fallbacks_used=[],
+        step_id="step2_1a",
+        run_dir=run_dir,
+        summary=f"{n_passed} ectodomain segment(s) from {passed_parents} parent(s)",
+    )
     with open(metrics_path, "w", encoding="utf-8") as f:
         json.dump(metrics, f, indent=2)
 

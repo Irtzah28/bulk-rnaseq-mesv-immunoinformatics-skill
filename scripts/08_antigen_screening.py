@@ -39,6 +39,11 @@ import requests
 from Bio import SeqIO
 from Bio.Align import PairwiseAligner
 
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+from stage2_schema import attach_stage2_telemetry
+
 # Official Kolaskar & Tongaonkar (1990) FEBS Letters 276:172-174 (IEDB Scale)
 KT_PROPENSITY: dict[str, float] = {
     "A": 1.064, "C": 1.412, "D": 0.866, "E": 0.851, "F": 1.091,
@@ -261,8 +266,14 @@ def run_fao_who_allergen_screen(
     return results
 
 
-def export_external_template(passed_df: pd.DataFrame, template_path: Path, fasta_path: Path) -> None:
-    """Export a clean CSV template for Option 2 (VaxiJen v2.0 / AllerTOP v2.0 / ToxinPred)."""
+def export_external_template(
+    passed_df: pd.DataFrame,
+    template_path: Path,
+    fasta_path: Path,
+    fasta_entries: list[tuple[str, str]] | None = None,
+    ready_fasta_path: Path | None = None,
+) -> Path:
+    """Export a clean CSV return sheet + ready-to-paste FASTA for external screening servers."""
     seg_col = (
         passed_df["segment_id"].fillna("").astype(str).str.strip()
         if "segment_id" in passed_df.columns
@@ -274,31 +285,46 @@ def export_external_template(passed_df: pd.DataFrame, template_path: Path, fasta
         else passed_df["gene"].fillna("").astype(str).str.strip()
     )
     tmpl = pd.DataFrame({
+        "candidate_id": seg_col,
         "segment_id": seg_col,
         "parent_gene": pg_col,
         "uniprot_id": passed_df["uniprot_id"].astype(str).str.strip(),
         "gene": passed_df["gene"].fillna("").astype(str).str.strip(),
         "ectodomain_len": passed_df["ectodomain_len"].astype(int),
-        "vaxijen_score": "",
-        "allertop_verdict": "",
-        "toxicity_verdict": "",
+        "antigenicity_score": "",
+        "antigen_verdict": "",
+        "allergen_verdict": "",
+        "toxin_verdict": "",
+        "tools_used": "",
     })
     tmpl.to_csv(template_path, index=False)
 
-    print("\n[Step 2.1c — Option 2: External Web Server Template Ready]")
-    print(f"  1. Upload this FASTA:   {fasta_path}")
+    out_fa = ready_fasta_path or fasta_path
+    if ready_fasta_path is not None and fasta_entries:
+        with open(ready_fasta_path, "w", encoding="utf-8") as f:
+            for cid, seq in fasta_entries:
+                f.write(f">{cid}\n")
+                for i in range(0, len(seq), 80):
+                    f.write(seq[i : i + 80] + "\n")
+
+    print("\n[Step 2.1c — External Gold-Standard Server Return Sheet Ready]")
+    print(f"  1. Upload this FASTA:   {out_fa}")
     print("  2. Official Cited Servers:")
     for name, url in EXTERNAL_SERVERS.items():
         print(f"     - {name}: {url}")
     print(f"  3. Fill results into:   {template_path}")
-    print("     - vaxijen_score:    numeric (e.g., 0.5421; threshold >= 0.4 or 0.5)")
-    print("     - allertop_verdict: 'Non-Allergen' or 'Allergen'")
-    print("     - toxicity_verdict: optional ('Non-Toxin' or 'Toxin'; leave blank if skipped)")
+    print("     - candidate_id:       pre-filled segment_id key")
+    print("     - antigenicity_score: numeric (e.g., 0.5421; threshold >= 0.4)")
+    print("     - antigen_verdict:    'Antigen' or 'Non-Antigen'")
+    print("     - allergen_verdict:   'Non-Allergen' or 'Allergen'")
+    print("     - toxin_verdict:      'Non-Toxin' or 'Toxin'")
+    print("     - tools_used:         e.g. 'ANTIGENpro;AlgPred2;ToxinPred2'")
     print(
         f"  4. Re-run Step 2.1c:\n"
         f"     python scripts/08_antigen_screening.py --run-dir {template_path.parent.parent} "
-        f"--external-scores {template_path}\n"
+        f"--ingest-screening {template_path}\n"
     )
+    return out_fa
 
 
 def plot_screening_overview(
@@ -376,19 +402,26 @@ def plot_screening_overview(
 
 
 def main():
+    start_time = time.perf_counter()
     parser = argparse.ArgumentParser(
-        description="Step 2.1c: Parent Ectodomain Antigenicity & Allergenicity Screening (2-Option Hybrid Engine)."
+        description="Step 2.1c: Parent Ectodomain Antigenicity & Allergenicity Screening (External Export-and-Ingest Engine)."
     )
     parser.add_argument("--run-dir", required=True, help="Root run directory (5-folder standard)")
     parser.add_argument("--safety-csv", default=None, help="Input CSV from Step 2.1b (auto-detected if omitted)")
     parser.add_argument("--safe-fasta", default=None, help="Input FASTA from Step 2.1b (auto-detected if omitted)")
-    parser.add_argument("--export-template", action="store_true", help="Option 2: Export external web-server CSV template and exit")
+    parser.add_argument("--export-template", action="store_true", help="Export external web-server CSV return sheet + FASTA and exit")
     parser.add_argument(
         "--external-scores",
         "--external-scores-csv",
+        "--ingest-screening",
         dest="external_scores",
         default=None,
-        help="Option 2: Path to filled external scores CSV (VaxiGen/VaxiJen/AlgPred2/AllerTOP/ToxinPred)",
+        help="Path to filled external screening CSV (candidate_id, antigenicity_score, antigen_verdict, allergen_verdict, toxin_verdict, tools_used)",
+    )
+    parser.add_argument(
+        "--local-prescreen-only",
+        action="store_true",
+        help="Run preliminary non-publication local KT/8-mer heuristic pre-screen (demoted from default).",
     )
     parser.add_argument(
         "--fill-missing-local",
@@ -427,9 +460,55 @@ def main():
     if passed_df.empty:
         sys.exit("ERROR: 0 safe ectodomains passed Step 2.1b.")
 
-    if args.export_template:
+    if args.export_template or (not args.external_scores and not args.local_prescreen_only):
+        # Default ARCH-V2-01 mode: Export ready-to-paste FASTA + simple CSV return sheet
         tmpl_path = tables_dir / "step2_1c_external_template.csv"
-        export_external_template(passed_df, tmpl_path, safe_fasta)
+        ready_fa_path = tables_dir / "step2_1c_for_external_servers.fasta"
+        pre_entries: list[tuple[str, str]] = []
+        pre_fasta_map: dict[str, str] = {}
+        for rec in SeqIO.parse(str(safe_fasta), "fasta"):
+            parts = [p.strip() for p in rec.description.split("|")]
+            if parts and parts[0]:
+                pre_fasta_map[parts[0]] = str(rec.seq)
+            if len(parts) >= 2 and parts[1]:
+                pre_fasta_map.setdefault(parts[1], str(rec.seq))
+        for _, r in passed_df.iterrows():
+            sid = str(r.get("segment_id") or r.get("uniprot_id") or "").strip()
+            uid = str(r.get("uniprot_id") or "").strip()
+            seq = pre_fasta_map.get(sid) or pre_fasta_map.get(uid) or ""
+            if sid and seq:
+                pre_entries.append((sid, seq))
+        export_external_template(passed_df, tmpl_path, safe_fasta, fasta_entries=pre_entries, ready_fasta_path=ready_fa_path)
+        await_metrics = {
+            "step": "2.1c_antigen_screening",
+            "qc_status": "AWAITING_EXTERNAL_SCREENING",
+            "screening_mode": "external_export_awaiting_ingest",
+            "counts": {
+                "input_safe_ectodomains": len(passed_df),
+                "screened_antigens_passed": 0,
+                "failed_candidates": 0,
+            },
+            "outputs": {
+                "external_template_csv": str(tmpl_path),
+                "external_servers_fasta": str(ready_fa_path),
+                "tables": [str(tmpl_path)],
+                "figures": [],
+            },
+            "warnings": [
+                "AWAITING_EXTERNAL_SCREENING: Exported FASTA + return sheet for external gold-standard servers. "
+                "Re-run with --ingest-screening <csv> (or use --local-prescreen-only for preliminary screening)."
+            ],
+        }
+        attach_stage2_telemetry(
+            await_metrics,
+            start_time,
+            fallbacks_used=[],
+            step_id="step2_1c",
+            run_dir=run_dir,
+            summary=f"Awaiting external screening ({len(passed_df)} candidates)",
+            status="AWAITING_USER_GATE",
+        )
+        (metrics_dir / "step2_1c_metrics.json").write_text(json.dumps(await_metrics, indent=2), encoding="utf-8")
         return
 
     # Resolve FASTA keyed by segment_id first (<GENE>_EC1, <GENE>_EC2, ...) with uniprot_id fallback
@@ -476,6 +555,8 @@ def main():
     has_glyc_shield = "glyc_shield_flag" in passed_df.columns
     ext_csv_path_str: str | None = None
     ext_verification_summary: dict[str, Any] | None = None
+    tools_used_set: set[str] = set()
+    fallbacks_used: list[str] = []
 
     def _run_local_safety_dbs():
         algpred_res_local = run_algpred2_batch(fasta_entries, args.algpred_threshold)
@@ -514,16 +595,16 @@ def main():
         ext_csv_path_str = str(ext_path)
         ext_df = pd.read_csv(ext_path)
         ext_lookup_seg: dict[str, dict[str, Any]] = {}
-        if "segment_id" in ext_df.columns:
-            ext_df["segment_id_key"] = ext_df["segment_id"].fillna("").astype(str).str.strip().str.upper()
-            ext_lookup_seg = (
-                ext_df[ext_df["segment_id_key"] != ""]
-                .drop_duplicates(subset=["segment_id_key"])
-                .set_index("segment_id_key")
-                .to_dict(orient="index")
-            )
-        ext_df["uniprot_id"] = ext_df["uniprot_id"].astype(str).str.strip().str.upper()
-        ext_lookup = ext_df.drop_duplicates(subset=["uniprot_id"]).set_index("uniprot_id").to_dict(orient="index")
+        for key_col in ("candidate_id", "segment_id"):
+            if key_col in ext_df.columns:
+                ext_df["_seg_k"] = ext_df[key_col].fillna("").astype(str).str.strip().str.upper()
+                for k_val, grp in ext_df[ext_df["_seg_k"] != ""].drop_duplicates(subset=["_seg_k"]).set_index("_seg_k").to_dict(orient="index").items():
+                    ext_lookup_seg.setdefault(k_val, grp)
+        if "uniprot_id" in ext_df.columns:
+            ext_df["uniprot_id"] = ext_df["uniprot_id"].astype(str).str.strip().str.upper()
+            ext_lookup = ext_df.drop_duplicates(subset=["uniprot_id"]).set_index("uniprot_id").to_dict(orient="index")
+        else:
+            ext_lookup = {}
 
         mode_name = "external_web_servers"
         used_ant_methods: set[str] = set()
@@ -560,6 +641,10 @@ def main():
             ant_from_ext = False
 
             if ext:
+                raw_tools = _pick_ext(ext, ("tools_used",))
+                if raw_tools:
+                    for t_tok in [t.strip() for t in raw_tools.replace(",", ";").split(";") if t.strip()]:
+                        tools_used_set.add(t_tok)
                 raw_v = _pick_ext(ext, ("antigenicity_score", "vaxijen_score", "vaxigen_score"))
                 raw_av = _pick_ext(ext, ("antigenicity_verdict", "antigen_verdict", "vaxijen_verdict", "vaxigen_verdict"))
                 raw_am = _pick_ext(ext, ("antigenicity_method",))
@@ -653,6 +738,10 @@ def main():
                 "gene": gene,
                 "ensembl_gene_id": str(r.get("ensembl_gene_id", "")),
                 "ectodomain_len": int(r.get("ectodomain_len", len(seq))),
+                "safety_tier": str(r.get("safety_tier", "")) if pd.notna(r.get("safety_tier")) else "",
+                "max_vital_ntpm": float(r["max_vital_ntpm"]) if pd.notna(r.get("max_vital_ntpm")) else np.nan,
+                "tier2_max_ntpm": float(r["tier2_max_ntpm"]) if pd.notna(r.get("tier2_max_ntpm")) else np.nan,
+                "priority_score": float(r["priority_score"]) if pd.notna(r.get("priority_score")) else np.nan,
                 "screening_mode": mode_name,
                 "antigenicity_score": v_score,
                 "antigen_verdict": ant_verdict,
@@ -684,16 +773,22 @@ def main():
         toxicity_engine = " + ".join(sorted(used_tox_methods)) if used_tox_methods else "External Toxicity Server"
         ext_verification_summary = {
             "external_scores_csv": ext_csv_path_str,
-            "rows_in_external_csv": len(ext_lookup),
+            "rows_in_external_csv": len(ext_lookup_seg) or len(ext_lookup),
             "external_antigenicity_applied": ext_ant_count,
             "external_allergenicity_applied": ext_alg_count,
             "external_toxicity_applied": ext_tox_count,
             "fill_missing_local": bool(args.fill_missing_local),
+            "tools_used": sorted(tools_used_set),
         }
 
     else:
-        # ── OPTION 1: 100% Automated Local Peer-Reviewed Pipeline ──
-        mode_name = "automated_local"
+        # ── Explicit --local-prescreen-only (demoted preliminary heuristic) ──
+        mode_name = "local_prescreen_only"
+        warnings_list.append(
+            "Preliminary non-publication local pre-screen (--local-prescreen-only): "
+            "confirm final candidates with external gold-standard servers via --ingest-screening."
+        )
+        fallbacks_used.append("local_prescreen_only")
         antigen_engine = "Kolaskar & Tongaonkar (1990) FEBS Lett 276:172-174 (IEDB Scale)"
         active_score_col = "antigenicity_score"
         active_cutoff = args.kt_threshold
@@ -746,6 +841,10 @@ def main():
                 "gene": gene,
                 "ensembl_gene_id": str(r.get("ensembl_gene_id", "")),
                 "ectodomain_len": int(r.get("ectodomain_len", len(seq))),
+                "safety_tier": str(r.get("safety_tier", "")) if pd.notna(r.get("safety_tier")) else "",
+                "max_vital_ntpm": float(r["max_vital_ntpm"]) if pd.notna(r.get("max_vital_ntpm")) else np.nan,
+                "tier2_max_ntpm": float(r["tier2_max_ntpm"]) if pd.notna(r.get("tier2_max_ntpm")) else np.nan,
+                "priority_score": float(r["priority_score"]) if pd.notna(r.get("priority_score")) else np.nan,
                 "screening_mode": mode_name,
                 "antigenicity_score": kt_mean,
                 "antigen_verdict": ant_verdict,
@@ -774,10 +873,13 @@ def main():
                 new_hdr = f"{hdr_base}|kt1990={kt_mean}|allergen={all_verdict}|toxin={tox_verdict}"
                 passed_fasta_entries.append((new_hdr, orig_seq))
 
-    # Export CSV & Screened Antigens FASTA
-    out_df = pd.DataFrame(rows).sort_values(
-        ["status", "antigenicity_score"], ascending=[False, False]
-    )
+    # Export CSV & Screened Antigens FASTA (sort by status, Stage 1 priority_score, ectodomain_len; never by KT mean)
+    out_df = pd.DataFrame(rows)
+    if not out_df.empty:
+        out_df["_neg_prio"] = -pd.to_numeric(out_df["priority_score"], errors="coerce").fillna(-1e9)
+        out_df = out_df.sort_values(
+            ["status", "_neg_prio", "ectodomain_len"], ascending=[False, True, False]
+        ).drop(columns=["_neg_prio"])
     csv_path = tables_dir / "step2_1c_antigen_screening.csv"
     out_df.to_csv(csv_path, index=False)
 
@@ -855,8 +957,19 @@ def main():
     }
     if ext_verification_summary is not None:
         metrics["external_server_verification"] = ext_verification_summary
+        metrics["tools_used"] = sorted(tools_used_set)
+    else:
+        metrics["tools_used"] = ["Kolaskar-Tongaonkar (local pre-screen)", allergen_engine, toxicity_engine]
 
     metrics_path = metrics_dir / "step2_1c_metrics.json"
+    attach_stage2_telemetry(
+        metrics,
+        start_time,
+        fallbacks_used=fallbacks_used,
+        step_id="step2_1c",
+        run_dir=run_dir,
+        summary=f"{n_passed}/{len(out_df)} antigens passed ({mode_name})",
+    )
     metrics_path.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
 
     print(f"[Step 2.1c] COMPLETE ({qc_status} | {mode_name}): {n_passed}/{len(out_df)} ectodomains passed antigenicity & allergenicity screening.")

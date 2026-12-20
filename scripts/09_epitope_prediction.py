@@ -49,6 +49,11 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+from stage2_schema import attach_stage2_telemetry
+
 try:
     import matplotlib
 
@@ -259,8 +264,10 @@ def parse_fasta(fasta_path: Path) -> List[FastaRecord]:
     return records
 
 
-def build_single_fasta_payload(rec: FastaRecord) -> str:
-    lines: List[str] = [f">seq_1 {rec.seq_id}"]
+def build_single_fasta_payload(rec: FastaRecord, alias_id: str = "S001") -> str:
+    """Use short alphanumeric FASTA header alias to avoid IEDB/BepiPred-3.0 header parsing issues."""
+    safe_alias = re.sub(r"[^A-Za-z0-9_]", "", str(alias_id or "S001")) or "S001"
+    lines: List[str] = [f">{safe_alias}"]
     for pos in range(0, len(rec.sequence), 80):
         lines.append(rec.sequence[pos : pos + 80])
     return "\n".join(lines) + "\n"
@@ -294,12 +301,12 @@ def parse_length_range(spec: str) -> Tuple[int, int]:
 
 
 def _cache_key(prefix: str, rec: FastaRecord, params_sig: Dict[str, Any]) -> str:
+    """Key checkpoint cache strictly by sequence + predictor/allele/length/threshold parameters (no header text)."""
     digest_src = json.dumps(
         {"seq": rec.sequence, "params": params_sig}, sort_keys=True
     ).encode("utf-8")
-    digest = hashlib.sha256(digest_src).hexdigest()[:16]
-    safe_id = re.sub(r"[^A-Za-z0-9._-]+", "_", rec.seq_id)[:60]
-    return f"{prefix}_{safe_id}_{digest}.json"
+    digest = hashlib.sha256(digest_src).hexdigest()[:20]
+    return f"{prefix}_{digest}.json"
 
 
 def _load_cached_hits(cache_file: Path) -> Optional[List[RawPredictionHit]]:
@@ -718,7 +725,7 @@ def _predict_single_mhc_i(
         f"[Step 2.2a] MHC-I [{idx}/{total}] submitting {parent.seq_id} ({len(parent.sequence)} aa)...",
         flush=True,
     )
-    fasta_str = build_single_fasta_payload(parent)
+    fasta_str = build_single_fasta_payload(parent, alias_id=f"S{idx:03d}")
     payload = _build_mhci_payload(fasta_str, alleles, lo_len, hi_len, predictor)
     resp = run_iedb_pipeline_and_poll(payload, max_wait_seconds=max_wait_seconds, timeout=timeout)
     tables = _extract_tables_from_iedb_response(resp)
@@ -842,7 +849,7 @@ def _predict_single_mhc_ii(
         f"[Step 2.2a] MHC-II [{idx}/{total}] submitting {parent.seq_id} ({len(parent.sequence)} aa, shift={peptide_shift})...",
         flush=True,
     )
-    fasta_str = build_single_fasta_payload(parent)
+    fasta_str = build_single_fasta_payload(parent, alias_id=f"S{idx:03d}")
     payload = _build_mhcii_payload(fasta_str, alleles, lo_len, hi_len, peptide_shift, predictor)
     resp = run_iedb_pipeline_and_poll(payload, max_wait_seconds=max_wait_seconds, timeout=timeout)
     tables = _extract_tables_from_iedb_response(resp)
@@ -959,25 +966,42 @@ def _extract_bcell_sliding_peptides(
     if cur_island:
         islands.append(cur_island)
 
+    # BIO-V2-14: Never hard-discard contiguous above-threshold islands > 20 aa;
+    # extract peak-centered non-overlapping 16-20 aa windows ranked by mean BepiPred-3.0 score.
+    target_min_w = max(min_len, 16) if max_len >= 16 else min_len
+    target_max_w = min(max_len, 20) if min_len <= 20 else max_len
     candidate_windows: List[Tuple[float, int, int, str, float]] = []
     for island in islands:
         n_res = len(island)
         if n_res < min_len:
             continue
-        upper_w = min(max_len, n_res)
-        for w_len in range(min_len, upper_w + 1):
-            for offset in range(0, n_res - w_len + 1):
-                sub = island[offset : offset + w_len]
-                mean_sc = sum(x[2] for x in sub) / float(w_len)
-                if mean_sc < api_threshold:
-                    continue
-                pep = "".join(x[1] for x in sub)
-                start_pos = sub[0][0]
-                end_pos = sub[-1][0]
-                norm_priority = mean_sc * math.log(float(w_len))
-                candidate_windows.append((norm_priority, start_pos, end_pos, pep, mean_sc))
+        if n_res <= target_max_w:
+            lo_w = min_len
+            hi_w = min(max_len, n_res)
+            for w_len in range(lo_w, hi_w + 1):
+                for offset in range(0, n_res - w_len + 1):
+                    sub = island[offset : offset + w_len]
+                    mean_sc = sum(x[2] for x in sub) / float(w_len)
+                    if mean_sc < api_threshold:
+                        continue
+                    pep = "".join(x[1] for x in sub)
+                    start_pos = sub[0][0]
+                    end_pos = sub[-1][0]
+                    norm_priority = mean_sc * (1.0 + 0.02 * w_len)
+                    candidate_windows.append((norm_priority, start_pos, end_pos, pep, mean_sc))
+        else:
+            for w_len in range(target_min_w, target_max_w + 1):
+                for offset in range(0, n_res - w_len + 1):
+                    sub = island[offset : offset + w_len]
+                    mean_sc = sum(x[2] for x in sub) / float(w_len)
+                    if mean_sc < api_threshold:
+                        continue
+                    pep = "".join(x[1] for x in sub)
+                    start_pos = sub[0][0]
+                    end_pos = sub[-1][0]
+                    candidate_windows.append((mean_sc, start_pos, end_pos, pep, mean_sc))
 
-    candidate_windows.sort(key=lambda x: (-x[0], -x[4], -(x[2] - x[1])))
+    candidate_windows.sort(key=lambda x: (-x[4], -x[0], -(x[2] - x[1])))
     selected: List[RawPredictionHit] = []
     occupied_ranges: List[Tuple[int, int]] = []
 
@@ -1051,7 +1075,7 @@ def _predict_single_bcell(
         f"[Step 2.2a] B-Cell [{idx}/{total}] submitting {parent.seq_id} ({len(parent.sequence)} aa)...",
         flush=True,
     )
-    fasta_str = build_single_fasta_payload(parent)
+    fasta_str = build_single_fasta_payload(parent, alias_id=f"S{idx:03d}")
     payload = _build_bcell_payload(fasta_str, window_size=window_size)
     resp = run_iedb_pipeline_and_poll(payload, max_wait_seconds=max_wait_seconds, timeout=timeout)
     tables = _extract_tables_from_iedb_response(resp)
@@ -1768,6 +1792,14 @@ def run_refresh_metadata_only(
     fig_caption = _build_step2_2a_figure_caption(metrics_payload)
     metrics_payload["outputs"]["figure_captions"] = {fig_path.name: fig_caption}
 
+    attach_stage2_telemetry(
+        metrics_payload,
+        start_time,
+        fallbacks_used=[],
+        step_id="step2_2a",
+        run_dir=run_dir,
+        summary=f"{len(aggregated_epitopes)} unique epitopes (I={unique_counts['MHC-I']}, II={unique_counts['MHC-II']}, B={unique_counts['Linear-B-cell']})",
+    )
     metrics_path.write_text(json.dumps(metrics_payload, indent=2), encoding="utf-8")
     update_figure_captions_json(figs_dir, fig_path.name, fig_caption)
     write_step_summary_markdown(summary_md_path, metrics_payload, per_protein_rows)
@@ -1902,6 +1934,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> int:
+    start_time = time.perf_counter()
     args = parse_args()
     out_base = Path(args.output_dir)
 
@@ -2142,6 +2175,14 @@ def main() -> int:
     fig_caption = _build_step2_2a_figure_caption(metrics_payload)
     metrics_payload["outputs"]["figure_captions"] = {fig_path.name: fig_caption}
 
+    attach_stage2_telemetry(
+        metrics_payload,
+        start_time,
+        fallbacks_used=[],
+        step_id="step2_2a",
+        run_dir=run_dir,
+        summary=f"{len(aggregated_epitopes)} unique epitopes (I={unique_counts['MHC-I']}, II={unique_counts['MHC-II']}, B={unique_counts['Linear-B-cell']})",
+    )
     metrics_path.write_text(json.dumps(metrics_payload, indent=2), encoding="utf-8")
     update_figure_captions_json(figs_dir, fig_path.name, fig_caption)
     write_step_summary_markdown(summary_md_path, metrics_payload, per_protein_rows)

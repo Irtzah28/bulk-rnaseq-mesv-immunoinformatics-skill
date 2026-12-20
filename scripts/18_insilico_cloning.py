@@ -31,11 +31,21 @@ import json
 import math
 import re
 import sys
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from Bio import SeqIO
 from Bio.Seq import Seq
+from Bio.SeqFeature import FeatureLocation, SeqFeature
+from Bio.SeqRecord import SeqRecord
 import numpy as np
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+from stage2_schema import STAGE2_FILES, attach_stage2_telemetry
 
 try:
     import matplotlib
@@ -400,40 +410,50 @@ def write_genbank_file(
     full_dna: str,
     features: Sequence[Dict[str, Any]],
 ) -> None:
-    """Writes a strictly valid, SnapGene-compatible circular GenBank (.gb) file."""
+    """ENG-V2-25: Write a strictly valid circular GenBank (.gb) file via Biopython SeqIO."""
     today = datetime.date.today().strftime("%d-%b-%Y").upper()
-    clean_locus = re.sub(r"[^A-Za-z0-9_]", "_", locus_name)[:16]
-    header = [
-        f"LOCUS       {clean_locus:<16} {len(full_dna):>7} bp    DNA     circular SYN {today}",
-        f"DEFINITION  {definition}.",
-        "ACCESSION   .",
-        "VERSION     .",
-        "KEYWORDS    MESV; in-silico cloning; recombinant plasmid.",
-        "SOURCE      synthetic DNA construct",
-        "  ORGANISM  synthetic construct",
-        "FEATURES             Location/Qualifiers",
-    ]
+    clean_locus = re.sub(r"[^A-Za-z0-9_]", "_", locus_name)[:16] or "MESV_PLASMID"
 
-    feat_lines: List[str] = []
+    seq_features: List[SeqFeature] = []
+    seq_len = len(full_dna)
     for f in sorted(features, key=lambda x: int(x["start"])):
         ftype = str(f.get("type", "misc_feature"))[:15]
-        s, e = int(f["start"]), int(f["end"])
-        loc = f"complement({s}..{e})" if int(f.get("strand", 1)) < 0 else f"{s}..{e}"
-        feat_lines.append(f"     {ftype:<15} {loc}")
-        feat_lines.append(f'                     /label="{f["name"]}"')
+        s_1 = max(1, int(f["start"]))
+        e_1 = min(seq_len, int(f["end"]))
+        if e_1 < s_1:
+            continue
+        strand = -1 if int(f.get("strand", 1)) < 0 else 1
+        qualifiers: Dict[str, List[str]] = {"label": [str(f["name"])]}
         if f.get("note"):
-            feat_lines.append(f'                     /note="{f["note"]}"')
+            qualifiers["note"] = [str(f["note"])]
+        seq_features.append(
+            SeqFeature(
+                FeatureLocation(s_1 - 1, e_1, strand=strand),
+                type=ftype,
+                qualifiers=qualifiers,
+            )
+        )
 
-    origin_lines = ["ORIGIN"]
-    dna_low = full_dna.lower()
-    for i in range(0, len(dna_low), 60):
-        chunk = dna_low[i : i + 60]
-        grouped = " ".join(chunk[j : j + 10] for j in range(0, len(chunk), 10))
-        origin_lines.append(f"{i + 1:>9} {grouped}")
-    origin_lines.append("//")
+    record = SeqRecord(
+        Seq(full_dna.upper()),
+        id=clean_locus,
+        name=clean_locus,
+        description=definition.rstrip("."),
+        annotations={
+            "molecule_type": "DNA",
+            "topology": "circular",
+            "data_file_division": "SYN",
+            "date": today,
+            "keywords": ["MESV", "in-silico cloning", "recombinant plasmid"],
+            "source": "synthetic DNA construct",
+            "organism": "synthetic construct",
+        },
+        features=seq_features,
+    )
 
     gb_path.parent.mkdir(parents=True, exist_ok=True)
-    gb_path.write_text("\n".join(header + feat_lines + origin_lines) + "\n", encoding="utf-8")
+    with gb_path.open("w", encoding="utf-8", newline="\n") as fh:
+        SeqIO.write(record, fh, "genbank")
 
 
 def generate_plasmid_map_figure(
@@ -730,6 +750,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> int:
+    start_time = time.perf_counter()
     args = parse_args()
     run_dir = Path(args.run_dir)
     cloning_dir = run_dir / "cloning"
@@ -1077,6 +1098,13 @@ def main() -> int:
             "summary_markdown": str(summary_md_path),
         },
     }
+    attach_stage2_telemetry(
+        metrics_payload,
+        start_time=start_time,
+        step_id="step2_8",
+        run_dir=run_dir,
+        summary=f"{plasmid_name}: {total_bp} bp, insert={len(cds_dna)} bp ({enz_5p}/{enz_3p}), in_frame={in_frame_ok}",
+    )
     metrics_path.write_text(json.dumps(metrics_payload, indent=2), encoding="utf-8")
 
     # Update captions.json

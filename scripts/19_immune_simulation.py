@@ -23,6 +23,7 @@ import re
 import shutil
 import sys
 import tarfile
+import time
 import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -34,6 +35,12 @@ import numpy as np
 import pandas as pd
 from Bio import SeqIO
 from PIL import Image
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+from stage2_schema import STAGE2_FILES, attach_stage2_telemetry
 
 
 CIMMSIM_URL = "https://cimmsim.iac.rm.cnr.it/"
@@ -205,6 +212,7 @@ def run_phase1_prepare(
     random_seed: int,
     ag_inject: int,
     adjuvant_qty: int,
+    start_time: Optional[float] = None,
 ) -> int:
     """Phase 1: Export mature FASTA and C-ImmSim submission guide, then pause."""
     imm_dir = run_dir / "immune_sim"
@@ -271,6 +279,30 @@ python scripts/19_immune_simulation.py --run-dir {run_dir} --sim-volume {sim_vol
         "ingest_command": f"python scripts/19_immune_simulation.py --run-dir {run_dir} --sim-volume {sim_volume} --ingest-results <PATH_TO_CIMMSIM_RESULTS>",
     }
     bundle_path.write_text(json.dumps(bundle_payload, indent=2), encoding="utf-8")
+
+    # Record AWAITING_USER_GATE in run_state.json
+    if start_time is not None:
+        gate_meta: Dict[str, Any] = {
+            "step": "2.9_immune_simulation",
+            "status": "AWAITING_CIMMSIM_RESULTS",
+            "qc_status": "AWAITING_CIMMSIM_RESULTS",
+            "construct_id": cid,
+            "adjuvant_name": adj_name,
+            "warnings": [],
+            "outputs": {
+                "vaccine_fasta": str(fasta_path),
+                "submission_guide_md": str(guide_path),
+                "submission_bundle_json": str(bundle_path),
+            },
+        }
+        attach_stage2_telemetry(
+            gate_meta,
+            start_time=start_time,
+            step_id="step2_9",
+            run_dir=run_dir,
+            status="AWAITING_USER_GATE",
+            summary=f"Phase 1 ready for {cid}; awaiting C-ImmSim results",
+        )
 
     print(f"[Step 2.9 - Phase 1] C-ImmSim inputs ready for {cid} ({adj_name}, {len(seq)} aa):")
     print(f"  - FASTA:  {fasta_path}")
@@ -416,6 +448,7 @@ PDF_DIGITIZE_CONFIG: Dict[int, Tuple[bool, str, str, str, List[Tuple[str, Tuple[
     4: (False, "cells/µL", "", "upper right", [
         ("TH0", CIMMSIM_SLATE, "L"), ("TH1", CIMMSIM_BLUE, "L"),
         ("TH2", CIMMSIM_GREEN, "L"), ("TH17", CIMMSIM_RED, "L"),
+        ("TReg", CIMMSIM_ORANGE, "L"),
     ]),
     5: (False, "cells/µL", "", "upper right", [
         ("TotTC", CIMMSIM_SLATE, "L"), ("TCMem", CIMMSIM_BLUE, "L"),
@@ -439,7 +472,7 @@ PDF_DIGITIZE_CONFIG: Dict[int, Tuple[bool, str, str, str, List[Tuple[str, Tuple[
     10: (False, "count/µL", "", "upper right", [
         ("IFN-g", CIMMSIM_RED, "L"), ("IL-4", CIMMSIM_BLUE, "L"),
         ("IL-12", CIMMSIM_GREEN, "L"), ("TGF-b", CIMMSIM_GRAY, "L"),
-        ("IL-2", CIMMSIM_ORANGE, "L"),
+        ("IL-2", CIMMSIM_ORANGE, "L"), ("IL-10", (155, 89, 182), "L"),
     ]),
 }
 
@@ -586,10 +619,11 @@ def _find_legend_box(im: np.ndarray, left_x: int, top_y: int, right_x: int, bot_
 def digitize_cimmsim_chart_png(
     png_path: Path,
     chart_num: int,
+    simulated_days: float = 350.0,
 ) -> Dict[str, Dict[str, Any]]:
     """
     Deterministically digitizes time-course curves from an extracted C-ImmSim chart PNG.
-    Returns {series_name: {"days": np.ndarray, "values": np.ndarray, "peak": float, "day350": float, "rgb": tuple, "axis": str}}.
+    Returns {series_name: {"days": np.ndarray, "values": np.ndarray, "peak": float, "end_of_run": float, "day350": Optional[float], "rgb": tuple, "axis": str}}.
     """
     has_right, _yl, _yr, _loc, series_specs = PDF_DIGITIZE_CONFIG[chart_num]
     im = np.array(Image.open(png_path).convert("RGB"))
@@ -650,7 +684,7 @@ def digitize_cimmsim_chart_png(
 
     legend_mask = _find_legend_box(im, left_x, top_y, right_x, bot_y)
     xs_grid = np.arange(int(round(x_day0)), int(round(x_day350)) + 1)
-    days = 350.0 * (xs_grid - x_day0) / max(1.0, (x_day350 - x_day0))
+    days = float(simulated_days) * (xs_grid - x_day0) / max(1.0, (x_day350 - x_day0))
     im_f = im.astype(float)
 
     out: Dict[str, Dict[str, Any]] = {}
@@ -690,11 +724,13 @@ def digitize_cimmsim_chart_png(
             interp_y = np.interp(np.arange(len(xs_grid)), valid, y_vals[valid])
             vals = np.maximum(0.0, sl * interp_y + ic)
 
+        end_val = round(float(np.median(vals[-5:])), 1)
         out[name] = {
             "days": days,
             "values": vals,
             "peak": round(float(np.max(vals)), 1),
-            "day350": round(float(np.median(vals[-5:])), 1),
+            "end_of_run": end_val,
+            "day350": end_val if simulated_days >= 340.0 else None,
             "rgb": rgb,
             "axis": side,
         }
@@ -702,21 +738,27 @@ def digitize_cimmsim_chart_png(
     # Reconstruct occluded Total curves when hidden directly behind subset curves
     if "TotTC" in out and out["TotTC"]["peak"] == 0.0 and "TCNotMem" in out and "TCMem" in out:
         tot = out["TCNotMem"]["values"] + out["TCMem"]["values"]
+        end_v = round(float(np.median(tot[-5:])), 1)
         out["TotTC"]["values"] = tot
         out["TotTC"]["peak"] = round(float(np.max(tot)), 1)
-        out["TotTC"]["day350"] = round(float(np.median(tot[-5:])), 1)
+        out["TotTC"]["end_of_run"] = end_v
+        out["TotTC"]["day350"] = end_v if simulated_days >= 340.0 else None
     if "totEP" in out and out["totEP"]["peak"] == 0.0 and "EPact" in out and "EPinfect" in out:
         tot = out["EPact"]["values"] + out["EPinfect"]["values"]
+        end_v = round(float(np.median(tot[-5:])), 1)
         out["totEP"]["values"] = tot
         out["totEP"]["peak"] = round(float(np.max(tot)), 1)
-        out["totEP"]["day350"] = round(float(np.median(tot[-5:])), 1)
+        out["totEP"]["end_of_run"] = end_v
+        out["totEP"]["day350"] = end_v if simulated_days >= 340.0 else None
     if "TotB" in out and "BMem" in out and "BNotMem" in out:
         tot_sum = out["BMem"]["values"] + out["BNotMem"]["values"]
-        if out["TotB"]["day350"] < out["BNotMem"]["day350"]:
+        if out["TotB"]["end_of_run"] < out["BNotMem"]["end_of_run"]:
             comb = np.maximum(out["TotB"]["values"], tot_sum)
+            end_v = round(float(np.median(comb[-5:])), 1)
             out["TotB"]["values"] = comb
             out["TotB"]["peak"] = round(float(np.max(comb)), 1)
-            out["TotB"]["day350"] = round(float(np.median(comb[-5:])), 1)
+            out["TotB"]["end_of_run"] = end_v
+            out["TotB"]["day350"] = end_v if simulated_days >= 340.0 else None
     return out
 
 
@@ -749,9 +791,15 @@ def parse_cimmsim_pdf_report(
         try:
             import fitz as pymupdf  # type: ignore
         except ImportError as exc:
+            extra_hint = ""
+            try:
+                import pdfplumber  # noqa: F401
+                extra_hint = " (pdfplumber is installed for text extraction, but PyMuPDF is required for embedded raster plot extraction.)"
+            except ImportError:
+                pass
             raise RuntimeError(
-                "PyMuPDF ('pymupdf') is required to parse C-ImmSim PDF reports. "
-                "Install it with: pip install pymupdf"
+                "PyMuPDF ('pymupdf') is required to parse C-ImmSim PDF reports and extract embedded charts"
+                f"{extra_hint} Install it with: pip install pymupdf"
             ) from exc
 
     out_plots_dir.mkdir(parents=True, exist_ok=True)
@@ -828,6 +876,8 @@ def parse_cimmsim_pdf_report(
 
     extracted_plots: Dict[int, Tuple[str, Path]] = {}
     digitized_charts: Dict[int, Dict[str, Dict[str, Any]]] = {}
+    parsed_sim_steps = int(meta.get("sim_steps", 1050))
+    parsed_sim_days = round(parsed_sim_steps / 3.0, 1)
     for (num, slug, title), xref in zip(PDF_CHART_SPECS, ordered_xrefs[:10]):
         out_png = out_plots_dir / f"plot_{num:02d}_{slug}.png"
         base_img = doc.extract_image(xref)
@@ -839,7 +889,7 @@ def parse_cimmsim_pdf_report(
                 pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
             pix.save(str(out_png))
         extracted_plots[num] = (title, out_png)
-        digitized_charts[num] = digitize_cimmsim_chart_png(out_png, num)
+        digitized_charts[num] = digitize_cimmsim_chart_png(out_png, num, simulated_days=parsed_sim_days)
 
     allele_counts, b_epitope_count = parse_cimmsim_pdf_allele_hits(doc)
     if allele_counts:
@@ -854,8 +904,11 @@ def compute_immune_metrics_summary(
     digitized_charts: Dict[int, Dict[str, Dict[str, Any]]],
     allele_binder_counts: Dict[str, int],
     b_cell_epitope_count: int,
+    actual_sim_steps: int = 1050,
 ) -> Dict[str, Any]:
-    """Builds the structured Peak & Day-350 immune_metrics dictionary from digitized PDF curves."""
+    """ENG-V2-26 & BIO-V2-36: Build Peak & end_of_run immune_metrics (day350 populated only when simulated_days >= 340)."""
+    simulated_days = round(float(actual_sim_steps) / 3.0, 1)
+    has_day350 = simulated_days >= 340.0
     targets: List[Tuple[int, str, str]] = [
         (1, "Ag", "Ag"),
         (1, "IgM", "IgM"),
@@ -864,20 +917,36 @@ def compute_immune_metrics_summary(
         (2, "BMem", "BMem"),
         (4, "TH1", "TH1"),
         (4, "TH2", "TH2"),
+        (4, "TReg", "TReg"),
         (3, "THMem", "THMem"),
         (5, "TotTC", "TotTC"),
         (5, "TCMem", "TCMem"),
         (10, "IFN-g", "IFN-g"),
         (10, "IL-2", "IL-2"),
         (10, "IL-12", "IL-12"),
+        (10, "IL-10", "IL-10"),
+        (10, "TGF-b", "TGF-b"),
         (9, "EPinfect", "EPinfect"),
     ]
-    metrics: Dict[str, Any] = {}
+    metrics: Dict[str, Any] = {
+        "actual_sim_steps": int(actual_sim_steps),
+        "simulated_days": simulated_days,
+    }
+    if not has_day350:
+        metrics["horizon_caveat"] = (
+            f"Simulation ran for {actual_sim_steps} steps (~{simulated_days} days, < 340 days); "
+            "day350 values are set to None. Use end_of_run values instead."
+        )
     for chart_num, src_key, out_key in targets:
-        s = digitized_charts.get(chart_num, {}).get(src_key, {})
+        s = digitized_charts.get(chart_num, {}).get(src_key)
+        if s is None and out_key in {"TReg", "IL-10", "TGF-b"}:
+            continue
+        s = s or {}
+        end_val = float(s.get("end_of_run", s.get("day350", 0.0)) or 0.0)
         metrics[out_key] = {
             "peak": float(s.get("peak", 0.0)),
-            "day350": float(s.get("day350", 0.0)),
+            "end_of_run": end_val,
+            "day350": end_val if has_day350 else None,
         }
 
     th1_peak = metrics["TH1"]["peak"]
@@ -1065,8 +1134,15 @@ def run_phase2_ingest(
     random_seed: int,
     ag_inject: int,
     adjuvant_qty: int,
+    allow_short_horizon: bool = False,
+    start_time: Optional[float] = None,
 ) -> int:
     """Phase 2: Ingest authentic C-ImmSim results with zero fabrication."""
+    if start_time is None:
+        start_time = time.perf_counter()
+    requested_sim_steps = int(sim_steps)
+    actual_sim_steps = int(sim_steps)
+    horizon_mismatch = False
     imm_dir = run_dir / "immune_sim"
     tables_dir = run_dir / "tables"
     figs_dir = run_dir / "figures"
@@ -1098,7 +1174,8 @@ def run_phase2_ingest(
         pdf_meta, extracted_plots, digitized_charts = parse_cimmsim_pdf_report(pdfs[0], imm_dir / "extracted_plots")
         job_id = pdf_meta.get("job_id")
         if "sim_steps" in pdf_meta:
-            sim_steps = int(pdf_meta["sim_steps"])
+            actual_sim_steps = int(pdf_meta["sim_steps"])
+            sim_steps = actual_sim_steps
         if "sim_volume" in pdf_meta:
             sim_volume = int(pdf_meta["sim_volume"])
         if "random_seed" in pdf_meta:
@@ -1111,9 +1188,22 @@ def run_phase2_ingest(
             for k, v in pdf_meta["host_hla"].items():
                 hla[k] = v
 
+        # BIO-V2-35: Check actual_sim_steps vs requested --sim-steps (>10% shortfall -> SIM_HORIZON_MISMATCH)
+        if actual_sim_steps < requested_sim_steps * 0.90:
+            horizon_mismatch = True
+            warnings.append(
+                f"SIM_HORIZON_MISMATCH: PDF reports actual_sim_steps={actual_sim_steps} (~{round(actual_sim_steps / 3.0, 1)} days), "
+                f"which is >10% shorter than requested --sim-steps={requested_sim_steps} (~{round(requested_sim_steps / 3.0, 1)} days)."
+            )
+
         allele_binder_counts: Dict[str, int] = pdf_meta.get("allele_binder_counts", {})
         b_ep_count = int(pdf_meta.get("b_cell_epitope_count", 0))
-        immune_metrics = compute_immune_metrics_summary(digitized_charts, allele_binder_counts, b_ep_count)
+        immune_metrics = compute_immune_metrics_summary(
+            digitized_charts,
+            allele_binder_counts,
+            b_ep_count,
+            actual_sim_steps=actual_sim_steps,
+        )
         for allele, hit_cnt in sorted(allele_binder_counts.items()):
             if hit_cnt > 100:
                 warnings.append(
@@ -1182,6 +1272,18 @@ def run_phase2_ingest(
 
     all_ingested_panels = ingested_panels + innate_panels
     summary_csv = tables_dir / "step2_9_immune_summary.csv"
+    simulated_days = round(float(actual_sim_steps) / 3.0, 1)
+    # BIO-V2-36: Explicit HLA panel mismatch metadata comparing C-ImmSim 6 fixed alleles vs Step 2.2d 27-allele panel
+    fixed_allele_count = sum(len(v) for v in hla.values())
+    hla_panel_mismatch = (
+        f"C-ImmSim simulates a fixed host diploid HLA genotype ({fixed_allele_count} alleles: "
+        f"HLA-A={'/'.join(hla['HLA-A'])}, HLA-B={'/'.join(hla['HLA-B'])}, HLA-DR={'/'.join(hla['HLA-DR'])}), "
+        f"whereas Step 2.2d population coverage evaluates the 27-allele global reference panel. "
+        f"Results reflect single-host HLA presentation rather than global population-averaged immunity."
+    )
+
+    qc_status = "WARN" if (horizon_mismatch and not allow_short_horizon) else "PASS"
+
     summary_row: Dict[str, Any] = {
         "construct_id": cid,
         "adjuvant_name": adj_name,
@@ -1189,7 +1291,10 @@ def run_phase2_ingest(
         "ingestion_mode": ingestion_mode,
         "panels_ingested": len(all_ingested_panels),
         "dose_steps": dose_steps,
-        "sim_steps": sim_steps,
+        "requested_sim_steps": requested_sim_steps,
+        "actual_sim_steps": actual_sim_steps,
+        "sim_steps": actual_sim_steps,
+        "simulated_days": simulated_days,
         "sim_volume_uL": sim_volume,
         "random_seed": random_seed,
         "ag_inject": ag_inject,
@@ -1199,18 +1304,19 @@ def run_phase2_ingest(
         "hla_dr": "/".join(hla["HLA-DR"]),
         "cytokine_units": immune_metrics.get("cytokine_units", "count/µL"),
     }
-    for mkey in ("Ag", "IgM", "IgG1", "IgG2", "BMem", "TH1", "TH2", "THMem", "TotTC", "TCMem", "IFN-g", "IL-2", "IL-12", "EPinfect"):
+    for mkey in ("Ag", "IgM", "IgG1", "IgG2", "BMem", "TH1", "TH2", "TReg", "THMem", "TotTC", "TCMem", "IFN-g", "IL-2", "IL-12", "IL-10", "TGF-b", "EPinfect"):
         mval = immune_metrics.get(mkey, {})
         slug_k = mkey.lower().replace("-", "")
         summary_row[f"{slug_k}_peak"] = mval.get("peak", "")
-        summary_row[f"{slug_k}_day350"] = mval.get("day350", "")
+        summary_row[f"{slug_k}_end_of_run"] = mval.get("end_of_run", "")
+        summary_row[f"{slug_k}_day350"] = "" if mval.get("day350") is None else mval.get("day350", "")
     summary_row["th1_th2_ratio"] = immune_metrics.get("th1_th2_ratio", "")
     summary_row["prime_to_boost_ig_fold"] = immune_metrics.get("prime_to_boost_ig_fold", "")
     summary_row["b_cell_epitope_count"] = immune_metrics.get("b_cell_epitope_count", "")
     summary_row["allele_binder_counts"] = "; ".join(
         f"{k}={v}" for k, v in immune_metrics.get("allele_binder_counts", {}).items()
     )
-    summary_row["status"] = "PASS"
+    summary_row["status"] = qc_status
     pd.DataFrame([summary_row]).to_csv(summary_csv, index=False)
 
     captions_path = figs_dir / "captions.json"
@@ -1256,7 +1362,11 @@ def run_phase2_ingest(
 
     params_dict: Dict[str, Any] = {
         "dose_steps": dose_steps,
-        "sim_steps": sim_steps,
+        "requested_sim_steps": requested_sim_steps,
+        "actual_sim_steps": actual_sim_steps,
+        "sim_steps": actual_sim_steps,
+        "simulated_days": simulated_days,
+        "allow_short_horizon": bool(allow_short_horizon),
         "sim_volume_uL": sim_volume,
         "random_seed": random_seed,
         "ag_inject": ag_inject,
@@ -1270,17 +1380,27 @@ def run_phase2_ingest(
         "step": "2.9_immune_simulation",
         "step_name": "C-ImmSim Immune Simulation",
         "status": "PASS",
-        "qc_status": "PASS",
+        "qc_status": qc_status,
         "construct_id": cid,
         "adjuvant_name": adj_name,
         "ingestion_mode": ingestion_mode,
         "ingested_panels": all_ingested_panels,
+        "actual_sim_steps": actual_sim_steps,
+        "simulated_days": simulated_days,
+        "hla_panel_mismatch": hla_panel_mismatch,
         "central_tolerance_caveat": CIMMSIM_CENTRAL_TOLERANCE_CAVEAT,
         "parameters": params_dict,
         "immune_metrics": immune_metrics,
         "warnings": warnings,
         "outputs": outputs,
     }
+    attach_stage2_telemetry(
+        metrics,
+        start_time=start_time,
+        step_id="step2_9",
+        run_dir=run_dir,
+        summary=f"{cid}: qc={qc_status}, steps={actual_sim_steps} (~{simulated_days}d), panels={len(all_ingested_panels)}",
+    )
     metrics_path = metrics_dir / "step2_9_metrics.json"
     metrics_path.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
 
@@ -1300,8 +1420,9 @@ def run_phase2_ingest(
     }
     for mkey in ("Ag", "IgM", "IgG1", "IgG2", "BMem", "TH1", "TH2", "THMem", "TotTC", "TCMem", "IFN-g", "IL-2", "IL-12", "EPinfect"):
         mv = immune_metrics.get(mkey, {})
+        d350_str = f"{mv['day350']:,.1f}" if mv.get("day350") is not None else "N/A (<340d)"
         metric_rows_md.append(
-            f"| **{mkey}** | {mv.get('peak', 0.0):,.1f} | {mv.get('day350', 0.0):,.1f} | `{unit_map[mkey]}` |"
+            f"| **{mkey}** | {mv.get('peak', 0.0):,.1f} | {mv.get('end_of_run', 0.0):,.1f} ({d350_str}) | `{unit_map[mkey]}` |"
         )
     allele_str = ", ".join(f"`{k}`: {v}" for k, v in immune_metrics.get("allele_binder_counts", {}).items()) or "N/A"
     innate_out_line = f"\n- Innate immunity figure (`G–J`): `{innate_png}` (editable vector: `{innate_svg}`)" if has_innate_fig else ""
@@ -1347,6 +1468,7 @@ def run_phase2_ingest(
 
 
 def main() -> int:
+    start_time = time.perf_counter()
     parser = argparse.ArgumentParser(description="Step 2.9: C-ImmSim Immune Simulation (2-Phase Interactive Workflow).")
     parser.add_argument("--run-dir", required=True, help="Active run directory (e.g. results/GSE52778_run).")
     parser.add_argument("--construct-id", default=None, help="Optional construct ID override.")
@@ -1354,6 +1476,7 @@ def main() -> int:
     parser.add_argument("--ingest-results", "--cimmsim-results", dest="cimmsim_results", default=None, help="Phase 2: Path to authentic C-ImmSim results (.zip, .tar.gz, folder, or .pdf).")
     parser.add_argument("--dose-steps", default="1,84,168", help="Injection steps (default: 1,84,168).")
     parser.add_argument("--sim-steps", type=int, default=1050, help="Total simulation steps (default: 1050).")
+    parser.add_argument("--allow-short-horizon", action="store_true", help="Allow shorter actual_sim_steps (<90%% of --sim-steps) without downgrading qc_status to WARN.")
     parser.add_argument("--sim-volume", type=int, default=50, help="Simulation volume in uL (default: 50).")
     parser.add_argument("--random-seed", type=int, default=12345, help="Random seed (default: 12345).")
     parser.add_argument("--ag-inject", type=int, default=1000, help="Antigen units to inject (default: 1000).")
@@ -1368,10 +1491,13 @@ def main() -> int:
         return run_phase2_ingest(
             run_dir, cid, adj_name, Path(args.cimmsim_results), hla,
             args.dose_steps, args.sim_steps, args.sim_volume, args.random_seed, args.ag_inject, args.adjuvant_qty,
+            allow_short_horizon=bool(args.allow_short_horizon),
+            start_time=start_time,
         )
     return run_phase1_prepare(
         run_dir, cid, adj_name, seq, hla,
         args.dose_steps, args.sim_steps, args.sim_volume, args.random_seed, args.ag_inject, args.adjuvant_qty,
+        start_time=start_time,
     )
 
 

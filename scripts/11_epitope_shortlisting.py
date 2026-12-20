@@ -41,6 +41,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from stage1_utils import build_execution_telemetry, utc_now_iso, write_json_atomic
+from stage2_schema import attach_stage2_telemetry
 
 try:
     import matplotlib
@@ -210,8 +211,9 @@ def estimate_population_coverage(
     alleles_ii: Set[str],
 ) -> Dict[str, Any]:
     """
-    Deterministic global population coverage estimate using built-in IEDB/AFND reference allele
-    frequencies and the diploid Hardy-Weinberg locus model (Bui et al., 2006).
+    Locus-separated diploid Hardy-Weinberg selection proxy (Bui et al., 2006):
+      1 - prod_locus((1 - p_locus)^2)
+    No arbitrary 100% clamping; verified authoritatively in Step 2.2d via IEDB AFND.
     """
     def _class_cov(alleles: Set[str], freq_map: Dict[str, float]) -> float:
         if not alleles:
@@ -220,14 +222,12 @@ def estimate_population_coverage(
         for al in alleles:
             f = freq_map.get(al)
             if f is None:
-                # Try matching normalized prefix
                 f = next((v for k, v in freq_map.items() if k.upper() == al.upper()), 0.025)
             by_locus[_allele_locus(al)] += f
         p_uncovered = 1.0
         for p_sum in by_locus.values():
-            p_capped = min(0.995, max(0.0, p_sum))
-            p_locus_cov = 1.0 - ((1.0 - p_capped) ** 2)
-            p_uncovered *= (1.0 - p_locus_cov)
+            p_locus = min(1.0, max(0.0, p_sum))
+            p_uncovered *= (1.0 - p_locus) ** 2
         return round((1.0 - p_uncovered) * 100.0, 2)
 
     c1_pct = _class_cov(alleles_i, AFND_MHC_I_ALLELE_FREQS)
@@ -241,7 +241,7 @@ def estimate_population_coverage(
         "covered_class_ii_alleles_count": len(alleles_ii),
         "covered_class_i_alleles": sorted(alleles_i),
         "covered_class_ii_alleles": sorted(alleles_ii),
-        "method": "Greedy AFND/IEDB 27-allele diploid Hardy-Weinberg estimate (Bui et al. 2006)",
+        "method": "Greedy selection proxy (verified in Step 2.2d via IEDB AFND)",
     }
 
 
@@ -513,10 +513,12 @@ def shortlist_automated_adaptive(
     allow_overlap: bool,
     parent_roles: Optional[Dict[str, str]] = None,
     min_bcell_per_membrane_target: int = 1,
+    exclude_nglyc_bcell: bool = True,
 ) -> Tuple[List[SelectedEpitopeEntry], Dict[str, int], Dict[str, str]]:
     """
     Adaptive Antigen-Balanced Shortlisting with:
     - Greedy HLA allele-diversity optimization (using IEDB/AFND reference allele frequencies) for CTL/HTL
+    - N-glycosylation shielding penalty (-0.20) & optional B-cell exclusion with fallback
     - Membrane target B-cell guarantee (min_bcell_per_membrane_target >= 1 when passing B-cell candidates exist)
     - Within-class non-overlapping enforcement
     """
@@ -526,6 +528,9 @@ def shortlist_automated_adaptive(
     roles_map = parent_roles or {}
     unmet_balance_notes: Dict[str, str] = {}
 
+    def _eff_score(c: PassedEpitopeCandidate) -> float:
+        return c.final_priority_score - (0.20 if c.overlaps_nglyc_motif else 0.0)
+
     for etype in classes:
         budget = max(0, targets.get(etype, 0))
         if budget == 0:
@@ -533,9 +538,17 @@ def shortlist_automated_adaptive(
             continue
 
         pool = [c for c in passed_items if c.epitope_type == etype]
+        if etype == "Linear-B-cell" and exclude_nglyc_bcell and pool:
+            clean_pool = [c for c in pool if not c.overlaps_nglyc_motif]
+            if clean_pool:
+                pool = clean_pool
+            else:
+                unmet_balance_notes["bcell_nglyc_fallback"] = (
+                    "WARNING: Zero N-glycosylation-free Linear B-cell epitopes available; fell back to N-glyc overlapping candidates with -0.20 penalty."
+                )
         pool.sort(
             key=lambda c: (
-                -c.final_priority_score,
+                -_eff_score(c),
                 -c.antigenicity_score,
                 -c.bound_alleles_count,
                 c.epitope,
@@ -633,9 +646,9 @@ def shortlist_automated_adaptive(
                     new_als = cand_als - covered_alleles
                     marg_gain = sum(freq_map.get(al, 0.02) for al in new_als)
                     norm_gain = min(1.0, marg_gain / 0.35) if marg_gain > 0 else 0.0
-                    obj = (0.75 * cand.final_priority_score) + (0.25 * norm_gain)
+                    obj = (0.75 * _eff_score(cand)) + (0.25 * norm_gain)
                 else:
-                    obj = cand.final_priority_score
+                    obj = _eff_score(cand)
                 if obj > best_obj:
                     best_obj = obj
                     best_cand = cand
@@ -1245,6 +1258,19 @@ def parse_args() -> argparse.Namespace:
         help="Minimum Linear B-cell epitopes guaranteed per membrane_cytotoxic target when passing candidates exist (default: 1).",
     )
     parser.add_argument(
+        "--exclude-nglyc-bcell",
+        dest="exclude_nglyc_bcell",
+        action="store_true",
+        default=True,
+        help="Exclude N-glycosylation-overlapping Linear B-cell epitopes by default (falls back with warning if zero clean remain).",
+    )
+    parser.add_argument(
+        "--no-exclude-nglyc-bcell",
+        dest="exclude_nglyc_bcell",
+        action="store_false",
+        help="Allow N-glycosylation-overlapping Linear B-cell epitopes (still penalized by -0.20).",
+    )
+    parser.add_argument(
         "--vaccine-context",
         choices=["cancer_taa", "senolytic", "host_surfaceome"],
         default=None,
@@ -1298,6 +1324,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> int:
+    start_time = time.perf_counter()
     started_at_utc = utc_now_iso()
     t0 = time.monotonic()
 
@@ -1373,6 +1400,7 @@ def main() -> int:
             allow_overlap=args.allow_overlap,
             parent_roles=parent_roles,
             min_bcell_per_membrane_target=args.min_bcell_per_membrane_target,
+            exclude_nglyc_bcell=args.exclude_nglyc_bcell,
         )
         mode_label = "Option 1: Automated Greedy HLA-Diverse & Membrane-Balanced Shortlisting"
 
@@ -1520,13 +1548,14 @@ def main() -> int:
     }
     if ext_verification_summary is not None:
         metrics_payload["external_server_verification"] = ext_verification_summary
-    metrics_payload["execution_telemetry"] = build_execution_telemetry(
-        started_at_utc=started_at_utc,
-        ended_at_utc=utc_now_iso(),
-        elapsed_seconds=time.monotonic() - t0,
-        cli_args=vars(args),
-        warnings=warnings_list,
+    attach_stage2_telemetry(
+        metrics_payload,
+        start_time,
         fallbacks_used=[],
+        step_id="step2_2c",
+        run_dir=run_dir,
+        summary=f"{len(selected_entries)} selected (CTL={sel_ctl}, HTL={sel_htl}, B={sel_bc})",
+        cli_args=vars(args),
         input_files=[passed_csv],
     )
 

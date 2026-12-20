@@ -47,6 +47,12 @@ except Exception:  # pragma: no cover
     plt = None
     patches = None
 
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+from stage2_schema import STAGE2_FILES, attach_stage2_telemetry, write_stage2_failure_metrics
+
 
 UNIPROT_ENTRY_URL = "https://rest.uniprot.org/uniprotkb/{accession}.json"
 VALID_AA_RE = re.compile(r"^[ACDEFGHIKLMNPQRSTVWY]+$")
@@ -457,10 +463,15 @@ def _merge_two_sequences(a: str, b: str) -> Optional[str]:
 
 def build_merged_consensus_blocks(
     epitopes_by_block: Dict[str, List[EpitopeRecord]],
-) -> Tuple[Dict[str, List[EpitopeRecord]], List[Dict[str, Any]]]:
+    ctl_linker: str = "AAY",
+    htl_linker: str = "GPGPG",
+    return_audit: bool = False,
+) -> Any:
     """
     Merge overlapping epitopes strictly within the same (parent_gene, segment_id) into
     single 15-25 aa non-redundant substrings with full provenance.
+    Also records BIO-V2-20 `merged_epitope_audit` whenever an overlapping CTL epitope
+    is merged into an HTL block.
     """
     all_eps = [ep for blk in ("CTL", "HTL", "BCELL") for ep in epitopes_by_block.get(blk, [])]
     by_seg: Dict[Tuple[str, str], List[EpitopeRecord]] = {}
@@ -469,6 +480,7 @@ def build_merged_consensus_blocks(
 
     merged_blocks: Dict[str, List[EpitopeRecord]] = {"CTL": [], "HTL": [], "BCELL": []}
     provenance_rows: List[Dict[str, Any]] = []
+    merged_epitope_audit: List[Dict[str, Any]] = []
 
     for (_, _), group in by_seg.items():
         group.sort(key=lambda e: (e.native_start if e.native_start is not None else 999999, -len(e.epitope), e.selection_order))
@@ -512,6 +524,30 @@ def build_merged_consensus_blocks(
                 target_blk = "CTL"
                 rep_type = "MHC-I"
 
+            # BIO-V2-20: Audit overlapping CTL epitopes merged into an HTL block
+            if target_blk == "HTL" and "MHC-I" in classes and "MHC-II" in classes:
+                ctl_members = [m.epitope for m in cl if m.epitope_type == "MHC-I"]
+                htl_members = [m.epitope for m in cl if m.epitope_type == "MHC-II"]
+                primary_htl = htl_members[0] if htl_members else consensus_seq
+                for ctl_seq in dict.fromkeys(ctl_members):
+                    offset = consensus_seq.find(ctl_seq)
+                    merged_epitope_audit.append(
+                        {
+                            "ctl_seq": ctl_seq,
+                            "htl_seq": primary_htl,
+                            "consensus_seq": consensus_seq,
+                            "parent_gene": cl[0].gene_symbol,
+                            "offset": offset,
+                            "flanking_linkers": f"{htl_linker} (HTL block; replaces CTL {ctl_linker} linker)",
+                            "proteasomal_cleavage_tradeoff": (
+                                f"Merged CTL epitope '{ctl_seq}' into HTL consensus block flanked by {htl_linker} "
+                                f"instead of proteasomal-cleavage-optimized {ctl_linker}; reduces construct length "
+                                f"and eliminates duplicate sequence repeats, with the trade-off of relying on "
+                                f"endogenous internal/cross-presentation proteasomal trimming rather than {ctl_linker} C-terminal cleavage."
+                            ),
+                        }
+                    )
+
             rec = EpitopeRecord(
                 selection_order=min(m.selection_order for m in cl),
                 epitope_type=rep_type,
@@ -543,6 +579,8 @@ def build_merged_consensus_blocks(
 
     for key in merged_blocks:
         merged_blocks[key].sort(key=lambda e: (-e.priority_score, e.selection_order))
+    if return_audit:
+        return merged_blocks, provenance_rows, merged_epitope_audit
     return merged_blocks, provenance_rows
 
 
@@ -674,6 +712,11 @@ def assemble_single_construct(
             )
         )
         cursor += s_len
+
+    # BIO-V2-21: Prepend translational initiator Methionine (M) if N-terminus does not start with M
+    initiator_m_prepended = not adjuvant.sequence.startswith("M")
+    if initiator_m_prepended:
+        _append("Initiator", "Translational Initiator Methionine (M)", "M")
 
     # 1. N-terminal Adjuvant + rigid linker
     _append("Adjuvant", f"{adjuvant.label} ({adjuvant.uniprot_id})", adjuvant.sequence)
@@ -973,21 +1016,46 @@ def optimize_block_order_and_linkers(
 
     pair_cost_cache: Dict[Tuple[str, str, str], int] = {}
 
+    def _pair_cost_details(s1: str, lnk: str, s2: str) -> Dict[str, Any]:
+        wins = _junction_windows_for_pair(s1, lnk, s2)
+        alg_p = 0
+        tox_p = 0
+        hum_p = 0
+        reasons: List[str] = []
+        for w in sorted(wins):
+            if alg_hits.get(w):
+                alg_p += 10
+                reasons.append(f"allergen_hit:{w}({','.join(sorted(alg_hits[w])[:3])})")
+            if tox_hits.get(w):
+                tox_p += 10
+                reasons.append(f"toxin_hit:{w}({','.join(sorted(tox_hits[w])[:3])})")
+            h_ext = [a for a in hum_hits.get(w, set()) if a not in parent_accs]
+            if h_ext:
+                hum_p += 5
+                reasons.append(f"human_mimicry:{w}({','.join(sorted(h_ext)[:3])})")
+        joined_motif = s1[-4:] + lnk + s2[:4]
+        nglyc_p = 1 if re.search(r"N[^P][ST]", joined_motif) else 0
+        dicys_p = 1 if "CC" in joined_motif else 0
+        if nglyc_p:
+            reasons.append(f"nglyc_motif_N[^P][ST]:{joined_motif}")
+        if dicys_p:
+            reasons.append(f"dicys_motif_CC:{joined_motif}")
+        total_p = alg_p + tox_p + hum_p + nglyc_p + dicys_p
+        return {
+            "total": total_p,
+            "allergen_penalty": alg_p,
+            "toxin_penalty": tox_p,
+            "human_mimicry_penalty": hum_p,
+            "nglyc_motif_penalty": nglyc_p,
+            "dicys_motif_penalty": dicys_p,
+            "reasons": reasons,
+        }
+
     def _pair_cost(s1: str, lnk: str, s2: str) -> int:
         key = (s1, lnk, s2)
         if key in pair_cost_cache:
             return pair_cost_cache[key]
-        wins = _junction_windows_for_pair(s1, lnk, s2)
-        cost = 0
-        for w in wins:
-            if alg_hits.get(w):
-                cost += 10
-            if tox_hits.get(w):
-                cost += 10
-            h_ext = [a for a in hum_hits.get(w, set()) if a not in parent_accs]
-            if h_ext:
-                cost += 5
-        cost += _junction_motif_penalty(s1, lnk, s2)
+        cost = _pair_cost_details(s1, lnk, s2)["total"]
         pair_cost_cache[key] = cost
         return cost
 
@@ -996,6 +1064,14 @@ def optimize_block_order_and_linkers(
     initial_total = 0
     optimized_total = 0
     swaps_applied = 0
+    residual_junctions: List[Dict[str, Any]] = []
+    residual_totals = {
+        "allergen_penalty": 0,
+        "toxin_penalty": 0,
+        "human_mimicry_penalty": 0,
+        "nglyc_motif_penalty": 0,
+        "dicys_motif_penalty": 0,
+    }
 
     for blk in block_order:
         eps = opt_blocks.get(blk, [])
@@ -1028,6 +1104,8 @@ def optimize_block_order_and_linkers(
             s1 = best_order[i].epitope
             s2 = best_order[i + 1].epitope
             c_def = _pair_cost(s1, def_lnk, s2)
+            chosen_l = def_lnk
+            chosen_c = c_def
             if c_def > 0:
                 best_l = def_lnk
                 best_lc = c_def
@@ -1040,16 +1118,40 @@ def optimize_block_order_and_linkers(
                 if best_l != def_lnk:
                     linker_overrides[(blk, i)] = best_l
                     swaps_applied += 1
-                blk_final_cost += best_lc
-            else:
-                blk_final_cost += c_def
+                chosen_l = best_l
+                chosen_c = best_lc
+            blk_final_cost += chosen_c
+            if chosen_c > 0:
+                det = _pair_cost_details(s1, chosen_l, s2)
+                for k_pen in residual_totals:
+                    residual_totals[k_pen] += det[k_pen]
+                residual_junctions.append(
+                    {
+                        "block": blk,
+                        "junction_index": i,
+                        "left_epitope": s1,
+                        "linker": chosen_l,
+                        "right_epitope": s2,
+                        "penalty_points": det["total"],
+                        "reasons": det["reasons"],
+                    }
+                )
         optimized_total += blk_final_cost
+
+    residual_penalty_breakdown: Dict[str, Any] = {}
+    if optimized_total > 0:
+        residual_penalty_breakdown = {
+            "total_residual_penalty": optimized_total,
+            **residual_totals,
+            "junctions": residual_junctions,
+        }
 
     summary = {
         "seed": seed,
         "initial_junction_penalty": initial_total,
         "optimized_junction_penalty": optimized_total,
         "linker_swaps_applied": swaps_applied,
+        "residual_penalty_breakdown": residual_penalty_breakdown,
     }
     return opt_blocks, linker_overrides, summary
 
@@ -1418,6 +1520,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> int:
+    start_time = time.perf_counter()
     args = parse_args()
     run_dir = Path(args.run_dir)
     tables_dir = run_dir / "tables"
@@ -1488,7 +1591,7 @@ def main() -> int:
         )
         adjuvants.append(adj)
 
-    max_adj_len = max(len(a.sequence) for a in adjuvants)
+    max_adj_len = max(len(a.sequence) + (0 if a.sequence.startswith("M") else 1) for a in adjuvants)
     max_overhead_aa = (
         max_adj_len
         + len(adj_linker)
@@ -1497,8 +1600,14 @@ def main() -> int:
     )
 
     consensus_provenance_rows: List[Dict[str, Any]] = []
+    merged_epitope_audit: List[Dict[str, Any]] = []
     if resolved_assembly_mode == "merged_consensus":
-        epitopes_by_block, consensus_provenance_rows = build_merged_consensus_blocks(epitopes_by_block)
+        epitopes_by_block, consensus_provenance_rows, merged_epitope_audit = build_merged_consensus_blocks(
+            epitopes_by_block,
+            ctl_linker=block_linkers["CTL"],
+            htl_linker=block_linkers["HTL"],
+            return_audit=True,
+        )
 
     epitopes_by_block = enforce_compact_constraints(
         epitopes_by_block=epitopes_by_block,
@@ -1521,9 +1630,11 @@ def main() -> int:
 
     arch_rows: List[Dict[str, Any]] = []
     all_segments: List[ConstructSegment] = []
+    warnings_list: List[str] = []
 
     for idx, adj in enumerate(adjuvants, start=1):
         cid = f"MESV_Construct_{idx}"
+        initiator_m_prepended = not adj.sequence.startswith("M")
         full_seq, segs = assemble_single_construct(
             construct_id=cid,
             adjuvant=adj,
@@ -1537,6 +1648,23 @@ def main() -> int:
         )
         all_segments.extend(segs)
         linker_count = sum(1 for s in segs if s.component_type == "Linker")
+
+        # BIO-V2-19: Explicit E. coli expression caveat for hBD-3 (P81534)
+        is_hbd3 = (
+            str(adj.uniprot_id).strip().upper() == "P81534"
+            or "hbd-3" in adj.label.lower()
+            or "hbd3" in adj.label.lower()
+        )
+        expression_caveat = ""
+        if is_hbd3:
+            expression_caveat = (
+                "hBD-3 (P81534) contains 6 Cysteines (3 native disulfide bonds; high disulfide scrambling risk) "
+                "and is strongly bactericidal against E. coli. For recombinant production, use an oxidizing strain "
+                "(SHuffle/Origami), inclusion-body refolding, or mRNA/mammalian delivery; prefer 50S_L7_L12 or "
+                "RS09 for soluble E. coli expression."
+            )
+            warnings_list.append(f"{cid} ({adj.label}/P81534): {expression_caveat}")
+
         arch_rows.append(
             {
                 "construct_id": cid,
@@ -1546,6 +1674,8 @@ def main() -> int:
                 "adjuvant_organism": adj.organism,
                 "adjuvant_region": adj.region_note,
                 "adjuvant_length_aa": len(adj.sequence),
+                "initiator_m_prepended": initiator_m_prepended,
+                "expression_caveat": expression_caveat,
                 "biological_rationale": adj.rationale,
                 "padre_included": "YES" if padre_seq else "NO",
                 "his_tag_included": "YES" if his_tag_seq else "NO",
@@ -1600,7 +1730,6 @@ def main() -> int:
         write_csv(prov_csv, consensus_provenance_rows)
     generate_construct_schematic(fig_path, arch_rows, all_segments)
 
-    warnings_list: List[str] = []
     for cid, js in junction_summary.items():
         if js["junction_allergen_hits"] > 0 or js["junction_toxin_hits"] > 0:
             warnings_list.append(
@@ -1650,11 +1779,15 @@ def main() -> int:
                 "adjuvant_name": r["adjuvant_name"],
                 "adjuvant_uniprot_id": r["adjuvant_uniprot_id"],
                 "total_length_aa": r["total_length_aa"],
+                "initiator_m_prepended": r["initiator_m_prepended"],
+                "expression_caveat": r["expression_caveat"],
             }
             for r in arch_rows
         ],
+        "merged_epitope_audit": merged_epitope_audit,
         "junction_audit_summary": junction_summary,
         "junction_optimizer_summary": optimizer_summary,
+        "residual_penalty_breakdown": optimizer_summary.get("residual_penalty_breakdown", {}),
         "outputs": {
             "tables": [
                 str(arch_csv),
@@ -1672,6 +1805,14 @@ def main() -> int:
         "warnings": warnings_list,
     }
 
+    attach_stage2_telemetry(
+        metrics_payload,
+        start_time=start_time,
+        step_id="step2_3",
+        run_dir=run_dir,
+        summary=f"Assembled {len(arch_rows)} MESV construct(s) ({resolved_assembly_mode})",
+        input_files=[master_csv],
+    )
     metrics_path.write_text(json.dumps(metrics_payload, indent=2), encoding="utf-8")
     update_figure_captions_json(figs_dir, fig_path.name, metrics_payload, arch_rows)
     write_step_summary_markdown(summary_md_path, metrics_payload, arch_rows)

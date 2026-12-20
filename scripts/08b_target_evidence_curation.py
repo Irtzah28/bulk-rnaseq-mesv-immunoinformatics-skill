@@ -43,6 +43,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from stage1_utils import build_execution_telemetry, utc_now_iso, write_json_atomic
+from stage2_schema import attach_stage2_telemetry
 
 
 UNIPROT_API_TMPL = "https://rest.uniprot.org/uniprotkb/{accession}.json"
@@ -71,7 +72,20 @@ SURFACE_LOCATION_KEYWORDS = (
     "membrane",
 )
 
-THERAPEUTIC_DB_NAMES = {"DrugBank", "ChEMBL", "OpenTargets", "DrugCentral", "Antibodypedia"}
+THERAPEUTIC_DB_NAMES = {"DrugBank", "ChEMBL", "OpenTargets"}
+SENSORY_RESTRICTED_KEYWORDS = (
+    "cochlea",
+    "inner ear",
+    "hair cell",
+    "deafness",
+    "retinal",
+    "photoreceptor",
+    "neuromuscular",
+    "ovary",
+    "testis-restricted",
+    "testis specific",
+)
+OLFACTORY_RECEPTOR_RE = re.compile(r"^OR\d+[A-Z]\d+$", re.IGNORECASE)
 
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
@@ -105,6 +119,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         action="store_true",
         default=False,
         help="Export all passing targets to FASTA without truncating to --top-n.",
+    )
+    parser.add_argument(
+        "--include-caution",
+        action="store_true",
+        default=False,
+        help="Include CAUTION targets in curated priority FASTA (default: False; written to step2_1d_caution_targets.fasta).",
     )
     parser.add_argument(
         "--max-papers",
@@ -304,7 +324,8 @@ def fetch_ncbi_pubmed_fallback(
 ) -> Dict[str, Any]:
     """Automatic NCBI PubMed E-utilities fallback when Europe PMC returns 429/503 or fails."""
     gene_term = f'("{gene}"[Title/Abstract] OR "{accession}"[Title/Abstract])' if (gene and gene != accession) else f'"{accession}"[Title/Abstract]'
-    query_str = f"{gene_term} AND ({disease_context})"
+    ctx_terms = re.sub(r'"([^"]+)"', r'"\1"[Title/Abstract]', disease_context)
+    query_str = f"{gene_term} AND ({ctx_terms})"
     esearch_params = urllib.parse.urlencode(
         {
             "db": "pubmed",
@@ -373,8 +394,12 @@ def fetch_europepmc_literature(
         except Exception:
             raw_json = None
 
-    term = f'("{gene}" OR "{accession}")' if (gene and gene != accession) else f'"{accession}"'
-    query_str = f"{term} AND ({disease_context}) AND (SRC:MED OR SRC:PMC)"
+    if gene and gene != accession:
+        gene_clause = f'(TITLE:"{gene}" OR ABSTRACT:"{gene}" OR TITLE:"{accession}" OR ABSTRACT:"{accession}")'
+    else:
+        gene_clause = f'(TITLE:"{accession}" OR ABSTRACT:"{accession}")'
+    ctx_clause = f"(TITLE:({disease_context}) OR ABSTRACT:({disease_context}))"
+    query_str = f"{gene_clause} AND {ctx_clause} AND (SRC:MED OR SRC:PMC)"
 
     if raw_json is None:
         params = urllib.parse.urlencode(
@@ -516,6 +541,8 @@ def _build_rationale_and_decision(
     glyc_flag: bool,
     s1_info: Dict[str, Any],
     s2b_info: Dict[str, str],
+    tissue_specificity: str = "",
+    disease_text: str = "",
 ) -> Tuple[str, str]:
     pmid_refs = [f"PMID:{p['pmid']}" for p in papers if p.get("pmid")]
     pmid_note = ", ".join(pmid_refs[:3]) if pmid_refs else "no verified PMIDs"
@@ -549,7 +576,7 @@ def _build_rationale_and_decision(
         )
 
     caution_flags: List[str] = []
-    if safety_tier in {"HIGH_MUCOSAL_RISK_CAUTION", "CAUTION_MUCOSAL_OFFTARGET", "CAUTION"}:
+    if safety_tier in {"HIGH_MUCOSAL_RISK_CAUTION", "CAUTION_MUCOSAL_OFFTARGET", "OTHER_SOMATIC_TISSUE_CAUTION", "SAFE_WITH_HIGH_IMMUNE_CAUTION", "CAUTION"}:
         caution_flags.append(f"{safety_tier} (Tier-1={vital_ntpm} nTPM{mucosal_note})")
     if glyc_flag:
         caution_flags.append("high N-glycosylation shielding")
@@ -557,6 +584,12 @@ def _build_rationale_and_decision(
         caution_flags.append("high healthy immune expression")
     if lit_hits == 0:
         caution_flags.append("0 disease-context literature hits")
+    bio_guard_txt = f"{tissue_specificity} {disease_text}".lower()
+    matched_sensory = [kw for kw in SENSORY_RESTRICTED_KEYWORDS if kw in bio_guard_txt]
+    if matched_sensory:
+        caution_flags.append(f"sensory/restricted-organ association ({', '.join(matched_sensory[:3])})")
+    if OLFACTORY_RECEPTOR_RE.match(gene or ""):
+        caution_flags.append("CAUTION_OLFACTORY_GPCR (olfactory receptor family)")
 
     if not in_selected_pool:
         return (
@@ -580,6 +613,7 @@ def _build_rationale_and_decision(
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    start_time = time.perf_counter()
     started_at_utc = utc_now_iso()
     t0 = time.monotonic()
 
@@ -726,6 +760,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     recommended_targets: List[Dict[str, Any]] = []
     excluded_or_cautioned_targets: List[Dict[str, Any]] = []
     fasta_blocks: List[str] = []
+    caution_fasta_blocks: List[str] = []
+    exported_targets_count = 0
     dossier_items: List[Tuple[Dict[str, Any], List[Dict[str, str]]]] = []
 
     for rank_idx, (rec, papers) in enumerate(curated_results, start=1):
@@ -748,6 +784,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             glyc_flag=rec["glyc_shield_flag"],
             s1_info=s1_info,
             s2b_info=s2b_info,
+            tissue_specificity=rec["uniprot_tissue_specificity"],
+            disease_text=rec["uniprot_disease"],
         )
 
         out_row = {
@@ -817,9 +855,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 seg_records = [fasta_by_tok[acc]]
 
             if seg_records:
+                target_blocks = (
+                    fasta_blocks
+                    if (decision == "INCLUDE" or args.include_caution)
+                    else caution_fasta_blocks
+                )
+                if decision == "INCLUDE" or args.include_caution:
+                    exported_targets_count += 1
                 for orig_h, seq in seg_records:
                     wrapped = "\n".join(seq[i : i + 80] for i in range(0, len(seq), 80))
-                    fasta_blocks.append(
+                    target_blocks.append(
                         f">{orig_h}|tier={rec['evidence_tier']}|lit_hits={rec['literature_hit_count']}|decision={decision}\n{wrapped}"
                     )
             else:
@@ -910,12 +955,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     out_csv = tables_dir / "step2_1d_target_evidence_curation.csv"
     out_dossier_csv = tables_dir / "step2_1d_target_selection_dossier.csv"
     out_fasta = seqs_dir / "step2_1d_curated_priority_targets.fasta"
+    out_caution_fasta = seqs_dir / "step2_1d_caution_targets.fasta"
     out_json = metrics_dir / "step2_1d_metrics.json"
     out_md = metrics_dir / "step2_1d_summary.md"
 
     write_csv(out_csv, csv_rows)
     write_csv(out_dossier_csv, dossier_rows)
     out_fasta.write_text("\n".join(fasta_blocks) + ("\n" if fasta_blocks else ""), encoding="utf-8")
+    out_caution_fasta.write_text("\n".join(caution_fasta_blocks) + ("\n" if caution_fasta_blocks else ""), encoding="utf-8")
 
     tier_counts = {
         "Tier_1_High_Confidence": sum(1 for r in csv_rows if r["evidence_tier"] == "Tier_1_High_Confidence"),
@@ -948,10 +995,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "step_name": "UniProt & Literature Evidence Curation + Target Selection Dossier",
         "status": run_status,
         "qc_status": run_status,
+        "include_caution": bool(args.include_caution),
         "parameters": {
             "disease_context": args.disease_context,
             "top_n": args.top_n,
             "keep_all": bool(args.keep_all),
+            "include_caution": bool(args.include_caution),
             "max_papers_per_target": args.max_papers,
             "uniprot_api": "https://rest.uniprot.org/uniprotkb/{accession}.json",
             "europepmc_api": EUROPEPMC_SEARCH_URL,
@@ -959,7 +1008,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         },
         "counts": {
             "input_screened_antigens": n_total,
-            "curated_priority_exported": len(recommended_targets),
+            "curated_priority_exported": exported_targets_count,
+            "caution_targets_exported_separate": len(caution_fasta_blocks),
             "exported_fasta_segments": len(fasta_blocks),
             "excluded_or_cautioned_count": len(excluded_or_cautioned_targets),
             "targets_with_literature_hits": sum(1 for r in csv_rows if r["literature_hit_count"] > 0),
@@ -978,16 +1028,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "target_evidence_csv": str(out_csv),
             "target_selection_dossier_csv": str(out_dossier_csv),
             "curated_priority_fasta": str(out_fasta),
+            "caution_targets_fasta": str(out_caution_fasta),
             "summary_markdown": str(out_md),
         },
     }
-    metrics_payload["execution_telemetry"] = build_execution_telemetry(
-        started_at_utc=started_at_utc,
-        ended_at_utc=utc_now_iso(),
-        elapsed_seconds=time.monotonic() - t0,
-        cli_args=vars(args),
-        warnings=metrics_payload["warnings"],
+    attach_stage2_telemetry(
+        metrics_payload,
+        start_time,
         fallbacks_used=fallbacks_used,
+        step_id="step2_1d",
+        run_dir=run_dir,
+        summary=f"{exported_targets_count} INCLUDE exported ({len(caution_fasta_blocks)} CAUTION sep.)",
+        cli_args=vars(args),
         input_files=[in_csv, in_fasta],
     )
     write_json_atomic(out_json, metrics_payload)

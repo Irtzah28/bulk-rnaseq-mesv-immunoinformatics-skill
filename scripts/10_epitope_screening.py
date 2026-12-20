@@ -46,6 +46,11 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+from stage2_schema import attach_stage2_telemetry
+
 try:
     import matplotlib
 
@@ -458,17 +463,20 @@ def scan_human_proteome_exact_and_near_self(
     epitopes: Sequence[UniqueEpitopeRow],
     json_cache_path: Optional[Path],
     fasta_gz_fallback: Optional[Path],
+    vital_genes_allowlist: Optional[Set[str]] = None,
 ) -> Tuple[Dict[str, Set[str]], Dict[str, Set[str]], int, str]:
     """
-    Fast 9-mer exact + 5-mer/4-mer indexed near-self scan across Reviewed Human Swiss-Prot (9606).
+    Fast 9-mer exact + >=8/9 Hamming / P3-P8 6-mer core near-self scan across Human Swiss-Prot (9606).
     Reuses `data/cache/uniprot_human_reviewed_9606.json.gz` when present; falls back to FASTA.gz.
     Detects:
-      - Exact 9/9 non-parent matches (Gate 3 FAIL)
-      - Near-self (>= 8/9 identity OR exact P4-P8 5-mer core match on non-parent proteins -> NEAR_SELF_CAUTION)
+      - Exact 9/9 non-parent matches across all reviewed human proteins (Gate 3 FAIL)
+      - Near-self (>= 8/9 Hamming identity OR exact P3-P8 6-mer TCR-facing core match on
+        non-parent vital-organ expressed human proteins -> NEAR_SELF_CAUTION)
     """
     query_9mers: Set[str] = set()
-    query_5mer_seeds: Dict[str, Set[str]] = defaultdict(set)
-    query_4mer_prefix: Dict[str, Set[str]] = defaultdict(set)
+    query_core6_seeds: Dict[str, Set[str]] = defaultdict(set)
+    query_pref5_seeds: Dict[str, Set[str]] = defaultdict(set)
+    query_suf5_seeds: Dict[str, Set[str]] = defaultdict(set)
     pep_to_9mers: Dict[str, List[str]] = {}
 
     for row in epitopes:
@@ -479,10 +487,9 @@ def scan_human_proteome_exact_and_near_self(
             if len(q9) != 9:
                 continue
             query_9mers.add(q9)
-            query_5mer_seeds[q9[0:5]].add(q9)
-            query_5mer_seeds[q9[4:9]].add(q9)
-            query_5mer_seeds[q9[3:8]].add(q9)
-            query_4mer_prefix[q9[0:4]].add(q9)
+            query_core6_seeds[q9[2:8]].add(q9)
+            query_pref5_seeds[q9[0:5]].add(q9)
+            query_suf5_seeds[q9[4:9]].add(q9)
 
     exact_by_9mer: Dict[str, Set[str]] = defaultdict(set)
     near_by_9mer: Dict[str, Set[str]] = defaultdict(set)
@@ -518,46 +525,48 @@ def scan_human_proteome_exact_and_near_self(
     if not query_9mers:
         return {}, {}, 0, source_label
 
-    five_keys = set(query_5mer_seeds.keys())
-    four_keys = set(query_4mer_prefix.keys())
+    core6_keys = set(query_core6_seeds.keys())
+    pref5_keys = set(query_pref5_seeds.keys())
+    suf5_keys = set(query_suf5_seeds.keys())
 
     for _, tag, seq in _iter_human_records():
         prot_count += 1
         slen = len(seq)
         if slen < 9:
             continue
+        gene_tok = tag.split("|")[1].upper() if "|" in tag else tag.upper()
+        check_near = (vital_genes_allowlist is None) or (gene_tok in vital_genes_allowlist)
         for i in range(0, slen - 8):
             w9 = seq[i : i + 9]
             if w9 in query_9mers:
                 exact_by_9mer[w9].add(tag)
 
+            if not check_near:
+                continue
+            k_core6 = w9[2:8]
             k_pref5 = w9[0:5]
             k_suf5 = w9[4:9]
-            k_core5 = w9[3:8]
-            k_pref4 = w9[0:4]
-            if k_pref5 in five_keys or k_suf5 in five_keys or k_core5 in five_keys or k_pref4 in four_keys:
+            if k_core6 in core6_keys or k_pref5 in pref5_keys or k_suf5 in suf5_keys:
                 cands: Set[str] = set()
-                if k_pref5 in query_5mer_seeds:
-                    cands.update(query_5mer_seeds[k_pref5])
-                if k_suf5 in query_5mer_seeds:
-                    cands.update(query_5mer_seeds[k_suf5])
-                if k_core5 in query_5mer_seeds:
-                    cands.update(query_5mer_seeds[k_core5])
-                if k_pref4 in query_4mer_prefix:
-                    cands.update(query_4mer_prefix[k_pref4])
+                if k_core6 in query_core6_seeds:
+                    cands.update(query_core6_seeds[k_core6])
+                if k_pref5 in query_pref5_seeds:
+                    cands.update(query_pref5_seeds[k_pref5])
+                if k_suf5 in query_suf5_seeds:
+                    cands.update(query_suf5_seeds[k_suf5])
 
                 for q9 in cands:
                     if w9 == q9:
                         continue
-                    core_match = (w9[3:8] == q9[3:8])
+                    core6_match = (w9[2:8] == q9[2:8])
                     mismatches = 0
-                    if not core_match:
+                    if not core6_match:
                         for p_idx in range(9):
                             if w9[p_idx] != q9[p_idx]:
                                 mismatches += 1
                                 if mismatches > 1:
                                     break
-                    if core_match or mismatches <= 1:
+                    if core6_match or mismatches <= 1:
                         near_by_9mer[q9].add(tag)
 
     exact_by_pep: Dict[str, Set[str]] = {}
@@ -821,12 +830,12 @@ def screen_epitopes(
                     f"Provide values or pass --fill-missing-local."
                 )
             hits_a: Set[str] = set()
-            for km in _extract_kmers(pep, 6):
-                if km in allergen_6mers:
+            for km in _extract_kmers(pep, 7):
+                if len(km) >= 7 and km in allergen_6mers:
                     hits_a.update(allergen_6mers[km])
             allergen_score = float(len(hits_a))
             if hits_a:
-                allergen_status = "FAIL"
+                allergen_status = "CAUTION" if row.epitope_type == "Linear-B-cell" else "FAIL"
                 sorted_a = sorted(hits_a)
                 allergen_match = ";".join(sorted_a[:5]) + (f"+{len(sorted_a)-5}" if len(sorted_a) > 5 else "")
             else:
@@ -858,12 +867,12 @@ def screen_epitopes(
                     f"Provide values or pass --fill-missing-local."
                 )
             hits_t: Set[str] = set()
-            for km in _extract_kmers(pep, 6):
-                if km in toxin_6mers:
+            for km in _extract_kmers(pep, 7):
+                if len(km) >= 7 and km in toxin_6mers:
                     hits_t.update(toxin_6mers[km])
             toxin_score = float(len(hits_t))
             if hits_t:
-                toxin_status = "FAIL"
+                toxin_status = "CAUTION" if row.epitope_type == "Linear-B-cell" else "FAIL"
                 sorted_t = sorted(hits_t)
                 toxin_match = ";".join(sorted_t[:5]) + (f"+{len(sorted_t)-5}" if len(sorted_t) > 5 else "")
             else:
@@ -896,7 +905,7 @@ def screen_epitopes(
             mimicry_status = "NEAR_SELF_CAUTION"
         else:
             mimicry_status = "PASS"
-        mimicry_method = "UniProtKB Human Swiss-Prot 9606 (9-mer exact + 5-mer >=8/9 or P4-P8 core scan, parent-excluded)"
+        mimicry_method = "UniProtKB Human Swiss-Prot 9606 (9-mer exact + >=8/9 or P3-P8 6-mer core scan, parent-excluded)"
 
         # ------------------------------------------------------------------
         # GATE 4: CLASS-SPECIFIC IMMUNOGENICITY / B-CELL ANTIGENICITY (BIO-S2-05)
@@ -1535,9 +1544,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--external-scores",
         "--external-scores-csv",
+        "--ingest-screening",
         dest="external_scores",
         default=None,
-        help="Option 2b: Path to researcher-filled external scores CSV (Allergenicity, Toxicity, Antigenicity); Gate 3 Human Mimicry runs automatically.",
+        help="Path to researcher-filled external scores CSV (Allergenicity, Toxicity, Antigenicity); Gate 3 Human Mimicry runs automatically.",
+    )
+    parser.add_argument(
+        "--local-prescreen-only",
+        action="store_true",
+        help="Run preliminary non-publication local >=7-mer allergen/toxin pre-screen (demoted from default).",
     )
     parser.add_argument(
         "--fill-missing-local",
@@ -1612,6 +1627,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> int:
+    start_time = time.perf_counter()
     args = parse_args()
     run_dir = Path(args.run_dir)
     data_dir = run_dir / "data"
@@ -1634,8 +1650,8 @@ def main() -> int:
         flush=True,
     )
 
-    # Option 2a: Export template for external web servers
-    if args.export_template:
+    # Default ARCH-V2-01 mode: Export ready-to-paste FASTA + CSV return sheet
+    if args.export_template or (not args.external_scores and not args.local_prescreen_only):
         tpl_csv, exp_fa = export_external_template(
             tables_dir=tables_dir,
             seqs_dir=seqs_dir,
@@ -1645,13 +1661,44 @@ def main() -> int:
         print(f"[Step 2.2b] Exported external server template CSV -> {tpl_csv}", flush=True)
         print(f"[Step 2.2b] Exported FASTA for external servers -> {exp_fa}", flush=True)
         print(
-            "[Step 2.2b] Official External Servers:\n"
-            "  - Antigenicity: VaxiJen v2.0 (https://www.ddg-pharmfac.net/vaxijen/VaxiJen/VaxiJen.html)\n"
-            "  - Allergenicity: AllerTOP v2.0 (https://www.ddg-pharmfac.net/AllerTOP/) or AlgPred 2.0 (https://webs.iiitd.edu.in/raghava/algpred2/)\n"
-            "  - Toxicity: ToxinPred (https://webs.iiitd.edu.in/raghava/toxinpred/)\n"
-            "  Fill the CSV and re-run with: --external-scores <filled_csv> [--fill-missing-local]",
+            "[Step 2.2b] Official External Gold-Standard Servers:\n"
+            "  - Antigenicity: IEDB Next-Gen API / ANTIGENpro\n"
+            "  - Allergenicity: AlgPred 2.0 / AllerCatPro 2.0\n"
+            "  - Toxicity: ToxinPred 3.0\n"
+            "  Fill the CSV and re-run with: --ingest-screening <filled_csv> [--fill-missing-local]\n"
+            "  (or pass --local-prescreen-only for a preliminary non-publication local pre-screen)",
             flush=True,
         )
+        await_metrics = {
+            "step": "2.2b_epitope_screening",
+            "step_name": "Sequential 4-Gate Epitope Screening (Awaiting External Servers)",
+            "status": "AWAITING_EXTERNAL_SCREENING",
+            "qc_status": "AWAITING_EXTERNAL_SCREENING",
+            "counts": {
+                "input_unique_epitopes": len(epitopes),
+                "final_passed_total": 0,
+            },
+            "outputs": {
+                "external_template_csv": str(tpl_csv),
+                "external_servers_fasta": str(exp_fa),
+                "tables": [str(tpl_csv)],
+                "figures": [],
+            },
+            "warnings": [
+                "AWAITING_EXTERNAL_SCREENING: Exported epitope FASTA + return sheet for external servers. "
+                "Re-run with --ingest-screening <csv> (or --local-prescreen-only for preliminary screening)."
+            ],
+        }
+        attach_stage2_telemetry(
+            await_metrics,
+            start_time,
+            fallbacks_used=[],
+            step_id="step2_2b",
+            run_dir=run_dir,
+            summary=f"Awaiting external screening ({len(epitopes)} epitopes)",
+            status="AWAITING_USER_GATE",
+        )
+        (metrics_dir / "step2_2b_metrics.json").write_text(json.dumps(await_metrics, indent=2), encoding="utf-8")
         return 0
 
     external_map = parse_external_scores_csv(Path(args.external_scores)) if args.external_scores else None
@@ -1685,10 +1732,10 @@ def main() -> int:
         )
 
     allergen_6mers, n_allergen_prots = build_kmer_index_from_fasta_gz(
-        allergen_gz, k=6, label="UniProtKB Allergens (KW-0020)"
+        allergen_gz, k=7, label="UniProtKB Allergens (KW-0020)"
     )
     toxin_6mers, n_toxin_prots = build_kmer_index_from_fasta_gz(
-        toxin_gz, k=6, label="UniProtKB Toxins (KW-0800)"
+        toxin_gz, k=7, label="UniProtKB Toxins (KW-0800)"
     )
     human_exact_by_pep, human_near_by_pep, n_human_prots, human_source_label = scan_human_proteome_exact_and_near_self(
         epitopes=epitopes,
@@ -1744,7 +1791,12 @@ def main() -> int:
     g2_fail = sum(1 for s in screened if s.failed_gate == "GATE2_TOXIN")
     after_g2 = after_g1 - g2_fail
     g3_fail = sum(1 for s in screened if s.failed_gate == "GATE3_HUMAN_MIMICRY")
-    g3_near_caution = sum(1 for s in screened if s.mimicry_status == "NEAR_SELF_CAUTION")
+    # BIO-V2-15: Count near-self caution strictly among Gate 3 survivors (never exceeding after_gate2)
+    g3_near_caution = sum(
+        1
+        for s in screened
+        if s.failed_gate in {"NONE", "GATE4_ANTIGENICITY"} and s.mimicry_status == "NEAR_SELF_CAUTION"
+    )
     after_g3 = after_g2 - g3_fail
     g4_fail = sum(1 for s in screened if s.failed_gate == "GATE4_ANTIGENICITY")
     passed_all = [s for s in screened if s.overall_status == "PASS"]
@@ -1757,6 +1809,13 @@ def main() -> int:
 
     run_status = "PASS" if len(passed_all) > 0 else "WARN"
     warnings_list: List[str] = []
+    fallbacks_used: List[str] = []
+    if external_map is None and args.local_prescreen_only:
+        warnings_list.append(
+            "Preliminary non-publication local pre-screen (--local-prescreen-only, >=7-mer exact match; B-cell hits marked CAUTION). "
+            "Confirm final leads via --ingest-screening with external gold-standard servers."
+        )
+        fallbacks_used.append("local_prescreen_only")
     if len(passed_all) == 0:
         warnings_list.append("0 unique epitopes passed all 4 Step 2.2b screening gates.")
 
@@ -1890,6 +1949,14 @@ def main() -> int:
         "warnings": warnings_list,
     }
 
+    attach_stage2_telemetry(
+        metrics_payload,
+        start_time,
+        fallbacks_used=fallbacks_used,
+        step_id="step2_2b",
+        run_dir=run_dir,
+        summary=f"{len(passed_all)}/{total_in} epitopes passed",
+    )
     metrics_path.write_text(json.dumps(metrics_payload, indent=2), encoding="utf-8")
     write_step_summary_markdown(summary_md_path, metrics_payload, screened)
     print(

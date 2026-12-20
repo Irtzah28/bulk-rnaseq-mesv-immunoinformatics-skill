@@ -44,6 +44,11 @@ try:
 except Exception:  # pragma: no cover
     plt = None
 
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+from stage2_schema import attach_stage2_telemetry
+
 
 IEDB_POP_API_URL = "https://api-nextgen-tools.iedb.org/api/v1/pipeline"
 IEDB_POP_RESULTS_URL = "https://api-nextgen-tools.iedb.org/api/v1/results/"
@@ -496,7 +501,7 @@ def generate_population_coverage_figure(
     axes[1].barh([y - bar_h / 2 for y in y_pos], pc90_rev, height=bar_h, label="Combined PC90", color="#d97706", alpha=0.88)
     axes[1].set_yticks(y_pos)
     axes[1].set_yticklabels(pops_rev, fontsize=8.0)
-    axes[1].set_xlabel("Recognized Epitope–HLA Combinations")
+    axes[1].set_xlabel("Recognized Epitope-HLA Combinations")
     axes[1].set_title("B. Combined Epitope Recognition Depth (Average Hit & PC90)")
     axes[1].legend(frameon=True, facecolor="white", edgecolor="#e2e8f0", fontsize=8.0, loc="lower right")
     axes[1].grid(axis="x", linestyle="--", alpha=0.35)
@@ -622,6 +627,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> int:
+    start_time = time.perf_counter()
     args = parse_args()
     run_dir = Path(args.run_dir)
     tables_dir = run_dir / "tables"
@@ -720,7 +726,8 @@ def main() -> int:
         if comb_cov is not None and comb_cov < 70.0:
             warnings_list.append(
                 f"Regional coverage below 70%: {r['population']} combined coverage is {comb_cov}% "
-                f"(MHC-I={r.get('class_i_coverage_pct')}%, MHC-II={r.get('class_ii_coverage_pct')}%)."
+                f"(MHC-I={r.get('class_i_coverage_pct')}%, MHC-II={r.get('class_ii_coverage_pct')}%). "
+                "Caveat: AFND regional coverage is sensitive to population-specific alleles outside the 27-allele reference panel."
             )
 
     run_status = "PASS" if len(summary_rows) > 0 and float(world_cov["combined_coverage_pct"] or 0.0) > 0.0 else "WARN"
@@ -767,6 +774,14 @@ def main() -> int:
         "warnings": warnings_list,
     }
 
+    attach_stage2_telemetry(
+        metrics_payload,
+        start_time,
+        fallbacks_used=[],
+        step_id="step2_2d",
+        run_dir=run_dir,
+        summary=f"World combined={world_cov['combined_coverage_pct']}%",
+    )
     metrics_path.write_text(json.dumps(metrics_payload, indent=2), encoding="utf-8")
     update_figure_captions_json(figs_dir, fig_path.name, metrics_payload)
     write_step_summary_markdown(summary_md_path, metrics_payload, summary_rows)

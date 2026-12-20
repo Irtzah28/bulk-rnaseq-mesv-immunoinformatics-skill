@@ -82,6 +82,12 @@ try:
 except Exception:  # pragma: no cover
     plt = None
 
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+from stage2_schema import STAGE2_FILES, attach_stage2_telemetry, write_stage2_failure_metrics
+
 
 RCSB_PDB_URL = "https://files.rcsb.org/download/{pdb_id}.pdb"
 
@@ -205,6 +211,88 @@ def ensure_hdock_pdb_format(path: Path) -> None:
     if not content.endswith(b"\n"):
         content += b"\n"
     path.write_bytes(content)
+
+
+def assign_non_colliding_ligand_chain(
+    src_pdb: Path,
+    dst_pdb: Path,
+    avoid_chains: Set[str],
+    preferred_chain: str = "L",
+) -> str:
+    """ENG-V2-19: Copy ligand PDB while assigning a non-colliding chain ID (e.g. 'L', avoiding A/C)."""
+    pool = [preferred_chain, "B", "D", "E", "F", "G", "H", "I", "J", "K", "M", "N", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z"]
+    avoid_upper = {c.strip().upper() for c in avoid_chains if c.strip()}
+    chosen = next((ch for ch in pool if ch not in avoid_upper), "L")
+    lines = src_pdb.read_text(encoding="utf-8", errors="replace").splitlines()
+    out_lines: List[str] = []
+    for line in lines:
+        if line.startswith(("ATOM  ", "HETATM", "TER")) and len(line) >= 22:
+            line = line[:21] + chosen + line[22:]
+        out_lines.append(line)
+    dst_pdb.parent.mkdir(parents=True, exist_ok=True)
+    dst_pdb.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+    ensure_hdock_pdb_format(dst_pdb)
+    return chosen
+
+
+def match_sequence_to_step23_fasta(
+    query_seq: str,
+    fasta_path: Path,
+) -> Optional[Tuple[str, str, str]]:
+    """ENG-V2-21: Tier-3 exact sequence match of ligand against sequences/step2_3_mesv_constructs.fasta."""
+    if not query_seq or not fasta_path.exists():
+        return None
+    q = re.sub(r"\s+", "", query_seq).upper()
+    cur_header: Optional[str] = None
+    cur_seq: List[str] = []
+    records: List[Tuple[str, str, str]] = []
+
+    def _flush() -> None:
+        if cur_header is None:
+            return
+        s = re.sub(r"\s+", "", "".join(cur_seq)).upper()
+        if not s:
+            return
+        parts = cur_header.split("|")
+        cid = parts[0].strip()
+        adj = "Unknown"
+        for tok in parts[1:]:
+            if tok.startswith("adjuvant="):
+                adj = tok.split("=", 1)[1].strip()
+        records.append((cid, adj, s))
+
+    for line in fasta_path.read_text(encoding="utf-8-sig").splitlines():
+        st = line.strip()
+        if not st:
+            continue
+        if st.startswith(">"):
+            _flush()
+            cur_header = st[1:]
+            cur_seq = []
+        else:
+            cur_seq.append(st)
+    _flush()
+
+    for cid, adj, s in records:
+        if q == s or (len(q) >= 30 and (q in s or s in q)):
+            return cid, adj, s
+    return None
+
+
+def extract_pdb_sequence(pdb_path: Path, chain_filter: Optional[Set[str]] = None) -> str:
+    if not pdb_path.exists() or PDBParser is None:
+        return ""
+    try:
+        struct = PDBParser(QUIET=True).get_structure("SEQ", str(pdb_path))
+        model = next(struct.get_models())
+        seqs: List[str] = []
+        for ch in model.get_chains():
+            if chain_filter is not None and str(ch.id).strip() not in chain_filter:
+                continue
+            seqs.append(_chain_sequence(ch))
+        return "".join(seqs)
+    except Exception:
+        return ""
 
 
 def normalize_hdock_pdb_chains(pdb_path: Path) -> Tuple[Path, bool, List[str]]:
@@ -1114,11 +1202,16 @@ def _try_render_3d_cartoon_tier1_pymol(
     receptor_label: str,
     server_name: str,
     docking_score: Optional[str],
+    render_mode: str = "fast",
 ) -> Optional[str]:
     """
-    Tier 1: In-process Python PyMOL ray-traced 3D cartoon + zoomed interface rendering.
+    Tier 1: In-process Python PyMOL 3D cartoon + zoomed interface rendering.
+    ENG-V2-22: `render_mode='fast'` uses OpenGL/low-DPI (<15s); `publication` uses 300-DPI ray-tracing.
     Falls back to external `pymol` CLI if Python `pymol` is unavailable.
     """
+    is_pub = str(render_mode).strip().lower() == "publication"
+    ray_flag = 1 if is_pub else 0
+    panel_w, panel_h, panel_dpi = (1200, 980, 300) if is_pub else (900, 735, 150)
     try:
         import matplotlib.pyplot as plt
         from matplotlib.lines import Line2D
@@ -1176,7 +1269,7 @@ def _try_render_3d_cartoon_tier1_pymol(
 
                 cmd.orient("docked_complex")
                 cmd.zoom("docked_complex", 4)
-                cmd.png(str(panel_a_png), width=1200, height=980, dpi=300, ray=1)
+                cmd.png(str(panel_a_png), width=panel_w, height=panel_h, dpi=panel_dpi, ray=ray_flag)
 
                 # Panel B: Zoomed interface with sticks, golden-yellow H-bonds, crimson salt bridges, NO raw 3D text labels
                 if rec_expr:
@@ -1228,7 +1321,7 @@ def _try_render_3d_cartoon_tier1_pymol(
                     cmd.orient(sel_name)
                     cmd.zoom(sel_name, 8.5)
 
-                pb_w, pb_h = 1200, 980
+                pb_w, pb_h = panel_w, panel_h
                 pb_view = cmd.get_view()
                 pb_fov = float(cmd.get("field_of_view"))
 
@@ -1301,12 +1394,12 @@ def _try_render_3d_cartoon_tier1_pymol(
                             }
                         )
 
-                cmd.png(str(panel_b_png), width=pb_w, height=pb_h, dpi=300, ray=1)
+                cmd.png(str(panel_b_png), width=pb_w, height=pb_h, dpi=panel_dpi, ray=ray_flag)
 
                 if panel_a_png.exists() and panel_b_png.exists():
                     im_a = np.asarray(Image.open(panel_a_png).convert("RGB"))
                     im_b = np.asarray(Image.open(panel_b_png).convert("RGB"))
-                    fig, axes = plt.subplots(1, 2, figsize=(13.8, 6.4), dpi=300, facecolor="white")
+                    fig, axes = plt.subplots(1, 2, figsize=(13.8, 6.4), dpi=panel_dpi, facecolor="white")
                     axes[0].imshow(im_a)
                     axes[0].set_title(
                         f"A. Global 3D Docked Complex ({receptor_label} + {cid})",
@@ -2187,9 +2280,14 @@ def parse_args() -> argparse.Namespace:
         help="Optional comma-separated vaccine/ligand chain IDs in the docked complex (auto-detected if omitted).",
     )
     parser.add_argument(
+        "--construct-id",
+        default=None,
+        help="Optional construct ID (Tier-1 override; otherwise resolved from Step 2.5 metrics or exact sequence alignment against Step 2.3 FASTA).",
+    )
+    parser.add_argument(
         "--server-name",
         default="HDOCK / ClusPro 2.0",
-        help="Docking server name for reporting (e.g. HDOCK, ClusPro 2.0, HADDOCK 2.4, AlphaFold 3).",
+        help="Docking server name for reporting (e.g. ClusPro 2.0, HDOCK, HADDOCK 2.4, Boltz-1/2, Chai-1).",
     )
     parser.add_argument(
         "--docking-score",
@@ -2217,6 +2315,17 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Override WARN_FLEXIBLE_CHIMERA block from Step 2.5 and record override in telemetry.",
     )
+    parser.add_argument(
+        "--exploratory-override",
+        action="store_true",
+        help="Opt-in override allowing exploratory docking despite Step 2.5 hard-blocks or missing step2_5_metrics.json (stamps EXPLORATORY_NOT_FOR_PUBLICATION).",
+    )
+    parser.add_argument(
+        "--render-mode",
+        choices=["fast", "publication"],
+        default="fast",
+        help="3D complex rendering mode: 'fast' (<15s OpenGL/low-DPI, default) or 'publication' (300-DPI PyMOL ray-tracing).",
+    )
     return parser.parse_args()
 
 
@@ -2239,102 +2348,163 @@ def resolve_receptor_label(pdb_id: str, receptor_name: str | None = None) -> str
 
 
 def main() -> int:
+    start_time = time.perf_counter()
     args = parse_args()
     run_dir = Path(args.run_dir)
     structures_dir = run_dir / "structures"
     tables_dir = run_dir / "tables"
+    seqs_dir = run_dir / "sequences"
     metrics_dir = run_dir / "metrics"
     figs_dir = run_dir / "figures"
 
-    for d in (structures_dir, tables_dir, metrics_dir, figs_dir):
+    for d in (structures_dir, tables_dir, seqs_dir, metrics_dir, figs_dir):
         d.mkdir(parents=True, exist_ok=True)
 
-    # Load construct metadata & enforce Step 2.5 license + fold hard gates
-    cid = "MESV_Construct_1"
-    adj_name = "hBD-3"
+    # ENG-V2-21, UX-V2-10, UX-V2-11, UX-V2-12: Strict construct identity + non-short-circuit gate evaluation
+    cid: Optional[str] = args.construct_id.strip() if args.construct_id else None
+    adj_name: str = "Unknown"
+    construct_id_source: str = "cli" if cid else ""
     step25_gate_warnings: List[str] = []
     step25_fold_status: Optional[str] = None
     step25_structure_source: Optional[str] = None
     step25_docking_permitted: Optional[bool] = None
     step25_metrics_path = metrics_dir / "step2_5_metrics.json"
+    hard_block_reasons: List[str] = []
+    m25: Dict[str, Any] = {}
+
     if step25_metrics_path.exists():
         m25 = json.loads(step25_metrics_path.read_text(encoding="utf-8"))
-        cid = m25.get("construct_id", cid)
-        adj_name = m25.get("adjuvant_name", adj_name)
+        if not cid and m25.get("construct_id"):
+            cid = str(m25["construct_id"]).strip()
+            construct_id_source = "step2_5_metrics"
+        if m25.get("adjuvant_name"):
+            adj_name = str(m25["adjuvant_name"]).strip()
         step25_fold_status = m25.get("fold_status")
         step25_structure_source = m25.get("structure_source") or (m25.get("parameters") or {}).get("structure_source")
         step25_docking_permitted = m25.get("docking_permitted")
+
+        # UX-V2-10: Evaluate BOTH docking_permitted and fold_status together (never short-circuit)
         if step25_docking_permitted is False:
-            print(
-                f"[Step 2.6] HARD GATE BLOCK: docking_permitted=False in {step25_metrics_path} "
+            hard_block_reasons.append(
+                f"LICENSE_GATE_BLOCK: docking_permitted=False in {step25_metrics_path} "
                 f"(structure_source='{step25_structure_source}'). Structures from AlphaFold 3 Server "
-                f"cannot be used for downstream docking. Re-fold with an open-license predictor "
-                f"(esmfold, colabfold, boltz1, chai1).",
-                file=sys.stderr,
-                flush=True,
+                f"cannot be used for downstream docking; re-fold with an open-license predictor "
+                f"(colabfold, boltz1, chai1)."
             )
-            return 2
         if step25_fold_status == "FAIL_LOW_CONFIDENCE_FOLD":
-            print(
-                f"[Step 2.6] HARD GATE BLOCK: fold_status='FAIL_LOW_CONFIDENCE_FOLD' in {step25_metrics_path}. "
-                f"Downstream docking is blocked. Shorten construct (<= 400 aa), use merged_consensus, "
-                f"or redesign linkers/adjuvant before re-folding.",
-                file=sys.stderr,
-                flush=True,
+            hard_block_reasons.append(
+                f"FOLD_GATE_BLOCK: fold_status='FAIL_LOW_CONFIDENCE_FOLD' in {step25_metrics_path}. "
+                f"Downstream docking is hard-blocked due to low-confidence fold."
             )
-            return 2
-        if step25_fold_status == "WARN_FLEXIBLE_CHIMERA":
+        elif step25_fold_status == "WARN_FLEXIBLE_CHIMERA":
             if not args.force_dock_flexible:
-                print(
-                    f"[Step 2.6] FOLD GATE BLOCK: fold_status='WARN_FLEXIBLE_CHIMERA' in {step25_metrics_path}. "
-                    f"Docking is blocked by default; compact the construct / use merged_consensus, or pass "
-                    f"--force-dock-flexible to override.",
-                    file=sys.stderr,
-                    flush=True,
+                hard_block_reasons.append(
+                    f"FOLD_GATE_BLOCK: fold_status='WARN_FLEXIBLE_CHIMERA' in {step25_metrics_path}. "
+                    f"Docking is blocked by default; pass --force-dock-flexible or --exploratory-override."
                 )
-                return 2
-            step25_gate_warnings.append(
-                "FORCE_DOCK_FLEXIBLE_OVERRIDE: Docking proceeded despite fold_status=WARN_FLEXIBLE_CHIMERA."
-            )
+            else:
+                step25_gate_warnings.append(
+                    "FORCE_DOCK_FLEXIBLE_OVERRIDE: Docking proceeded despite fold_status=WARN_FLEXIBLE_CHIMERA."
+                )
         elif step25_fold_status == "CONDITIONAL_REFINABLE":
             step25_gate_warnings.append(
                 "CONDITIONAL_FOLD_WARNING: Step 2.5 fold_status=CONDITIONAL_REFINABLE; interpret docking pose with caution."
             )
+    else:
+        hard_block_reasons.append(
+            f"MISSING_STEP2_5_METRICS: {step25_metrics_path} not found. Run Step 2.5 first or pass --exploratory-override."
+        )
+
+    if hard_block_reasons:
+        if not args.exploratory_override:
+            print("[Step 2.6] HARD GATE BLOCK (all active reasons):", file=sys.stderr, flush=True)
+            for reason in hard_block_reasons:
+                print(f"  - {reason}", file=sys.stderr, flush=True)
+            return 2
+        step25_gate_warnings.append(
+            "EXPLORATORY_NOT_FOR_PUBLICATION: --exploratory-override bypassed Step 2.5 gate block(s): "
+            + " | ".join(hard_block_reasons)
+        )
+        try:
+            from run_state import record_decision
+
+            record_decision(
+                run_dir,
+                "step2_6",
+                "EXPLORATORY_NOT_FOR_PUBLICATION: --exploratory-override enabled for Step 2.6 docking.",
+                propagate_stale=False,
+            )
+        except Exception:
+            pass
+
+    step23_fasta = seqs_dir / "step2_3_mesv_constructs.fasta"
+
+    # Helper for Tier-3 lookup and adjuvant resolution from step2_3_construct_architecture.csv
+    def _resolve_adjuvant_for_cid(target_cid: str) -> str:
+        arch_p = tables_dir / "step2_3_construct_architecture.csv"
+        if arch_p.exists():
+            with arch_p.open("r", newline="", encoding="utf-8-sig") as fh:
+                for row in csv.DictReader(fh):
+                    if str(row.get("construct_id") or "").strip().lower() == target_cid.lower():
+                        return str(row.get("adjuvant_name") or "Unknown").strip()
+        return "Unknown"
+
+    if cid and adj_name == "Unknown":
+        adj_name = _resolve_adjuvant_for_cid(cid)
 
     # --- Phase 1: Prepare Receptor & Vaccine Ligand PDBs ---
     if args.prepare_docking:
         vac_src, vac_label = resolve_vaccine_pdb(structures_dir, args.vaccine_pdb)
-        vac_out = structures_dir / "step2_6_ligand_vaccine.pdb"
-        shutil.copy2(vac_src, vac_out)
-        ensure_hdock_pdb_format(vac_out)
+        if not cid:
+            vac_seq_tmp = extract_pdb_sequence(vac_src)
+            matched = match_sequence_to_step23_fasta(vac_seq_tmp, step23_fasta)
+            if matched:
+                cid, adj_name, _ = matched
+                construct_id_source = "step2_3_fasta_alignment"
+            else:
+                cid = "UNKNOWN_CONSTRUCT"
+                adj_name = "Unknown"
+                construct_id_source = "unresolved"
 
-        rec_out = structures_dir / f"step2_6_receptor_{args.receptor_pdb_id.lower()}.pdb"
+        pdb_id_upper = args.receptor_pdb_id.strip().upper()
+        # ENG-V2-20: Consistent uppercase PDB ID casing with case-insensitive fallback for existing files
+        rec_out = structures_dir / f"step2_6_receptor_{pdb_id_upper}.pdb"
         if args.receptor_file:
             raw_rec = Path(args.receptor_file)
         else:
-            raw_rec = structures_dir / f"{args.receptor_pdb_id.upper()}_raw.pdb"
-            if not raw_rec.exists():
-                print(f"[Step 2.6] Downloading receptor PDB {args.receptor_pdb_id.upper()} from RCSB PDB...", flush=True)
-                fetch_rcsb_pdb(args.receptor_pdb_id.upper(), raw_rec)
+            raw_rec = structures_dir / f"{pdb_id_upper}_raw.pdb"
+            raw_rec_lower = structures_dir / f"{pdb_id_upper.lower()}_raw.pdb"
+            if not raw_rec.exists() and raw_rec_lower.exists():
+                raw_rec = raw_rec_lower
+            elif not raw_rec.exists():
+                print(f"[Step 2.6] Downloading receptor PDB {pdb_id_upper} from RCSB PDB...", flush=True)
+                fetch_rcsb_pdb(pdb_id_upper, raw_rec)
 
         if args.clean_receptor_chains is not None:
             chain_filter = {c.strip() for c in args.clean_receptor_chains.split(",") if c.strip()} or None
-        elif args.receptor_pdb_id.upper() == "4G8A" and not args.receptor_file:
+        elif pdb_id_upper == "4G8A" and not args.receptor_file:
             chain_filter = {"A", "C"}
         else:
             chain_filter = None
         rec_info = clean_receptor_pdb(raw_rec, rec_out, chains=chain_filter)
+
+        # ENG-V2-19: Assign non-colliding chain ID (e.g. 'L', avoiding receptor chains A/C)
+        vac_out = structures_dir / "step2_6_ligand_vaccine.pdb"
+        avoid_set = set(rec_info.get("chains") or []) | {"A", "C"}
+        assigned_lig_chain = assign_non_colliding_ligand_chain(vac_src, vac_out, avoid_chains=avoid_set, preferred_chain="L")
         vac_len = count_pdb_residues(vac_out)
-        receptor_label = resolve_receptor_label(args.receptor_pdb_id, args.receptor_name)
+        receptor_label = resolve_receptor_label(pdb_id_upper, args.receptor_name)
 
         print(f"[Step 2.6] Docking Inputs Ready:")
         print(f"  - Receptor PDB ({receptor_label}, chains {rec_info['chains']}, {rec_info['total_residues']} aa): {rec_out}")
-        print(f"  - Ligand PDB   ({cid} / {vac_label}, {vac_len} aa): {vac_out}")
-        print("\n[Step 2.6] Choose a free, gold-standard protein-protein docking server:")
-        print("  1. HDOCK Server (Fast, No Login): http://hdock.phys.hust.edu.cn/")
-        print("  2. ClusPro 2.0 (Most Cited):      https://cluspro.bu.edu/")
-        print("  3. HADDOCK 2.4:                   https://wenmr.science.uu.nl/haddock2.4/")
-        print("  4. AlphaFold 3 Multimer:          https://alphafoldserver.com/")
+        print(f"  - Ligand PDB   ({cid} / {vac_label}, chain {assigned_lig_chain}, {vac_len} aa): {vac_out}")
+        # BIO-V2-26: Open-license / academic docking servers only (AlphaFold 3 removed)
+        print("\n[Step 2.6] Choose a free, open-license / academic protein-protein docking server:")
+        print("  1. ClusPro 2.0 (Most Cited):      https://cluspro.bu.edu/")
+        print("  2. HDOCK Server (Fast, No Login): http://hdock.phys.hust.edu.cn/")
+        print("  3. HADDOCK 2.4 (Refinement):      https://wenmr.science.uu.nl/haddock2.4/")
+        print("  4. Boltz-1 / Boltz-2 (MIT):       https://github.com/jwohlwend/boltz")
+        print("  5. Chai-1 (Apache-2.0):           https://lab.chaidiscovery.com/")
         print("\n[Step 2.6] Upload the Receptor PDB as Receptor and Ligand PDB as Ligand.")
         print("  Once docking finishes, download the top complex (.pdb / .cif / .zip) and provide its path.")
         return 0
@@ -2346,6 +2516,7 @@ def main() -> int:
     if PDBParser is None or MMCIFParser is None or PDBIO is None:
         raise ImportError(f"Biopython.PDB is required for Step 2.6: {BIOPYTHON_PDB_ERR}")
 
+    analysis_t0 = time.perf_counter()
     complex_src = resolve_docked_complex_input(Path(args.docked_complex), structures_dir)
     complex_out = structures_dir / "step2_6_docked_complex.pdb"
 
@@ -2373,21 +2544,17 @@ def main() -> int:
     # Re-parse saved PDB for consistent chain IDs
     model = next(PDBParser(QUIET=True).get_structure("DOCKED_CLEAN", str(complex_out)).get_models())
 
-    # Resolve expected vaccine construct length & sequence (Step 2.5 metrics -> Step 2.3 components -> Step 2.4 FASTA)
+    # Resolve expected vaccine construct length & sequence
     expected_vac_len = 0
     expected_vac_seq: Optional[str] = None
-    if step25_metrics_path.exists():
-        try:
-            m25 = json.loads(step25_metrics_path.read_text(encoding="utf-8"))
-            expected_vac_len = int(
-                (m25.get("ramachandran_stats") or {}).get("total_residues")
-                or (m25.get("construct_architecture") or {}).get("length_aa")
-                or 0
-            )
-        except Exception:
-            expected_vac_len = 0
+    if m25:
+        expected_vac_len = int(
+            (m25.get("ramachandran_stats") or {}).get("total_residues")
+            or (m25.get("construct_architecture") or {}).get("length_aa")
+            or 0
+        )
     comp_csv = tables_dir / "step2_3_construct_components.csv"
-    if comp_csv.exists():
+    if cid and comp_csv.exists():
         with comp_csv.open("r", newline="", encoding="utf-8-sig") as fh:
             comp_rows = [
                 r for r in csv.DictReader(fh)
@@ -2398,14 +2565,17 @@ def main() -> int:
                 expected_vac_seq = "".join(str(r["sequence"]).strip().upper() for r in comp_rows)
                 if expected_vac_len == 0:
                     expected_vac_len = max(int(r["end_pos"]) for r in comp_rows)
-    if expected_vac_len == 0:
-        vac_pdb_ref = structures_dir / "step2_6_ligand_vaccine.pdb"
-        if not vac_pdb_ref.exists():
-            try:
-                vac_pdb_ref, _ = resolve_vaccine_pdb(structures_dir, args.vaccine_pdb)
-            except Exception:
-                pass
+
+    vac_pdb_ref = structures_dir / "step2_6_ligand_vaccine.pdb"
+    if not vac_pdb_ref.exists():
+        try:
+            vac_pdb_ref, _ = resolve_vaccine_pdb(structures_dir, args.vaccine_pdb)
+        except Exception:
+            pass
+    if expected_vac_len == 0 and vac_pdb_ref.exists():
         expected_vac_len = count_pdb_residues(vac_pdb_ref)
+    if not expected_vac_seq and vac_pdb_ref.exists():
+        expected_vac_seq = extract_pdb_sequence(vac_pdb_ref)
 
     rec_chains, lig_chains = detect_receptor_and_ligand_chains(
         model,
@@ -2415,7 +2585,26 @@ def main() -> int:
         hinted_ligand_chains=hinted_lig_chains,
         expected_vaccine_seq=expected_vac_seq,
     )
-    print(f"[Step 2.6] Analyzing interface: Receptor chains {rec_chains} <-> Vaccine chains {lig_chains} ...", flush=True)
+
+    # ENG-V2-21: Tier-3 exact sequence alignment of ligand chain against step2_3_mesv_constructs.fasta
+    if not cid:
+        docked_lig_seq = "".join(
+            _chain_sequence(ch) for ch in model.get_chains() if str(ch.id).strip() in set(lig_chains)
+        )
+        matched = match_sequence_to_step23_fasta(docked_lig_seq, step23_fasta)
+        if matched is None and expected_vac_seq:
+            matched = match_sequence_to_step23_fasta(expected_vac_seq, step23_fasta)
+        if matched:
+            cid, adj_name, matched_seq = matched
+            construct_id_source = "step2_3_fasta_alignment"
+            if expected_vac_len == 0:
+                expected_vac_len = len(matched_seq)
+        else:
+            cid = "UNKNOWN_CONSTRUCT"
+            adj_name = "Unknown"
+            construct_id_source = "unresolved"
+
+    print(f"[Step 2.6] Analyzing interface: Receptor chains {rec_chains} <-> Vaccine chains {lig_chains} (construct={cid}) ...", flush=True)
 
     interactions, stats = analyze_docking_interface(
         model,
@@ -2424,7 +2613,7 @@ def main() -> int:
         cutoff_angstrom=args.contact_cutoff,
     )
 
-    # Length-Integrity Gate on docked vaccine chain(s)
+    # BIO-V2-27: Length-Integrity Gate strictly against actual input ligand PDB / resolved construct length
     docked_resnums: Set[int] = set()
     for ch in model.get_chains():
         if str(ch.id).strip() in set(lig_chains):
@@ -2432,21 +2621,49 @@ def main() -> int:
                 if r.id[0] == " ":
                     docked_resnums.add(int(r.id[1]))
     docked_vac_aa = len(docked_resnums)
-    missing_nums = sorted(set(range(1, expected_vac_len + 1)) - docked_resnums) if expected_vac_len > 0 else []
-    missing_vac_aa = len(missing_nums)
+    if expected_vac_len > 0:
+        missing_nums = sorted(set(range(1, expected_vac_len + 1)) - docked_resnums)
+        missing_vac_aa = max(len(missing_nums), max(0, expected_vac_len - docked_vac_aa))
+        missing_pct = round(100.0 * missing_vac_aa / float(expected_vac_len), 2)
+    else:
+        missing_nums = []
+        missing_vac_aa = 0
+        missing_pct = 0.0
     missing_ranges = _compress_int_ranges(missing_nums)
 
     stats["expected_vaccine_aa"] = expected_vac_len
     stats["docked_vaccine_aa"] = docked_vac_aa
     stats["missing_vaccine_aa"] = missing_vac_aa
+    stats["missing_vaccine_pct"] = missing_pct
     stats["missing_residue_ranges"] = missing_ranges
 
     # BSA & PRODIGY binding affinity
     biophys = compute_bsa_and_prodigy(complex_out, model, rec_chains, lig_chains)
     stats.update(biophys)
 
-    # Domain-wise and chain-wise contact breakdowns
-    domain_contacts, chain_contacts = compute_domain_and_chain_breakdown(tables_dir, cid, interactions)
+    # Domain-wise and chain-wise contact breakdowns (disabled when cid == UNKNOWN_CONSTRUCT)
+    if cid != "UNKNOWN_CONSTRUCT":
+        domain_contacts, chain_contacts = compute_domain_and_chain_breakdown(tables_dir, cid, interactions)
+    else:
+        _, chain_contacts = compute_domain_and_chain_breakdown(tables_dir, cid, interactions)
+        domain_contacts = {}
+
+    # BIO-V2-29: Adjuvant engagement and TLR4 (Chain A) / MD-2 (Chain C) contact accounting
+    adjuvant_contacts = int((domain_contacts.get("Adjuvant") or {}).get("interface_pairs", 0))
+    adjuvant_engaged = adjuvant_contacts > 0
+    tlr4_chain_a_contacts = int((chain_contacts.get("A") or {}).get("interface_pairs", 0))
+    md2_chain_c_contacts = int((chain_contacts.get("C") or {}).get("interface_pairs", 0))
+    stats["adjuvant_engaged"] = adjuvant_engaged
+    stats["adjuvant_contacts"] = adjuvant_contacts
+    stats["tlr4_chain_a_contacts"] = tlr4_chain_a_contacts
+    stats["md2_chain_c_contacts"] = md2_chain_c_contacts
+
+    # BIO-V2-28: Steric clash reliability stamping
+    heavy_clashes = int(stats["interchain_heavy_atom_clashes"])
+    affinity_reliability = "UNREFINED_CLASH_ESTIMATE" if heavy_clashes > 0 else "STANDARD_ESTIMATE"
+    stats["affinity_reliability"] = affinity_reliability
+
+    analysis_seconds = round(time.perf_counter() - analysis_t0, 3)
 
     receptor_label = resolve_receptor_label(args.receptor_pdb_id, args.receptor_name)
     iface_csv = tables_dir / "step2_6_interface_interactions.csv"
@@ -2474,6 +2691,8 @@ def main() -> int:
             }
         ],
     )
+
+    render_t0 = time.perf_counter()
     generate_docking_figure(
         fig_path,
         fig_svg_path,
@@ -2499,6 +2718,7 @@ def main() -> int:
         receptor_label,
         args.server_name,
         args.docking_score,
+        render_mode=args.render_mode,
     )
     if renderer_used is None:
         renderer_used = _try_render_3d_cartoon_tier2_browser(
@@ -2515,20 +2735,52 @@ def main() -> int:
             interactions,
         )
         renderer_used = "matplotlib_smooth_ribbon_fallback"
+    render_seconds = round(time.perf_counter() - render_t0, 3)
 
     warnings_list: List[str] = []
-    if missing_vac_aa > 0:
+    if cid == "UNKNOWN_CONSTRUCT":
         warnings_list.append(
-            f"Docked vaccine chain is truncated: {docked_vac_aa}/{expected_vac_len} aa present "
-            f"({missing_vac_aa} missing residues at positions: {missing_ranges})."
+            "UNRESOLVED_CONSTRUCT_ID: Construct identity could not be resolved from --construct-id, "
+            "step2_5_metrics.json, or exact sequence alignment against step2_3_mesv_constructs.fasta; domain mapping disabled."
         )
-    if stats["interchain_heavy_atom_clashes"] > 0:
+    if missing_pct > 10.0:
         warnings_list.append(
-            f"Detected {stats['interchain_heavy_atom_clashes']} interchain heavy-atom steric clash(es) (< 2.2 A) "
-            f"(min distance = {stats['min_interface_distance_angstrom']} A); rigid-body refinement/energy minimization recommended."
+            f"FAIL_TRUNCATED_COMPLEX: Docked vaccine chain is severely truncated ({docked_vac_aa}/{expected_vac_len} aa; "
+            f"{missing_vac_aa} missing = {missing_pct}%, > 10.0% cutoff; ranges: {missing_ranges})."
+        )
+    elif missing_pct >= 1.0:
+        warnings_list.append(
+            f"WARN_PARTIAL_TRUNCATION: Docked vaccine chain is partially truncated ({docked_vac_aa}/{expected_vac_len} aa; "
+            f"{missing_vac_aa} missing = {missing_pct}%; ranges: {missing_ranges})."
+        )
+    elif missing_vac_aa > 0:
+        warnings_list.append(
+            f"Docked vaccine chain has minor missing residues: {docked_vac_aa}/{expected_vac_len} aa present "
+            f"({missing_vac_aa} missing = {missing_pct}%; ranges: {missing_ranges})."
+        )
+    if heavy_clashes > 0:
+        warnings_list.append(
+            f"UNREFINED_CLASH_ESTIMATE: Detected {heavy_clashes} interchain heavy-atom steric clash(es) (< 2.2 A, "
+            f"min distance = {stats['min_interface_distance_angstrom']} A). Energy minimization (OpenMM) or "
+            f"HADDOCK 2.4 water refinement is required before citing PRODIGY ΔG ({stats['delta_g_kcal_mol']} kcal/mol) "
+            f"or Kd ({stats['kd_molar']:.3e} M)."
         )
     if stats["interchain_ca_clashes"] > 0:
         warnings_list.append(f"Detected {stats['interchain_ca_clashes']} interchain CA-CA clash(es) (< 2.0 A).")
+
+    # BIO-V2-29: Blind pose / non-canonical interface check
+    rmsd_val: Optional[float] = None
+    if args.ligand_rmsd is not None:
+        try:
+            rmsd_val = float(re.sub(r"[^0-9.\-]", "", str(args.ligand_rmsd)))
+        except ValueError:
+            rmsd_val = None
+    if (rmsd_val is not None and rmsd_val > 15.0) or (cid != "UNKNOWN_CONSTRUCT" and adjuvant_contacts == 0):
+        warnings_list.append(
+            f"BLIND_POSE_NON_CANONICAL_INTERFACE: ligand_rmsd={rmsd_val if rmsd_val is not None else 'N/A'} A, "
+            f"adjuvant_contacts={adjuvant_contacts}, tlr4_chain_a_contacts={tlr4_chain_a_contacts}, "
+            f"md2_chain_c_contacts={md2_chain_c_contacts}."
+        )
 
     qc_pass = stats["interface_residue_pairs"] >= 5 and (stats["hydrogen_bonds"] + stats["salt_bridges"]) >= 2
     if not qc_pass:
@@ -2537,8 +2789,15 @@ def main() -> int:
             f"H-bonds+salt={stats['hydrogen_bonds'] + stats['salt_bridges']})."
         )
 
-    run_status = "PASS" if qc_pass else "WARN"
-    qc_status = "WARN" if (not qc_pass or missing_vac_aa > 0) else "PASS"
+    if missing_pct > 10.0:
+        run_status = "FAIL_TRUNCATED_COMPLEX"
+        qc_status = "FAIL"
+    elif heavy_clashes > 0:
+        run_status = "PASS" if qc_pass else "WARN"
+        qc_status = "WARN_UNREFINED_CLASHES"
+    else:
+        run_status = "PASS" if qc_pass else "WARN"
+        qc_status = "WARN" if (not qc_pass or missing_vac_aa > 0) else "PASS"
 
     params_dict: Dict[str, Any] = {
         "docking_server": args.server_name,
@@ -2549,7 +2808,10 @@ def main() -> int:
         "salt_bridge_cutoff_angstrom": 4.0,
         "hdock_chains_autofixed": hdock_autofixed,
         "renderer_used": renderer_used,
+        "render_mode": args.render_mode,
         "force_dock_flexible": bool(args.force_dock_flexible),
+        "exploratory_override": bool(args.exploratory_override),
+        "construct_id_source": construct_id_source,
         "step2_5_fold_status": step25_fold_status,
         "step2_5_structure_source": step25_structure_source,
         "step2_5_docking_permitted": step25_docking_permitted,
@@ -2570,6 +2832,15 @@ def main() -> int:
         "adjuvant_name": adj_name,
         "receptor": receptor_label,
         "renderer_used": renderer_used,
+        "exploratory_override": bool(args.exploratory_override),
+        "exploratory_caveat": "EXPLORATORY_NOT_FOR_PUBLICATION" if args.exploratory_override else "",
+        "affinity_reliability": affinity_reliability,
+        "adjuvant_engaged": adjuvant_engaged,
+        "adjuvant_contacts": adjuvant_contacts,
+        "tlr4_chain_a_contacts": tlr4_chain_a_contacts,
+        "md2_chain_c_contacts": md2_chain_c_contacts,
+        "analysis_seconds": analysis_seconds,
+        "render_seconds": render_seconds,
         "input_docked_complex": str(complex_src),
         "parameters": params_dict,
         "docking_stats": stats,
@@ -2589,6 +2860,15 @@ def main() -> int:
         },
         "warnings": warnings_list,
     }
+    attach_stage2_telemetry(
+        metrics_payload,
+        start_time=start_time,
+        fallbacks_used=(["exploratory_override"] if args.exploratory_override else []),
+        step_id="step2_6",
+        run_dir=run_dir,
+        summary=f"{receptor_label}+{cid}: qc={qc_status}, pairs={stats['interface_residue_pairs']}, clashes={heavy_clashes}",
+        input_files=[complex_src],
+    )
     metrics_path.write_text(json.dumps(metrics_payload, indent=2), encoding="utf-8")
 
     # Update captions.json

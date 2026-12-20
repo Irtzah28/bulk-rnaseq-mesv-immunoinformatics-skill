@@ -30,10 +30,17 @@ import math
 import random
 import re
 import sys
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+from stage2_schema import STAGE2_FILES, attach_stage2_telemetry
 
 try:
     import matplotlib
@@ -91,11 +98,15 @@ DEFAULT_AVOID_MOTIFS: Dict[str, str] = {
 }
 
 BASELINE_METHOD_NAME = "deterministic_uniform_nonrare_synonymous_w_ge_0.10"
-ECOLI_RARE_CODONS = {"AGG", "AGA", "ATA", "CTA", "CGA", "CCC"}
+# Standard E. coli K-12 low-weight / rare codons (w_i < 0.20)
+ECOLI_RARE_CODONS = {
+    codon for codon, w in CODON_TO_WEIGHT.items() if w < 0.20
+}
+LOW_WEIGHT_THRESHOLD = 0.20
 
 
 def compute_rare_codon_fraction(dna: str) -> float:
-    """Fraction of sense codons belonging to E. coli rare codons (AGG, AGA, AUA, CUA, CGA, CCC)."""
+    """BIO-V2-33: Fraction of sense codons with E. coli K-12 relative adaptiveness w_i < 0.20."""
     dna_u = re.sub(r"[^ACGT]", "", dna.upper()).replace("U", "T")
     total = 0
     rare = 0
@@ -104,7 +115,8 @@ def compute_rare_codon_fraction(dna: str) -> float:
         if codon in STOP_CODONS:
             break
         total += 1
-        if codon in ECOLI_RARE_CODONS:
+        w = CODON_TO_WEIGHT.get(codon)
+        if w is not None and w < LOW_WEIGHT_THRESHOLD:
             rare += 1
     return round(rare / max(1, total), 4)
 MRNA_5P_WINDOW_NT = 54
@@ -322,11 +334,96 @@ def compute_sequence_qc_metrics(
 
     return {
         "mrna_5p_dG_kcal_mol": compute_mrna_5p_dg(dna_u, window_nt=mrna_5p_window_nt),
+        "gc_5p_window_pct": compute_gc_pct(dna_u[:mrna_5p_window_nt]),
         "homopolymer_runs_ge6": homopolymer_runs,
         "chi_site_gctggtgg_count": chi_sites,
         "low_weight_codons_lt_0_2": low_weight_count,
         "low_weight_codon_clusters": low_weight_clusters,
     }
+
+
+def break_tandem_low_weight_clusters(
+    codons: List[str],
+    protein_seq: str,
+) -> int:
+    """BIO-V2-33: Replace codons inside tandem (>=2) low-weight (w < 0.20) clusters with higher-w synonymous codons."""
+    subs = 0
+    for ci in range(1, len(codons)):
+        w_prev = CODON_TO_WEIGHT.get(codons[ci - 1], 1.0)
+        w_cur = CODON_TO_WEIGHT.get(codons[ci], 1.0)
+        if w_prev < LOW_WEIGHT_THRESHOLD and w_cur < LOW_WEIGHT_THRESHOLD:
+            # Prefer upgrading the codon with the highest-weight synonymous alternative
+            best_target: Optional[Tuple[float, int, str]] = None
+            for idx in (ci, ci - 1):
+                aa = protein_seq[idx]
+                cur_c = codons[idx]
+                for alt_c, alt_w in ECOLI_K12_WEIGHTS[aa].items():
+                    if alt_c != cur_c and alt_w >= LOW_WEIGHT_THRESHOLD:
+                        if best_target is None or alt_w > best_target[0]:
+                            best_target = (alt_w, idx, alt_c)
+            if best_target is not None:
+                _, idx, alt_c = best_target
+                codons[idx] = alt_c
+                subs += 1
+    return subs
+
+
+def break_homopolymer_runs(
+    codons: List[str],
+    protein_seq: str,
+    avoid_motifs: Dict[str, str],
+    prefer_non_rare: bool = True,
+    max_iters: int = 80,
+) -> int:
+    """BIO-V2-34: Break >=6 nt homopolymer runs (AAAAAA, TTTTTT, GGGGGG, CCCCCC) via synonymous substitutions."""
+    hp_re = re.compile(r"(A{6,}|T{6,}|G{6,}|C{6,})")
+
+    def _hp_cost(seq: str) -> Tuple[int, int]:
+        runs = hp_re.findall(seq)
+        return (sum(len(r) - 5 for r in runs), max((len(r) for r in runs), default=0))
+
+    subs = 0
+    for _ in range(max_iters):
+        dna = "".join(codons) + "TAA"
+        m = hp_re.search(dna)
+        if not m:
+            break
+        cur_excess, cur_maxlen = _hp_cost(dna)
+        cur_motif_cnt = len(find_avoided_motifs(dna, avoid_motifs))
+        start_nt, end_nt = m.start(), m.end()
+        c_start = max(0, start_nt // 3)
+        c_end = min(len(codons) - 1, (end_nt - 1) // 3)
+        best_choice: Optional[Tuple[int, int, int, float, int, str]] = None
+        for ci in range(c_start, c_end + 1):
+            aa = protein_seq[ci]
+            cur_c = codons[ci]
+            for alt_c, alt_w in sorted(ECOLI_K12_WEIGHTS[aa].items(), key=lambda kv: -kv[1]):
+                if alt_c == cur_c:
+                    continue
+                if prefer_non_rare and alt_w < LOW_WEIGHT_THRESHOLD:
+                    continue
+                trial = codons.copy()
+                trial[ci] = alt_c
+                trial_dna = "".join(trial) + "TAA"
+                new_excess, new_maxlen = _hp_cost(trial_dna)
+                if not (new_excess < cur_excess or new_maxlen < cur_maxlen):
+                    continue
+                if len(find_avoided_motifs(trial_dna, avoid_motifs)) > cur_motif_cnt:
+                    continue
+                # Avoid creating a tandem low-weight cluster
+                w_left = CODON_TO_WEIGHT.get(trial[ci - 1], 1.0) if ci > 0 else 1.0
+                w_right = CODON_TO_WEIGHT.get(trial[ci + 1], 1.0) if ci + 1 < len(trial) else 1.0
+                cluster_pen = 1 if (alt_w < LOW_WEIGHT_THRESHOLD and (w_left < LOW_WEIGHT_THRESHOLD or w_right < LOW_WEIGHT_THRESHOLD)) else 0
+                cand_key = (-cluster_pen, -(new_excess), -(new_maxlen), alt_w)
+                if best_choice is None or cand_key > best_choice[:4]:
+                    best_choice = (*cand_key, ci, alt_c)
+        if best_choice is not None:
+            _, _, _, _, ci, alt_c = best_choice
+            codons[ci] = alt_c
+            subs += 1
+        else:
+            break
+    return subs
 
 
 def optimize_sequence_jcat(
@@ -398,6 +495,8 @@ def optimize_sequence_jcat(
         if not fixed_any:
             break
 
+    substitutions += break_tandem_low_weight_clusters(codons, protein_seq)
+    substitutions += break_homopolymer_runs(codons, protein_seq, avoid_motifs, prefer_non_rare=True)
     return codons, substitutions
 
 
@@ -516,6 +615,8 @@ def optimize_sequence_harmonized(
         if not fixed_any:
             break
 
+    substitutions += break_tandem_low_weight_clusters(codons, protein_seq)
+    substitutions += break_homopolymer_runs(codons, protein_seq, avoid_motifs, prefer_non_rare=True)
     return "".join(codons) + "TAA", substitutions
 
 
@@ -731,6 +832,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> int:
+    start_time = time.perf_counter()
     args = parse_args()
     run_dir = Path(args.run_dir)
     seqs_dir = run_dir / "sequences"
@@ -817,6 +919,7 @@ def main() -> int:
         "rare_codon_fraction": rare_codon_fraction,
         "baseline_gc_pct": base_gc,
         "optimized_gc_pct": opt_gc,
+        "gc_5p_window_pct": qc_metrics["gc_5p_window_pct"],
         "motif_avoidance_substitutions": avoidance_subs,
         "internal_cloning_sites_remaining": len(remaining_motifs),
         "translation_verified_100pct": translation_exact,
@@ -846,6 +949,9 @@ def main() -> int:
         domain_bands=domain_bands,
     )
 
+    gc_low, gc_high = (45.0, 58.0) if resolved_cai_mode == "harmonized" else (30.0, 70.0)
+    gc_target_range_str = f"{gc_low:.1f}-{gc_high:.1f}"
+
     warnings: List[str] = []
     if qc_metrics["mrna_5p_dG_kcal_mol"] < MRNA_5P_DG_WARN_THRESHOLD:
         warnings.append(
@@ -855,12 +961,22 @@ def main() -> int:
         )
     if opt_cai < args.min_cai:
         warnings.append(f"Optimized CAI ({opt_cai:.4f}) is below target threshold ({args.min_cai:.2f}).")
-    if not (30.0 <= opt_gc <= 70.0):
-        warnings.append(f"Optimized GC content ({opt_gc:.2f}%) is outside the 30.0%–70.0% target range.")
+    if not (gc_low <= opt_gc <= gc_high):
+        warnings.append(f"Optimized GC content ({opt_gc:.2f}%) is outside the {gc_low:.1f}%–{gc_high:.1f}% target range.")
+    if qc_metrics["low_weight_codon_clusters"] >= 1:
+        warnings.append(
+            f"Detected {qc_metrics['low_weight_codon_clusters']} tandem low-weight codon cluster(s) "
+            "(>= 2 consecutive codons with w_i < 0.20), which may cause ribosome pausing."
+        )
+    if qc_metrics["homopolymer_runs_ge6"] >= 1:
+        warnings.append(
+            f"Detected {qc_metrics['homopolymer_runs_ge6']} homopolymer run(s) (>= 6 nt: AAAAAA/TTTTTT/GGGGGG/CCCCCC), "
+            "which may increase polymerase slippage or synthesis difficulty."
+        )
     if remaining_motifs:
         warnings.append(f"Unresolved avoided motifs remaining: {', '.join(sorted(remaining_motifs.keys()))}.")
 
-    qc_pass = (opt_cai >= args.min_cai) and (30.0 <= opt_gc <= 70.0) and translation_exact and (len(remaining_motifs) == 0)
+    qc_pass = (opt_cai >= args.min_cai) and (gc_low <= opt_gc <= gc_high) and translation_exact and (len(remaining_motifs) == 0)
     run_status = "PASS" if qc_pass else "WARN"
 
     fig_caption = (
@@ -868,8 +984,9 @@ def main() -> int:
         f"({len(optimized_dna)} bp including {'C-terminal 6xHis-tag + ' if use_his else ''}stop codon; "
         f"method: {source_mode}; baseline: {BASELINE_METHOD_NAME}). Panel A shows the sliding-window Codon Adaptation Index (CAI) "
         f"improvement from baseline ({base_cai:.4f}) to optimized CDS ({opt_cai:.4f}; benchmark >= 0.80) across shaded construct domains. "
-        f"Panel B displays the sliding-window GC content profile (optimized GC = {opt_gc:.2f}%, within "
-        f"the 30%–70% expression window; {len(remaining_motifs)} internal cloning-site/RBS conflicts; "
+        f"Panel B displays the sliding-window GC content profile (optimized GC = {opt_gc:.2f}%, target "
+        f"{gc_low:.1f}%–{gc_high:.1f}%, 5' {MRNA_5P_WINDOW_NT}-nt window GC = {qc_metrics['gc_5p_window_pct']:.2f}%; "
+        f"{len(remaining_motifs)} internal cloning-site/RBS conflicts; "
         f"5' mRNA dG = {qc_metrics['mrna_5p_dG_kcal_mol']:.2f} kcal/mol)."
     )
 
@@ -884,6 +1001,7 @@ def main() -> int:
         "cai": opt_cai,
         "rare_codon_fraction": rare_codon_fraction,
         "gc_content": opt_gc,
+        "gc_5p_window_pct": qc_metrics["gc_5p_window_pct"],
         "internal_restriction_site_counts": internal_site_counts,
         "parameters": {
             "host_organism": "Escherichia coli (strain K-12)",
@@ -893,7 +1011,7 @@ def main() -> int:
             "balanced_sampling": bool(args.balanced_sampling),
             "includes_6xHis_tag": use_his,
             "min_cai_threshold": args.min_cai,
-            "gc_target_range_pct": "30.0-70.0",
+            "gc_target_range_pct": gc_target_range_str,
             "mrna_5p_window_nt": MRNA_5P_WINDOW_NT,
             "avoided_motifs": list(DEFAULT_AVOID_MOTIFS.keys()),
         },
@@ -914,6 +1032,13 @@ def main() -> int:
             "summary_markdown": str(summary_md_path),
         },
     }
+    attach_stage2_telemetry(
+        metrics_payload,
+        start_time=start_time,
+        step_id="step2_7",
+        run_dir=run_dir,
+        summary=f"{cid}: CAI={opt_cai:.4f}, GC={opt_gc:.2f}%, rare={rare_codon_fraction:.4f}, hp={qc_metrics['homopolymer_runs_ge6']}",
+    )
     metrics_path.write_text(json.dumps(metrics_payload, indent=2), encoding="utf-8")
 
     # Update captions.json

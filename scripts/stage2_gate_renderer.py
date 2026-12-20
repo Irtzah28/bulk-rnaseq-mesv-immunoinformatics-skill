@@ -20,6 +20,8 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Sequence
 
+from stage2_schema import STAGE2_FILES, STAGE2_KEYS
+
 SUPPORTED_GATES: tuple[str, ...] = (
     "step2_1c",
     "step2_1d",
@@ -74,8 +76,8 @@ def _cell(val: Any) -> str:
 
 
 def render_step2_1c(run_dir: Path) -> str:
-    m = _load_json(run_dir / "metrics" / "step2_1c_metrics.json")
-    rows = _load_csv(run_dir / "tables" / "step2_1c_antigen_screening.csv")
+    m = _load_json(run_dir / STAGE2_FILES["step2_1c_metrics_json"])
+    rows = _load_csv(run_dir / STAGE2_FILES["step2_1c_csv"])
     c = m.get("counts") or {}
     n_pass = sum(1 for r in rows if r.get("status") == "PASS")
     n_fail = sum(1 for r in rows if r.get("status") != "PASS")
@@ -102,8 +104,8 @@ def render_step2_1c(run_dir: Path) -> str:
 
 
 def render_step2_1d(run_dir: Path) -> str:
-    m = _load_json(run_dir / "metrics" / "step2_1d_metrics.json")
-    dossier = _load_csv_optional(run_dir / "tables" / "step2_1d_target_selection_dossier.csv")
+    m = _load_json(run_dir / STAGE2_FILES["step2_1d_metrics_json"])
+    dossier = _load_csv_optional(run_dir / STAGE2_FILES["step2_1d_dossier_csv"])
     if not dossier:
         dossier = _load_csv_optional(run_dir / "tables" / "step2_1d_target_dossier.csv")
     if not dossier:
@@ -115,10 +117,34 @@ def render_step2_1d(run_dir: Path) -> str:
         if str(r.get("dossier_decision") or r.get("curation_decision") or r.get("status") or "").upper()
         in {"EXPORT_PRIORITY", "PASS", "RECOMMENDED", "INCLUDE"}
     ]
+    caution_rows = [
+        r for r in dossier
+        if r not in rec_rows
+        and str(r.get("dossier_decision") or r.get("curation_decision") or r.get("status") or "").upper()
+        in {"CAUTION", "WARN", "HOLD_CAUTION"}
+    ]
     excl_rows = [r for r in dossier if r not in rec_rows]
 
-    if "curated_priority_exported" in c:
-        _assert_equal("step2_1d curated_priority_exported vs dossier recommended", len(rec_rows), int(c["curated_priority_exported"]))
+    inc_key = STAGE2_KEYS["include_caution"]
+    exp_key = STAGE2_KEYS["curated_priority_exported"]
+    include_caution = m.get(inc_key)
+    if include_caution is None:
+        include_caution = (m.get("parameters") or {}).get(inc_key)
+
+    if exp_key in c:
+        exported_val = int(c[exp_key])
+        if include_caution is True:
+            expected_exported = len(rec_rows) + len(caution_rows)
+            _assert_equal("step2_1d curated_priority_exported vs INCLUDE+CAUTION", expected_exported, exported_val)
+        elif include_caution is False:
+            _assert_equal("step2_1d curated_priority_exported vs dossier recommended", len(rec_rows), exported_val)
+        else:
+            valid_counts = {len(rec_rows), len(rec_rows) + len(caution_rows)}
+            if exported_val not in valid_counts:
+                raise AssertionError(
+                    f"ARITHMETIC MISMATCH [step2_1d curated_priority_exported vs dossier recommended]: "
+                    f"{len(rec_rows)} != {exported_val} (INCLUDE={len(rec_rows)}, INCLUDE+CAUTION={len(rec_rows) + len(caution_rows)})"
+                )
     _assert_equal("step2_1d recommended + excluded vs dossier total", len(rec_rows) + len(excl_rows), len(dossier))
 
     lines = [
@@ -174,9 +200,9 @@ def render_step2_1d(run_dir: Path) -> str:
 
 
 def render_step2_2a(run_dir: Path) -> str:
-    m = _load_json(run_dir / "metrics" / "step2_2a_metrics.json")
-    pp_rows = _load_csv(run_dir / "tables" / "step2_2a_per_protein_summary.csv")
-    uniq_rows = _load_csv(run_dir / "tables" / "step2_2a_unique_epitopes.csv")
+    m = _load_json(run_dir / STAGE2_FILES["step2_2a_metrics_json"])
+    pp_rows = _load_csv(run_dir / STAGE2_FILES["step2_2a_per_protein_csv"])
+    uniq_rows = _load_csv(run_dir / STAGE2_FILES["step2_2a_unique_csv"])
     c = m.get("counts") or {}
 
     sum_mhc1 = sum(int(r.get("unique_mhc_i_epitopes") or 0) for r in pp_rows)
@@ -211,14 +237,26 @@ def render_step2_2a(run_dir: Path) -> str:
 
 
 def render_step2_2b(run_dir: Path) -> str:
-    m = _load_json(run_dir / "metrics" / "step2_2b_metrics.json")
-    all_rows = _load_csv(run_dir / "tables" / "step2_2b_all_epitopes_screened.csv")
+    m = _load_json(run_dir / STAGE2_FILES["step2_2b_metrics_json"])
+    raw_path = run_dir / STAGE2_FILES["step2_2b_raw_csv"]
+    passed_path = run_dir / STAGE2_FILES["step2_2b_passed_csv"]
+    legacy_path = run_dir / "tables" / "step2_2b_all_epitopes_screened.csv"
+
+    using_passed_only = False
+    if raw_path.exists():
+        all_rows = _load_csv(raw_path)
+    elif passed_path.exists():
+        all_rows = _load_csv(passed_path)
+        using_passed_only = True
+    else:
+        all_rows = _load_csv(legacy_path)
     c = m.get("counts") or {}
 
     n_total = len(all_rows)
     n_pass = sum(1 for r in all_rows if r.get("final_status") == "PASS")
     n_fail = n_total - n_pass
-    _assert_equal("step2_2b all_rows vs input_unique_epitopes", n_total, int(c.get("input_unique_epitopes", n_total)))
+    if not using_passed_only:
+        _assert_equal("step2_2b all_rows vs input_unique_epitopes", n_total, int(c.get("input_unique_epitopes", n_total)))
     _assert_equal("step2_2b passed rows vs final_passed_total", n_pass, int(c.get("final_passed_total", n_pass)))
 
     cls_counts = {}
@@ -245,16 +283,19 @@ def render_step2_2b(run_dir: Path) -> str:
 
 
 def render_step2_2c(run_dir: Path) -> str:
-    m = _load_json(run_dir / "metrics" / "step2_2c_metrics.json")
-    sel_rows = _load_csv(run_dir / "tables" / "step2_2c_master_selected_epitopes.csv")
+    m = _load_json(run_dir / STAGE2_FILES["step2_2c_metrics_json"])
+    sel_rows = _load_csv(run_dir / STAGE2_FILES["step2_2c_master_csv"])
     c = m.get("counts") or {}
-    m22d = _load_json_optional(run_dir / "metrics" / "step2_2d_metrics.json")
+    m22d = _load_json_optional(run_dir / STAGE2_FILES["step2_2d_metrics_json"])
     wc = m22d.get("world_coverage") or {}
 
     _assert_equal("step2_2c selected rows vs total_selected_epitopes", len(sel_rows), int(c.get("total_selected_epitopes", len(sel_rows))))
-    n_ctl = sum(1 for r in sel_rows if "mhc-i" in str(r.get("epitope_type", "")).lower())
-    n_htl = sum(1 for r in sel_rows if "mhc-ii" in str(r.get("epitope_type", "")).lower())
-    n_b = sum(1 for r in sel_rows if "b-cell" in str(r.get("epitope_type", "")).lower() or "bcell" in str(r.get("epitope_type", "")).lower())
+    ctl_tokens = {"MHC-I", "MHC_I", "CTL"}
+    htl_tokens = {"MHC-II", "MHC_II", "HTL"}
+    bcell_tokens = {"LINEAR-B-CELL", "LINEAR_B_CELL", "B-CELL", "BCELL"}
+    n_ctl = sum(1 for r in sel_rows if str(r.get("epitope_type", "")).strip().upper() in ctl_tokens)
+    n_htl = sum(1 for r in sel_rows if str(r.get("epitope_type", "")).strip().upper() in htl_tokens)
+    n_b = sum(1 for r in sel_rows if str(r.get("epitope_type", "")).strip().upper() in bcell_tokens)
     _assert_equal("step2_2c class sum vs selected total", n_ctl + n_htl + n_b, len(sel_rows))
 
     cov_str = (
@@ -283,22 +324,40 @@ def render_step2_2c(run_dir: Path) -> str:
 
 
 def _render_construct_comparison(run_dir: Path, gate: str) -> str:
-    m23 = _load_json_optional(run_dir / "metrics" / "step2_3_metrics.json")
-    arch_rows = _load_csv_optional(run_dir / "tables" / "step2_3_construct_architecture.csv")
-    eval_rows = _load_csv_optional(run_dir / "tables" / "step2_4_construct_evaluation.csv")
-    m24 = _load_json_optional(run_dir / "metrics" / "step2_4_metrics.json")
+    m23 = _load_json_optional(run_dir / STAGE2_FILES["step2_3_metrics_json"])
+    arch_rows = _load_csv_optional(run_dir / STAGE2_FILES["step2_3_arch_csv"])
+    eval_rows = _load_csv_optional(run_dir / STAGE2_FILES["step2_4_eval_csv"])
+    m24 = _load_json_optional(run_dir / STAGE2_FILES["step2_4_metrics_json"])
+    j_sum = m23.get("junction_audit_summary") or {}
 
     if gate == "step2_3":
         if not m23 or not arch_rows:
             raise FileNotFoundError("step2_3_metrics.json or step2_3_construct_architecture.csv missing.")
         _assert_equal("step2_3 constructs_assembled vs arch_rows", len(arch_rows), int((m23.get("counts") or {}).get("constructs_assembled", len(arch_rows))))
-    else:
-        if not m24 or not eval_rows:
-            raise FileNotFoundError("step2_4_metrics.json or step2_4_construct_evaluation.csv missing.")
-        _assert_equal("step2_4 total_constructs_evaluated vs eval_rows", len(eval_rows), int((m24.get("counts") or {}).get("total_constructs_evaluated", len(eval_rows))))
+        lines = [
+            "### Gate 2.3: Construct Assembly Summary",
+            "",
+            "| Construct | Adjuvant | Length | Junction Hits | Status / Reason |",
+            "| :--- | :--- | :---: | :---: | :--- |",
+        ]
+        for r in arch_rows:
+            cid = r.get("construct_id", "-")
+            length = r.get("length_aa") or r.get("total_length_aa") or "-"
+            j_hits = r.get("junction_total_hits")
+            if j_hits is None and cid in j_sum:
+                js = j_sum[cid]
+                j_hits = int(js.get("junction_allergen_hits", 0)) + int(js.get("junction_toxin_hits", 0)) + int(js.get("junction_human_mimicry_hits", 0))
+            status = r.get("overall_status") or "ASSEMBLED"
+            reason = r.get("evaluation_notes") or r.get("biological_rationale") or "-"
+            lines.append(
+                f"| **{ _cell(cid) }** | {_cell(r.get('adjuvant_name'))} | {_cell(length)} | "
+                f"{_cell(j_hits)} | `{_cell(status)}`: {_cell(reason)} |"
+            )
+        return "\n".join(lines)
 
-    rows = eval_rows if eval_rows else arch_rows
-    j_sum = m23.get("junction_audit_summary") or {}
+    if not m24 or not eval_rows:
+        raise FileNotFoundError("step2_4_metrics.json or step2_4_construct_evaluation.csv missing.")
+    _assert_equal("step2_4 total_constructs_evaluated vs eval_rows", len(eval_rows), int((m24.get("counts") or {}).get("total_constructs_evaluated", len(eval_rows))))
 
     lines = [
         f"### Gate {gate.replace('step2_', '2.')}: Construct Comparison Table",
@@ -306,7 +365,7 @@ def _render_construct_comparison(run_dir: Path, gate: str) -> str:
         "| Construct | Adjuvant | Length | MW (kDa) | pI | Instability | GRAVY | Unpaired Cys | Junction Hits | Status / Reason |",
         "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |",
     ]
-    for r in rows:
+    for r in eval_rows:
         cid = r.get("construct_id", "-")
         length = r.get("length_aa") or r.get("total_length_aa") or "-"
         j_hits = r.get("junction_total_hits")
@@ -351,16 +410,31 @@ def render_step2_7(run_dir: Path) -> str:
 
 
 def render_step2_8(run_dir: Path) -> str:
-    m = _load_json(run_dir / "metrics" / "step2_8_metrics.json")
+    m = _load_json(run_dir / STAGE2_FILES["step2_8_metrics_json"])
     cs = m.get("cloning_stats") or {}
     p = m.get("parameters") or {}
     nc = m.get("ncoi_residue2_check") or {}
+    orf_key = STAGE2_KEYS["orf_in_frame_verified"]
+    orf_val: Any = None
+    for cand_key in (orf_key, "in_frame_orf_verified", "in_frame_orf", "orf_verified"):
+        if cand_key in cs and cs[cand_key] is not None:
+            orf_val = cs[cand_key]
+            break
+        if cand_key in m and m[cand_key] is not None:
+            orf_val = m[cand_key]
+            break
+    if isinstance(orf_val, bool):
+        orf_str = "True" if orf_val else "False"
+    elif orf_val is None or str(orf_val).strip() == "":
+        orf_str = "Unknown"
+    else:
+        orf_str = str(orf_val).strip()
     return "\n".join([
         "### Gate 2.8: In-Silico Cloning & Plasmid Verification",
         "",
         f"- **Construct:** `{m.get('construct_id')}` | **Vector:** `{p.get('vector_name')}` | **Status:** `{m.get('qc_status')}`",
         f"- **Recombinant Plasmid:** `{cs.get('recombinant_plasmid_bp')} bp` | **Insert CDS:** `{cs.get('insert_cds_bp')} bp` | **5'/3' Enzymes:** `{p.get('enzyme_5p')}` / `{p.get('enzyme_3p')}`",
-        f"- **In-Frame ORF:** `{cs.get('in_frame_orf_verified')}` | **NcoI Residue-2 Check:** `{nc.get('residue2_aa', '-')}` (compatible=`{nc.get('ncoi_compatible_residue2', '-')}`)",
+        f"- **In-Frame ORF:** `{orf_str}` | **NcoI Residue-2 Check:** `{nc.get('residue2_aa', '-')}` (compatible=`{nc.get('ncoi_compatible_residue2', '-')}`)",
     ])
 
 

@@ -4,4 +4,5 @@ matplotlib>=3.7.0
 requests>=2.31.0
 pydeseq2>=0.4.11
 biopython>=1.83
+pymupdf>=1.24.0
 pymol-open-source-whl==3.2.0.3

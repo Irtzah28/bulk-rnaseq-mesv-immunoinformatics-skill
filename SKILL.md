@@ -252,33 +252,25 @@ Every run MUST use a single `--run-dir` / `--output-dir` (e.g., `results/GSE5277
 * **API & Scientific Standard:** Live-fetches and caches the official **Human Protein Atlas + GTEx Consensus Tissue TSV** (`rna_tissue_consensus.tsv.zip`) and **HPA Blood/Immune-Cell TSV** (`rna_immune_cell.tsv.zip`) in `<run_dir>/data/`. Evaluates exact baseline `nTPM` across 6 life-critical organs (`heart muscle`, `cerebral cortex`, `liver`, `kidney`, `lung`, `bone marrow`), stratifies healthy blood/immune-cell expression, and records direct HPA Tissue IHC & Immune Atlas links. Never fabricates `0.0` for missing genes (`UNVERIFIED` targets are excluded by default).
 * **QC Gate & Post-Step:** Inspect `metrics/step2_1b_metrics.json` (proceed to Step 2.1c only if `safe_targets_passed >= 1`, exported to `tables/step2_1b_safe_ectodomains.fasta`), write `metrics/step2_1b_summary.md` strictly from `step2_1b_metrics.json`, and refresh the **Stage 2 Dashboard** via `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
 
-### Step 2.1c: Parent Ectodomain Antigenicity, Allergenicity & Toxicity Screening (2-Option Hybrid Protocol)
+### Step 2.1c: Parent Ectodomain Antigenicity, Allergenicity & Toxicity Screening (`ARCH-V2-01` External Server Default)
 
-* **MANDATORY Pre-Step Choice (Unless User Already Specified):** Before executing Step 2.1c, clearly inform the user which tools the automated script uses and ask whether they want to:
-1. **Option 1 — Automated Local Pipeline (Default):** Runs deterministic peer-reviewed local engines:
-* **Antigenicity:** Kolaskar & Tongaonkar (1990) IEDB antigenic propensity (`>= 1.0`).
-* **Allergenicity:** AlgPred 2.0 Model 1 RF (1st priority) with automatic FAO/WHO & Codex Alimentarius fallback against live-cached **UniProtKB Reviewed Allergens** (`KW-0020`).
-* **Toxicity:** Sequence-identity screening against live-cached **UniProtKB Reviewed Toxins** (`keyword:KW-0800 AND reviewed:true`).
+* **Default Mode — Researcher-Driven External Gold-Standard Server Export-and-Ingest (`ARCH-V2-01`):**
+  * By default (no `--local-prescreen-only` and no `--ingest-screening`), `08_antigen_screening.py` exports `<run_dir>/tables/step2_1c_for_external_servers.fasta` + `<run_dir>/tables/step2_1c_external_template.csv` (`candidate_id`, `antigenicity_score`, `antigen_verdict`, `allergen_verdict`, `toxin_verdict`, `tools_used`), sets `qc_status = "AWAITING_EXTERNAL_SCREENING"` (`run_state = "AWAITING_USER_GATE"`), and pauses for the researcher to run external servers.
+  * Before recommending servers, perform a quick live web check for the current/newest peer-reviewed antigenicity, allergenicity, and toxicity web servers + recommended cutoffs (e.g., **VaxiJen v2.0**, **ANTIGENpro**, **AllerTOP v2.0**, **AlgPred 2.0**, **AllerCatPro 2.0**, **ToxinPred 2.0/3.0**). The researcher may use any updated peer-reviewed tool and record it in the `tools_used` column for provenance.
+  * Resume deterministically via `--ingest-screening <csv>` (alias: `--external-scores-csv` / `--external-scores`).
+* **Non-Publication Fallback (`--local-prescreen-only`):** Runs local Kolaskar & Tongaonkar (`>= 1.0`), UniProt `KW-0020` allergen, and UniProt `KW-0800` toxin screening strictly as a **preliminary non-publication local pre-screen** (always stamped with a warning in `step2_1c_metrics.json`).
 
-
-2. **Option 2 — Researcher-Assisted External Web Servers:** Exports `tables/step2_1c_external_template.csv` and provides `tables/step2_1b_safe_ectodomains.fasta` + official free batch server URLs (**ANTIGENpro**, **AlgPred 2.0** / **AllerCatPro 2.0**, **ToxinPred 2.0**) so the user can run external tools (or approve batch submission) and return the filled CSV for deterministic ingestion and filtering.
-
-
-* **Option 1 Command (Automated Local):**
+* **Commands:**
 
 ```bash
+# 1. Default: export FASTA + CSV return sheet & pause at AWAITING_EXTERNAL_SCREENING
 <PYTHON_EXE> scripts/08_antigen_screening.py --run-dir <run_dir>
 
-```
+# 2. Resume after researcher fills external server CSV
+<PYTHON_EXE> scripts/08_antigen_screening.py --run-dir <run_dir> --ingest-screening <run_dir>/tables/step2_1c_external_template.csv [--fill-missing-local] [--external-warning "<msg>"]
 
-* **Option 2 Commands (External Web Servers):**
-
-```bash
-# 2a. Export template & print official server URLs
-<PYTHON_EXE> scripts/08_antigen_screening.py --run-dir <run_dir> --export-template
-# 2b. After user fills the CSV, ingest exact scores deterministically
-<PYTHON_EXE> scripts/08_antigen_screening.py --run-dir <run_dir> --external-scores-csv <run_dir>/tables/step2_1c_external_template.csv [--fill-missing-local] [--external-warning "<msg>"]
-
+# 3. Optional non-publication local pre-screen only
+<PYTHON_EXE> scripts/08_antigen_screening.py --run-dir <run_dir> --local-prescreen-only
 ```
 
 * **Optional Flags:** `--safety-csv <path>`, `--safe-fasta <path>`, `--export-template`, `--external-scores-csv <path>` (alias: `--external-scores`), `--fill-missing-local`, `--external-warning "<msg>"` (repeatable; records external server HTTP/timeout warnings in `metrics/step2_1c_metrics.json`), `--kt-threshold 1.0`, `--algpred-threshold 0.3`, `--vaxijen-threshold 0.4`.
@@ -365,15 +357,12 @@ Every run MUST use a single `--run-dir` / `--output-dir` (e.g., `results/GSE5277
 ### Step 2.2b: Sequential 4-Gate Epitope Screening, Human Off-Target Mimicry & Antigenicity-First Ranking
 
 * **Dynamic Input & FASTA Routing:** Step 2.2b requires `<run_dir>/tables/step2_2a_unique_epitopes.csv` (or a user-provided `--unique-csv <path>`). If the user supplies a raw protein FASTA file for a run/dataset and no matching `step2_2a_unique_epitopes.csv` exists yet, run Step 2.2a (`09_epitope_prediction.py`) on that FASTA first so unique epitopes are generated authentically before running Step 2.2b.
-* **MANDATORY Pre-Step Option Choice (Unless User Already Specified):** Before executing Step 2.2b, clearly inform the user of the default local engines, the 4-gate order (`Gate 1: Allergenicity -> Gate 2: Toxicity -> Gate 3: Human Off-Target Mimicry [parent-excluded] -> Gate 4: Antigenicity`), the `9-aa` human proteome match seed length (and why `9-aa` is used as the default patch size vs. longer/shorter exact matches), and the default ranking weights (`0.50` Antigenicity + `0.25` Class Support + `0.15` Binding Quality + `0.10` Parent Breadth), and ask whether they want to:
-1. **Option 1 — Automated Local Pipeline (Default):** Runs deterministic local engines on all unique epitopes from `tables/step2_2a_unique_epitopes.csv`:
-* **Gate 1 (Allergenicity):** FAO/WHO exact 6-mer allergen motif screening against live-cached **UniProtKB Reviewed Allergens** (`keyword:KW-0020 AND reviewed:true`).
-* **Gate 2 (Toxicity):** Exact 6-mer screening against live-cached **UniProtKB Reviewed Toxins** (`keyword:KW-0800 AND reviewed:true`).
-* **Gate 3 (Human Off-Target Mimicry):** Exact `9-aa` contiguous match screening against live-cached **UniProtKB Human Reviewed Swiss-Prot Proteome** (`taxonomy_id:9606 AND reviewed:true`), **strictly excluding each epitope's own parent accession(s)** (`parent_ids`).
-* **Gate 4 (Antigenicity & Ranking):** **Kolaskar & Tongaonkar (1990)** antigenic propensity (`--kt-threshold 1.0` default) on candidates passing Gates 1–3, followed by composite ranking of 4/4-gate passed epitopes.
-
-
-2. **Option 2 — Researcher-Assisted External Servers (`.csv` Ingestion) + Automatic Local Human Off-Target Mimicry:**
+* **Default Mode (`ARCH-V2-01`):** External Gold-Standard Server Export-and-Ingest for Gates 1, 2, and 4 (plus automatic local **Gate 3: Human Off-Target Mimicry [parent-excluded]** with `9-aa` exact + near-self check). Do a live web check for current/newest peer-reviewed epitope screening servers + cutoffs, export `sequences/step2_2b_for_external_servers.fasta` + `tables/step2_2b_external_template.csv` (recording `tools_used` provenance), and pause for the researcher's completed CSV (`--ingest-screening` / `--external-scores-csv`). `--local-prescreen-only` runs local allergen/toxin/KT heuristics strictly for preliminary non-publication triage.
+* **Class-Specific Ranking Policy (`UX-V2-06`):** Before executing Step 2.2b, clearly inform the user of the 4-gate order (`Gate 1: Allergenicity -> Gate 2: Toxicity -> Gate 3: Human Off-Target Mimicry [parent-excluded] -> Gate 4: Class-Specific Immunogenicity / B-Cell Antigenicity`), the `9-aa` human proteome match seed length (exact + near-self), and the actual **class-specific ranking weights** in `10_epitope_screening.py`:
+  * **CTL (`MHC-I`):** `0.50` Binding + `0.25` Calis 2013 P4–P8 Class-I Immunogenicity (`PMID:24204222`) + `0.15` Allele Breadth + `0.10` Cross-Class Overlap.
+  * **HTL (`MHC-II`):** `0.55` Binding + `0.25` Allele Breadth + `0.20` Cross-Class Overlap.
+  * **Linear B-Cell (`LBL`):** `0.60` BepiPred/KT + `0.40` Accessibility/Length (**Kolaskar–Tongaonkar applied strictly to Linear B-cell only, never T-cell**).
+  * `parent_breadth` is informational only (weight `0.0`); near-self penalty `-0.15`.
 * **Pause & Await Researcher CSV:** When the researcher chooses Option 2 to provide Gate 1, Gate 2, and/or Gate 4 results from external tools/servers (such as **IEDB Next-Gen API**, **AlgPred 2.0**, **AllerCatPro 2.0**, or **ToxinPred 3.0**), the agent MUST **stop/pause before final screening**, export `<run_dir>/tables/step2_2b_external_template.csv` + `<run_dir>/sequences/step2_2b_for_external_servers.fasta` if needed, clearly state the required `.csv` format and exact column names below, and wait for the researcher to provide the filled `.csv` file—**never** fabricating scores or guessing missing results.
 * **Required `.csv` Format & Exact Column Names for Researcher Submission:**
 * File must be a **`.csv`** file containing `epitope` (or `peptide`) for each screened sequence.
@@ -394,20 +383,15 @@ Every run MUST use a single `--run-dir` / `--output-dir` (e.g., `results/GSE5277
 * Longer exact matches (e.g., `10–12 aa` or full peptide) are less sensitive and only catch longer exact stretches (not applicable to `9-mer` epitopes), whereas shorter exact matches (e.g., `6–7 aa`) are more sensitive and can reject more peptides due to common short motifs in human proteins.
 
 
-* **Option 1 Command (Automated Local):**
+* **Commands (`10_epitope_screening.py`):**
 
 ```bash
-<PYTHON_EXE> scripts/10_epitope_screening.py --run-dir <run_dir>
-
-```
-
-* **Option 2 Commands (External Web Servers / Hybrid Ingestion):**
-
-```bash
-# 2a. Export template & FASTA for external servers
-<PYTHON_EXE> scripts/10_epitope_screening.py --run-dir <run_dir> --export-template
-# 2b. Ingest researcher-provided CSV (Gate 3 Human Off-Target Mimicry runs automatically)
+# Default: Export template & FASTA for external servers (pause at AWAITING_EXTERNAL_SCREENING)
+<PYTHON_EXE> scripts/10_epitope_screening.py --run-dir <run_dir> [--export-template]
+# Ingest researcher-provided CSV (Gate 3 Human Off-Target Mimicry runs automatically)
 <PYTHON_EXE> scripts/10_epitope_screening.py --run-dir <run_dir> --external-scores-csv <path_to_user_csv> [--fill-missing-local]
+# Optional non-publication local pre-screen only
+<PYTHON_EXE> scripts/10_epitope_screening.py --run-dir <run_dir> --local-prescreen-only
 
 ```
 
@@ -529,20 +513,20 @@ Every run MUST use a single `--run-dir` / `--output-dir` (e.g., `results/GSE5277
 - **Input Dependency & Zero-Hardcoding Rule:** Reads the final shortlisted epitopes from `<run_dir>/tables/step2_2c_master_selected_epitopes.csv` (or `--master-csv <path>`). `scripts/13_construct_assembly.py` contains **no hardcoded adjuvants**; supply adjuvant(s) using repeatable `--adjuvant` flags or `--adjuvants-file`. An adjuvant may be an official UniProtKB accession, which is live-fetched with mature-chain extraction, or a researcher-provided sequence using `SEQ:<amino-acids>`.
 
 - **MANDATORY Pre-Step Option Choice (unless the user already specified an approach):**
-  1. **Option 1 — Context-Aware Agent-Assisted MESV Assembly (Default — 3 Candidate Constructs):** Inspect the active run's biological target and disease context, then select **three complementary, literature-backed adjuvants** with official UniProtKB accessions and an explicit biological rationale. For human senolytic / self-antigen targets, consider:
-     - `hBD-3` (`P81534`) — human beta-defensin-3 mature chain; endogenous dendritic-cell activator associated with TLR4/CCR6 and Th1/CTL polarization, with a compact sequence.
-     - `50S_L7_L12` (`P9WHE3`) — *Mycobacterium tuberculosis* 50S ribosomal protein L7/L12; microbial adjuvant candidate associated with TLR4 activation and cellular responses.
-     - `hBD-2` (`O15263`) — human beta-defensin-2 mature chain; compact host-derived adjuvant candidate associated with TLR4/TLR3 signaling and humoral/cellular responses.
+  1. **Option 1 — Context-Aware Agent-Assisted MESV Assembly (`UX-V2-07` Default — Compact 3-Adjuvant Panel):** When `--adjuvant` is omitted, `13_construct_assembly.py` uses the default compact 3-adjuvant panel tailored for human senolytic / host-target constructs:
+     - `hBD-3` (`P81534`) — Human beta-defensin-3 mature peptide (45 aa, signal peptide stripped); host-derived TLR4/CCR6 dendritic-cell activator for Th1/CTL responses. (*E. coli* expression caution: 6 Cysteines / disulfide scrambling & bactericidal activity — prefer oxidizing strain `SHuffle`/`Origami`, inclusion-body refolding, or mRNA/mammalian delivery.)
+     - `50S_L7_L12` (`P9WHE3`) — *Mycobacterium tuberculosis* 50S ribosomal protein L7/L12 (~130 aa); TLR4-agonist microbial adjuvant for cellular immunity and soluble *E. coli* expression.
+     - `RS09` (`SEQ:APPHALS`) — Synthetic TLR4-agonist peptide (7 aa); ultra-compact adjuvant maximizing epitope density and soluble *E. coli* expression (translational initiator `M` auto-prepended if N-terminus lacks `M`).
 
      Assemble one construct per selected adjuvant. The default N-to-C block order is `CTL,HTL,BCELL`; use `EAAAK` between the adjuvant/PADRE and epitope blocks, `AAY` between CTL epitopes, `GPGPG` between HTL epitopes, and `KK` between linear B-cell epitopes. Include the universal Pan HLA-DR helper epitope PADRE (`AKFVAAWTLKAAA`) by default. Exclude the C-terminal 6xHis purification tag by default; defer it to in-silico cloning so it does not affect construct property or structure analyses.
 
-     **Option 1 command example (human senolytic / host-target context):**
+     **Option 1 command example (default compact 3-adjuvant panel):**
      ```bash
      <PYTHON_EXE> scripts/13_construct_assembly.py --run-dir <run_dir> \
        --mode-label "Option 1: Context-Aware Agent-Assisted MESV Assembly" \
-       --adjuvant "hBD-3|P81534|Human beta-defensin-3 mature peptide; host-derived dendritic-cell activator for Th1/CTL responses" \
-       --adjuvant "50S_L7_L12|P9WHE3|Mycobacterial 50S ribosomal protein L7/L12; literature-backed microbial adjuvant candidate for cellular immunity" \
-       --adjuvant "hBD-2|O15263|Human beta-defensin-2 mature peptide; host-derived candidate supporting cellular and humoral responses"
+       --adjuvant "hBD-3|P81534|Human beta-defensin-3 mature peptide (45 aa); host-derived TLR4/CCR6 dendritic-cell activator for Th1/CTL responses" \
+       --adjuvant "50S_L7_L12|P9WHE3|Mycobacterial 50S ribosomal protein L7/L12 (~130 aa); TLR4-agonist microbial adjuvant for cellular immunity" \
+       --adjuvant "RS09|SEQ:APPHALS|Synthetic TLR4-agonist peptide (7 aa); ultra-compact adjuvant maximizing epitope density"
      ```
 
   2. **Option 2 — Researcher-Provided Adjuvant(s), Linkers & Architecture:** Accept researcher-supplied UniProtKB accession(s) or raw sequences (`SEQ:<amino-acids>`), custom linkers and block order, and choices to omit PADRE, retain the full adjuvant precursor, or add a His tag. If the user selects this option without providing the custom inputs, pause and ask for them before running.
@@ -589,22 +573,21 @@ Every run MUST use a single `--run-dir` / `--output-dir` (e.g., `results/GSE5277
   - **Gate 2 (Developability & Stability — ExPASy ProtParam Standard):** Computes Molecular Weight (kDa), Theoretical pI, Charged Residues, Extinction Coefficient, **Instability Index (`< 40.0` = Stable)**, **Aliphatic Index** (Ikai 1980, thermostability), **GRAVY (`< 0.0` = Hydrophilic/Soluble)**, and N-end rule Estimated Half-Life for Mammalian, Yeast, and *E. coli*.
   - **Status Classification:** `PASS` means Gate 1 and Gate 2 pass; `CONDITIONAL` means Gate 1 passes but Instability Index or GRAVY triggers a warning; `FAIL` means Gate 1 fails. Evaluates candidates side-by-side, ranks them transparently, and exports eligible constructs for Step 2.5.
 
-- **MANDATORY Pre-Step Option Choice (unless the user already specified an approach):**
-  1. **Option 1 — Automated Local Pipeline (Default):** Runs deterministic local Gate 1 screens using UniProtKB allergen/toxin references and Kolaskar–Tongaonkar antigenicity, then Gate 2 using Biopython ProtParam, across all assembled constructs.
-  2. **Option 2 — Researcher-Assisted External Web Servers (CSV Ingestion):** Exports `tables/step2_4_external_template.csv`, prints official URLs for ANTIGENpro, AlgPred 2.0 / AllerCatPro 2.0, ToxinPred 2.0, and ExPASy ProtParam, then pauses for the researcher to fill and return the CSV. The script ingests the exact external scores using `--external-scores-csv <path>` (alias: `--external-scores`), optionally using `--fill-missing-local` for blank fields and `--external-warning "<msg>"` for remote errors. Never fabricate or guess missing external scores.
+- **Default Mode — External Server Export-and-Ingest (`ARCH-V2-01`):**
+  - Always runs deterministic local **ExPASy ProtParam** physicochemical analysis (assuming initiator `M` for half-life if missing), **Unpaired Cysteine audit**, `local_solubility_proxy` (with penalties for `total_cys >= 8` / `pI > 8.5`), and **junction mimicry** locally.
+  - Default mode for whole-construct **antigenicity, allergenicity, toxicity, and Protein-Sol solubility**: exports `sequences/step2_4_for_external_servers.fasta` + `tables/step2_4_external_template.csv` (`candidate_id`, `antigenicity_score`, `antigen_verdict`, `allergen_verdict`, `toxin_verdict`, `protein_sol_score`, `tools_used`), sets `qc_status = "AWAITING_EXTERNAL_SCREENING"` (`run_state = "AWAITING_USER_GATE"`), and pauses. Perform a live web check for current/newest peer-reviewed servers + cutoffs (e.g., **VaxiJen v2.0**, **AllerTOP v2.0** / **AlgPred 2.0**, **ToxinPred2**, **Protein-Sol**); researcher may use any updated peer-reviewed tool and record it in `tools_used`.
+  - Resume via `--ingest-screening <csv>` (alias: `--external-scores` / `--external-scores-csv`). Local allergen/toxin/KT heuristics require explicit `--local-prescreen-only` (stamped as a **preliminary non-publication local pre-screen**).
 
-  **Option 1 command (Automated Local):**
+  **Default commands (External Server Export-and-Ingest):**
   ```bash
+  # 1. Default: run local ProtParam/Cys/junction checks, export FASTA + CSV return sheet & pause
   <PYTHON_EXE> scripts/14_construct_evaluation.py --run-dir <run_dir>
-  ```
 
-  **Option 2 commands (External Web Servers):**
-  ```bash
-  # 2a. Export template and print official web server URLs
-  <PYTHON_EXE> scripts/14_construct_evaluation.py --run-dir <run_dir> --export-template
+  # 2. Resume after researcher fills external server CSV
+  <PYTHON_EXE> scripts/14_construct_evaluation.py --run-dir <run_dir> --ingest-screening <run_dir>/tables/step2_4_external_template.csv [--fill-missing-local] [--external-warning "<msg>"]
 
-  # 2b. Ingest researcher-filled CSV deterministically
-  <PYTHON_EXE> scripts/14_construct_evaluation.py --run-dir <run_dir> --external-scores-csv <path_to_user_csv> [--fill-missing-local] [--external-warning "<msg>"]
+  # 3. Optional preliminary non-publication local pre-screen
+  <PYTHON_EXE> scripts/14_construct_evaluation.py --run-dir <run_dir> --local-prescreen-only
   ```
 
 - **Optional Flags (`14_construct_evaluation.py`):**
@@ -627,12 +610,12 @@ Every run MUST use a single `--run-dir` / `--output-dir` (e.g., `results/GSE5277
 
 - **Input Dependency:** Reads the top-ranked eligible construct from `<run_dir>/sequences/step2_4_eligible_constructs.fasta` (or `--eligible-fasta <path>`).
 - **Construct Selection & Architecture Map:** If Step 2.4 exports exactly one eligible construct, Step 2.5 selects it automatically for 3D structure prediction, Ramachandran validation, and generation of its final construct architecture map. If multiple constructs are eligible, assess the candidate structures and Ramachandran results using `--construct-id <candidate_id>` for each submitted candidate, compare their Step 2.5 validation results, then select and validate the single final winner; the architecture map is generated for that confirmed construct. The map reconstructs ordered block sequences and residue coordinates from `tables/step2_3_construct_components.csv`, validates them against the selected eligible FASTA, and uses Step 2.4 evaluation values plus Step 2.5 Ramachandran metrics.
-- **Zero-API-Key, Globally Accessible 2-Option Workflow:**
-  1. **Option 1 — Official Free 3D Web Servers (AlphaFold 3 / ColabFold / Robetta — Recommended for `> 400 aa` & Publication):**
-     - If the user has not yet provided a structure, run `--export-af3` to export `<run_dir>/structures/step2_5_af3_input.json` and `step2_5_for_3d_server.fasta`, print official free server links (`https://alphafoldserver.com`, [ColabFold](https://colabfold.com), [Robetta](https://robetta.bakerlab.org)), and pause for the user to supply the downloaded structure.
-     - `--structure-file <path>` accepts a raw AlphaFold 3 `.zip` archive directly (automatically extracts it, selects `*_model_0.cif` or `.mmcif`, and reads `*_summary_confidences_0.json` when present), an unzipped folder, or a direct `.cif` / `.mmcif` / `.pdb` file. Folder and archive inputs select a model in this priority order: `*_model_0.cif` / `*_model_0.mmcif`, `*_model_0.pdb`, `*rank_001*.pdb` / `*rank_001*.cif`, then the first sorted supported structure file. The selected structure is converted into a clean, docking-ready PDB (`structures/step2_5_final_vaccine.pdb`) and undergoes full stereochemical validation.
-  2. **Option 2 — Automated Zero-Key Meta ESMFold API (`--use-esmfold`, strictly for `<= 400 aa`):**
-     - Queries `https://api.esmatlas.com/foldSequence/v1/pdb/` with no API key. If construct length exceeds `400 aa`, automatically exports AlphaFold 3 inputs and guides the user to Option 1.
+- **Zero-Key Researcher-Driven 3D Folding Default (`ENG-V2-16`):**
+  1. **Default Mode (Export & Pause — `AWAITING_EXTERNAL_STRUCTURE`):**
+     - When neither `--structure-file` nor `--use-esmfold` is provided, exports `<run_dir>/structures/step2_5_for_3d_server.fasta` and `<run_dir>/structures/step2_5_af3_input.json`, prints the **full lead construct FASTA sequence verbatim**, sets `qc_status = "AWAITING_EXTERNAL_STRUCTURE"` (`run_state = "AWAITING_USER_GATE"`), and lists active open-license zero-key folding servers (**ColabFold**, **Boltz-1/2**, **Chai-1** — all `docking_permitted=True`). **Warning:** **AlphaFold 3 Server** (`https://alphafoldserver.com`) carries non-commercial license restrictions and automatically sets `docking_permitted=False`, hard-blocking Step 2.6 docking.
+     - `--structure-file <path>` accepts a raw `.zip` archive directly (automatically extracts into `<run_dir>/structures/extracted_model/`, prefers `relaxed` over `unrelaxed` and `rank_001` / `model_0`, auto-detects `--structure-source` from archive filenames, reads optional `*_summary_confidences_0.json` / PAE JSON, and verifies exact residue count & sequence match against the target construct), an unzipped folder, or a direct `.cif` / `.mmcif` / `.pdb` file.
+  2. **Legacy Option (`--use-esmfold`, `<= 400 aa`):**
+     - Queries `https://api.esmatlas.com/foldSequence/v1/pdb/` with no API key. Fails fast on HTTP `404`/`410` on attempt 1 (zero wasted retries) and automatically falls back to exporting `step2_5_for_3d_server.fasta` + `step2_5_af3_input.json`.
 
 - **Backbone Stereochemistry Standard (Laskowski et al., 1993):** Computes exact `(phi, psi)` backbone dihedral angles via `Biopython.PDB`, applies the standard non-Glycine/non-Proline internal-residue denominator across 4 Ramachandran regions (Most Favoured `[A,B,L]`, Additional Allowed `[a,b,l,p]`, Generously Allowed `[~a,~b,~l,~p]`, Disallowed `[XX]`), extracts per-residue pLDDT confidence scores, and checks non-adjacent CA–CA steric clashes (`< 2.0 A`).
 

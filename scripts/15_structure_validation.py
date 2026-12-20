@@ -75,6 +75,39 @@ except Exception:  # pragma: no cover
     FancyBboxPatch = None
     Patch = None
 
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+from stage2_schema import STAGE2_FILES, attach_stage2_telemetry, write_stage2_failure_metrics
+
+# ENG-V2-15: Ensure UTF-8 stdout on Windows consoles
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+if hasattr(sys.stderr, "reconfigure"):
+    try:
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+AA3_TO_AA1: Dict[str, str] = {
+    "ALA": "A", "CYS": "C", "ASP": "D", "GLU": "E", "PHE": "F",
+    "GLY": "G", "HIS": "H", "ILE": "I", "LYS": "K", "LEU": "L",
+    "MET": "M", "ASN": "N", "PRO": "P", "GLN": "Q", "ARG": "R",
+    "SER": "S", "THR": "T", "VAL": "V", "TRP": "W", "TYR": "Y",
+}
+
+
+class ESMFoldDeprecatedError(RuntimeError):
+    """Raised immediately (attempt 1) when ESMFold API returns HTTP 404 or 410."""
+
+    def __init__(self, code: int, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
 
 ESMFOLD_API_URL = "https://api.esmatlas.com/foldSequence/v1/pdb/"
 ESMFOLD_MAX_LEN = 400
@@ -728,11 +761,13 @@ def export_af3_inputs(
 
 
 def fetch_esmfold_pdb(seq: str, dest_pdb: Path, timeout: int = 180, retries: int = 3) -> Path:
-    """Queries Meta ESMFold public zero-key API (strictly for sequences <= 400 aa)."""
+    """Queries Meta ESMFold public zero-key API (strictly for sequences <= 400 aa).
+    ENG-V2-16: Fails fast on HTTP 404/410 on attempt 1 with zero wasted retries.
+    """
     if len(seq) > ESMFOLD_MAX_LEN:
         raise ValueError(
             f"Construct length ({len(seq)} aa) exceeds Meta ESMFold API limit ({ESMFOLD_MAX_LEN} aa). "
-            "Use Option 1 (AlphaFold 3 Server / ColabFold) and pass --structure-file <path>."
+            "Use open-license 3D servers (ColabFold / Boltz-1 / Chai-1) and pass --structure-file <path>."
         )
 
     last_err: Optional[Exception] = None
@@ -751,7 +786,16 @@ def fetch_esmfold_pdb(seq: str, dest_pdb: Path, timeout: int = 180, retries: int
                     dest_pdb.write_text(pdb_text, encoding="utf-8")
                     return dest_pdb
                 raise RuntimeError(f"Unexpected HTTP {resp.status} or invalid PDB from ESMFold API.")
-        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, RuntimeError) as exc:
+        except urllib.error.HTTPError as exc:
+            if exc.code in {404, 410}:
+                raise ESMFoldDeprecatedError(
+                    exc.code,
+                    f"Meta ESMFold API returned HTTP {exc.code} (endpoint deprecated/unavailable) on attempt 1.",
+                ) from exc
+            last_err = exc
+            if attempt < retries:
+                time.sleep(2.0 * attempt)
+        except (urllib.error.URLError, TimeoutError, RuntimeError) as exc:
             last_err = exc
             if attempt < retries:
                 time.sleep(2.0 * attempt)
@@ -806,7 +850,9 @@ def resolve_structure_input(
         raise FileNotFoundError(f"Input 3D structure path not found: {input_path}")
 
     if input_path.is_file() and input_path.suffix.lower() == ".zip":
-        search_root = structures_dir / f"extracted_{input_path.stem}"
+        search_root = structures_dir / "extracted_model"
+        if search_root.exists():
+            shutil.rmtree(search_root, ignore_errors=True)
         search_root.mkdir(parents=True, exist_ok=True)
         with zipfile.ZipFile(input_path) as archive:
             resolved_root = search_root.resolve()
@@ -842,28 +888,24 @@ def resolve_structure_input(
             key=lambda path: str(path).casefold(),
         )
 
+        def _is_struct(p: Path) -> bool:
+            return p.suffix.casefold() in {".cif", ".mmcif", ".pdb"}
+
+        def _is_relaxed(p: Path) -> bool:
+            n = p.name.casefold()
+            return ("relaxed" in n) and ("unrelaxed" not in n)
+
+        def _is_top_rank(p: Path) -> bool:
+            n = p.name.casefold()
+            return ("rank_001" in n) or ("model_0" in n)
+
+        # ENG-V2-16: Prefer relaxed over unrelaxed, and rank_001 / model_0 over other ranks
         preferred_groups = (
-            [
-                path
-                for path in candidate_files
-                if path.name.casefold().endswith(("model_0.cif", "model_0.mmcif"))
-            ],
-            [
-                path
-                for path in candidate_files
-                if path.name.casefold().endswith("model_0.pdb")
-            ],
-            [
-                path
-                for path in candidate_files
-                if "rank_001" in path.name.casefold()
-                and path.suffix.casefold() in {".pdb", ".cif"}
-            ],
-            [
-                path
-                for path in candidate_files
-                if path.suffix.casefold() in {".cif", ".mmcif", ".pdb"}
-            ],
+            [p for p in candidate_files if _is_struct(p) and _is_relaxed(p) and _is_top_rank(p)],
+            [p for p in candidate_files if _is_struct(p) and _is_top_rank(p) and "unrelaxed" not in p.name.casefold()],
+            [p for p in candidate_files if _is_struct(p) and _is_top_rank(p)],
+            [p for p in candidate_files if _is_struct(p) and _is_relaxed(p)],
+            [p for p in candidate_files if _is_struct(p)],
         )
         structure_file = next(
             (group[0] for group in preferred_groups if group),
@@ -897,6 +939,68 @@ def resolve_structure_input(
         }
 
     return structure_file, af3_confidences
+
+
+def load_optional_pae_matrix(search_root: Path) -> Optional[np.ndarray]:
+    """Load optional 2D PAE matrix (Angstroms) from AF3 or ColabFold JSON alongside structure."""
+    if not search_root.exists():
+        return None
+    patterns = (
+        "*full_data_0.json",
+        "*scores_rank_001*.json",
+        "*predicted_aligned_error*.json",
+        "*pae*.json",
+    )
+    for pat in patterns:
+        matches = sorted(
+            (p for p in search_root.rglob(pat) if p.is_file() and "__MACOSX" not in p.parts),
+            key=lambda p: str(p).casefold(),
+        )
+        for cand in matches:
+            try:
+                data = json.loads(cand.read_text(encoding="utf-8"))
+                if isinstance(data, list) and data and isinstance(data[0], dict):
+                    data = data[0]
+                if not isinstance(data, dict):
+                    continue
+                for key in ("pae", "predicted_aligned_error"):
+                    val = data.get(key)
+                    if isinstance(val, list) and val and isinstance(val[0], list):
+                        arr = np.asarray(val, dtype=float)
+                        if arr.ndim == 2 and arr.shape[0] == arr.shape[1]:
+                            return arr
+            except Exception:
+                continue
+    return None
+
+
+def verify_structure_sequence_match(model: Any, expected_seq: str) -> str:
+    """ENG-V2-16: Verify exact residue count and sequence match between 3D model and target construct."""
+    aa_chars: List[str] = []
+    for chain in model.get_chains():
+        for res in chain.get_residues():
+            if res.id[0] != " " or "CA" not in res:
+                continue
+            rname = str(res.get_resname()).strip().upper()
+            aa_chars.append(AA3_TO_AA1.get(rname, "X"))
+    model_seq = "".join(aa_chars)
+    exp = re.sub(r"\s+", "", expected_seq).upper()
+    if len(model_seq) != len(exp):
+        raise ValueError(
+            f"Ingested 3D structure residue count ({len(model_seq)} aa) does not match target construct "
+            f"sequence length ({len(exp)} aa)."
+        )
+    if model_seq != exp:
+        mismatches = [
+            f"pos {i+1}: model={m} vs expected={e}"
+            for i, (m, e) in enumerate(zip(model_seq, exp))
+            if m != e
+        ]
+        preview = "; ".join(mismatches[:5])
+        raise ValueError(
+            f"Ingested 3D structure sequence does not match target construct ({len(mismatches)} mismatch(es): {preview})."
+        )
+    return model_seq
 
 
 def analyze_structure_ramachandran_and_plddt(
@@ -1062,12 +1166,17 @@ def predict_discontinuous_bcell_patches(
     min_pi: float = 0.50,
     cluster_dist_a: float = 6.0,
     min_patch_size: int = 3,
+    plddt_by_res: Optional[Dict[int, float]] = None,
+    min_plddt: float = 70.0,
+    pae_matrix: Optional[np.ndarray] = None,
+    max_pae: float = 10.0,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """
     ElliPro-style 3D conformational (discontinuous) B-cell surface patch prediction:
       1. Compute per-residue SASA via Bio.PDB.SASA.ShrakeRupley.
       2. Compute 3D covariance-ellipsoid Mahalanobis distance percentile rank (Protrusion Index PI in [0, 1]).
-      3. Cluster exposed protruding residues (SASA >= 25 A^2 and PI >= 0.50) within CA-CA <= 6.0 A.
+      3. BIO-V2-24: Restrict candidate residues strictly to pLDDT >= 70.0 (and pairwise PAE < 10.0 A if available).
+      4. Cluster exposed protruding confident residues (SASA >= 25 A^2, PI >= 0.50, pLDDT >= 70) within CA-CA <= 6.0 A.
     """
     if ShrakeRupley is None:
         raise ImportError(f"Bio.PDB.SASA.ShrakeRupley is required: {BIOPYTHON_PDB_ERR}")
@@ -1077,6 +1186,7 @@ def predict_discontinuous_bcell_patches(
 
     residues_info: List[Dict[str, Any]] = []
     ca_coords: List[np.ndarray] = []
+    raw_bfacs: List[float] = []
     for chain in model.get_chains():
         cid = str(chain.id).strip()
         for res in chain.get_residues():
@@ -1084,19 +1194,38 @@ def predict_discontinuous_bcell_patches(
                 continue
             coord = np.asarray(res["CA"].get_coord(), dtype=float)
             sasa = float(getattr(res, "sasa", 0.0) or 0.0)
+            bfac = float(res["CA"].get_bfactor())
+            raw_bfacs.append(bfac)
             residues_info.append(
                 {
                     "chain": cid,
                     "resnum": int(res.id[1]),
+                    "res_idx": len(residues_info),
                     "resname": str(res.get_resname()).strip().upper(),
                     "coord": coord,
                     "sasa": sasa,
+                    "bfac_raw": bfac,
                 }
             )
             ca_coords.append(coord)
 
+    max_b = max(raw_bfacs) if raw_bfacs else 0.0
+    scale_100 = 100.0 if (0.0 < max_b <= 1.05) else 1.0
+    for info in residues_info:
+        if plddt_by_res is not None and info["resnum"] in plddt_by_res:
+            info["plddt"] = float(plddt_by_res[info["resnum"]])
+        else:
+            info["plddt"] = round(float(info["bfac_raw"]) * scale_100, 2)
+
     if len(ca_coords) < 4:
-        return [], {"patch_count": 0, "total_patch_residues": 0, "top_patch_score": 0.0, "top_patch_size": 0}
+        return [], {
+            "patch_count": 0,
+            "total_patch_residues": 0,
+            "top_patch_score": 0.0,
+            "top_patch_size": 0,
+            "plddt_filter_threshold": min_plddt,
+            "pae_filter_applied": pae_matrix is not None,
+        }
 
     pts = np.asarray(ca_coords, dtype=float)
     center = np.mean(pts, axis=0)
@@ -1115,17 +1244,25 @@ def predict_discontinuous_bcell_patches(
     for idx, info in enumerate(residues_info):
         pi_val = float(ranks[idx])
         info["pi"] = pi_val
-        if info["sasa"] >= min_sasa and pi_val >= min_pi:
+        if info["sasa"] >= min_sasa and pi_val >= min_pi and info["plddt"] >= min_plddt:
             exposed.append(info)
 
     if not exposed:
-        return [], {"patch_count": 0, "total_patch_residues": 0, "top_patch_score": 0.0, "top_patch_size": 0}
+        return [], {
+            "patch_count": 0,
+            "total_patch_residues": 0,
+            "top_patch_score": 0.0,
+            "top_patch_size": 0,
+            "plddt_filter_threshold": min_plddt,
+            "pae_filter_applied": pae_matrix is not None,
+        }
 
-    # Single-linkage clustering within CA-CA <= cluster_dist_a
+    # Single-linkage clustering within CA-CA <= cluster_dist_a (and PAE < max_pae if available)
     n_exp = len(exposed)
     visited = [False] * n_exp
     exp_coords = np.asarray([e["coord"] for e in exposed], dtype=float)
     clusters: List[List[Dict[str, Any]]] = []
+    pae_valid = pae_matrix is not None and pae_matrix.shape[0] >= len(residues_info)
 
     for i in range(n_exp):
         if visited[i]:
@@ -1138,9 +1275,15 @@ def predict_discontinuous_bcell_patches(
             comp.append(exposed[cur])
             dists = np.linalg.norm(exp_coords - exp_coords[cur], axis=1)
             for j in np.where(dists <= cluster_dist_a)[0]:
-                if not visited[int(j)]:
-                    visited[int(j)] = True
-                    queue.append(int(j))
+                j_int = int(j)
+                if not visited[j_int]:
+                    if pae_valid:
+                        ri = exposed[cur]["res_idx"]
+                        rj = exposed[j_int]["res_idx"]
+                        if max(float(pae_matrix[ri, rj]), float(pae_matrix[rj, ri])) >= max_pae:
+                            continue
+                    visited[j_int] = True
+                    queue.append(j_int)
         if len(comp) >= min_patch_size:
             clusters.append(comp)
 
@@ -1167,6 +1310,8 @@ def predict_discontinuous_bcell_patches(
         "total_patch_residues": sum(r["residue_count"] for r in patch_rows),
         "top_patch_score": patch_rows[0]["mean_protrusion_index"] if patch_rows else 0.0,
         "top_patch_size": patch_rows[0]["residue_count"] if patch_rows else 0,
+        "plddt_filter_threshold": min_plddt,
+        "pae_filter_applied": pae_valid,
     }
     return patch_rows, summary
 
@@ -1174,18 +1319,29 @@ def predict_discontinuous_bcell_patches(
 def scan_disulfide_candidates(
     model: Any,
     min_seq_sep: int = 6,
+    plddt_by_res: Optional[Dict[int, float]] = None,
+    min_plddt: float = 70.0,
+    pae_matrix: Optional[np.ndarray] = None,
+    max_pae: float = 10.0,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """
     Scan non-adjacent non-Cys residue pairs (|seq_j - seq_i| >= 6) for disulfide engineering
     geometry: CB-CB distance 3.0-5.5 A (and CA-CA <= 7.5 A), or CA-CA 4.0-6.5 A for Gly.
+    BIO-V2-24: Strictly restricted to residues with pLDDT >= 70.0 (and PAE < 10.0 A if available).
     """
     res_list: List[Dict[str, Any]] = []
+    raw_bfacs: List[float] = []
+    idx_counter = 0
     for chain in model.get_chains():
         cid = str(chain.id).strip()
         for res in chain.get_residues():
             if res.id[0] != " " or "CA" not in res:
                 continue
+            cur_idx = idx_counter
+            idx_counter += 1
             rname = str(res.get_resname()).strip().upper()
+            bfac = float(res["CA"].get_bfactor())
+            raw_bfacs.append(bfac)
             if rname == "CYS":
                 continue
             ca_c = np.asarray(res["CA"].get_coord(), dtype=float)
@@ -1194,19 +1350,35 @@ def scan_disulfide_candidates(
                 {
                     "chain": cid,
                     "resnum": int(res.id[1]),
+                    "res_idx": cur_idx,
                     "resname": rname,
                     "ca": ca_c,
                     "cb": cb_c,
+                    "bfac_raw": bfac,
                 }
             )
 
+    max_b = max(raw_bfacs) if raw_bfacs else 0.0
+    scale_100 = 100.0 if (0.0 < max_b <= 1.05) else 1.0
+    confident_res: List[Dict[str, Any]] = []
+    for r in res_list:
+        pl = float(plddt_by_res[r["resnum"]]) if (plddt_by_res is not None and r["resnum"] in plddt_by_res) else round(float(r["bfac_raw"]) * scale_100, 2)
+        if pl >= min_plddt:
+            r["plddt"] = pl
+            confident_res.append(r)
+
+    pae_valid = pae_matrix is not None and pae_matrix.shape[0] >= idx_counter
     candidates: List[Dict[str, Any]] = []
-    for i in range(len(res_list)):
-        r1 = res_list[i]
-        for j in range(i + 1, len(res_list)):
-            r2 = res_list[j]
+    for i in range(len(confident_res)):
+        r1 = confident_res[i]
+        for j in range(i + 1, len(confident_res)):
+            r2 = confident_res[j]
             if r1["chain"] == r2["chain"] and abs(r2["resnum"] - r1["resnum"]) < min_seq_sep:
                 continue
+            if pae_valid:
+                ri, rj = r1["res_idx"], r2["res_idx"]
+                if max(float(pae_matrix[ri, rj]), float(pae_matrix[rj, ri])) >= max_pae:
+                    continue
             ca_dist = float(np.linalg.norm(r1["ca"] - r2["ca"]))
             if r1["cb"] is not None and r2["cb"] is not None:
                 cb_dist = float(np.linalg.norm(r1["cb"] - r2["cb"]))
@@ -1249,6 +1421,8 @@ def scan_disulfide_candidates(
     summary = {
         "candidate_pairs_count": len(candidates),
         "ideal_pairs_count": sum(1 for c in candidates if c["geometry_grade"] == "IDEAL"),
+        "plddt_filter_threshold": min_plddt,
+        "pae_filter_applied": pae_valid,
     }
     return candidates, summary
 
@@ -1487,6 +1661,8 @@ def classify_4tier_fold_status(
     disordered_fraction: float,
     ramachandran_favored: float,
     ca_clashes: int,
+    construct_len: Optional[int] = None,
+    assembly_mode: Optional[str] = None,
 ) -> Tuple[str, str]:
     """
     Exhaustive 4-tier fold_status classification (zero dead zone):
@@ -1494,13 +1670,25 @@ def classify_4tier_fold_status(
       2. PASS
       3. CONDITIONAL_REFINABLE
       4. WARN_FLEXIBLE_CHIMERA
+    BIO-V2-25: Dynamic failure recommendation when construct is already <= 400 aa and merged_consensus.
     """
+    already_compact = (construct_len is not None and construct_len <= 400) and (
+        str(assembly_mode or "").strip().lower() == "merged_consensus"
+    )
     if mean_plddt < 50.0 or (ptm is not None and ptm < 0.35) or disordered_fraction > 0.55:
-        return (
-            "FAIL_LOW_CONFIDENCE_FOLD",
-            "Do NOT run GalaxyRefine. Shorten construct (<= 400 aa), use merged_consensus, "
-            "or redesign linkers/adjuvant. Docking and both NMA modes are hard-blocked.",
-        )
+        if already_compact:
+            rec = (
+                "Do NOT run GalaxyRefine. Construct is already <= 400 aa and uses merged_consensus; "
+                "recommend folded carrier/scaffold grafting (e.g., ferritin/VLP/carrier display) or "
+                "adjuvant-domain-only docking rather than further sequence compaction. "
+                "Docking and both NMA modes are hard-blocked."
+            )
+        else:
+            rec = (
+                "Do NOT run GalaxyRefine. Shorten construct (<= 400 aa), use merged_consensus, "
+                "or redesign linkers/adjuvant. Docking and both NMA modes are hard-blocked."
+            )
+        return ("FAIL_LOW_CONFIDENCE_FOLD", rec)
     if (
         mean_plddt >= 70.0
         and (ptm is None or ptm >= 0.50)
@@ -1519,11 +1707,62 @@ def classify_4tier_fold_status(
             "CONDITIONAL_FOLD_WARNING: Permits local refinement (GalaxyRefine) and downstream "
             "docking/NMA with explicit confidence caveat.",
         )
-    return (
-        "WARN_FLEXIBLE_CHIMERA",
-        "Flexible chimera; recommend compaction / merged_consensus. Docking is blocked by default "
-        "unless --force-dock-flexible is passed.",
-    )
+    if already_compact:
+        flex_rec = (
+            "Flexible chimera (already <= 400 aa / merged_consensus); consider folded carrier/scaffold "
+            "grafting or adjuvant-domain-only docking. Docking is blocked by default unless --force-dock-flexible is passed."
+        )
+    else:
+        flex_rec = (
+            "Flexible chimera; recommend compaction / merged_consensus. Docking is blocked by default "
+            "unless --force-dock-flexible is passed."
+        )
+    return ("WARN_FLEXIBLE_CHIMERA", flex_rec)
+
+
+def compute_domain_plddt_breakdown(
+    residue_rows: Sequence[Dict[str, Any]],
+    components: Sequence[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """BIO-V2-25: Compute domain-split adjuvant_mean_plddt vs epitope_core_mean_plddt."""
+    plddt_by_pos = {int(r["residue_number"]): float(r["plddt"]) for r in residue_rows}
+    adj_vals: List[float] = []
+    core_vals: List[float] = []
+    adj_span = ""
+    core_span = ""
+    adj_bounds: List[Tuple[int, int]] = []
+    core_bounds: List[Tuple[int, int]] = []
+
+    for blk in components:
+        ctype = str(blk.get("component_type") or "")
+        s = int(blk.get("start_aa", 0))
+        e = int(blk.get("end_aa", 0))
+        if ctype == "Adjuvant":
+            adj_bounds.append((s, e))
+            for pos in range(s, e + 1):
+                if pos in plddt_by_pos:
+                    adj_vals.append(plddt_by_pos[pos])
+        elif ctype in {"PADRE", "MHC-I", "MHC-II", "Linear-B-cell", "Linker"}:
+            # Exclude adjuvant linker from epitope core if it precedes PADRE/epitopes; include epitope core
+            if ctype != "Linker" or core_bounds:
+                core_bounds.append((s, e))
+                for pos in range(s, e + 1):
+                    if pos in plddt_by_pos:
+                        core_vals.append(plddt_by_pos[pos])
+
+    if adj_bounds:
+        adj_span = f"{min(x[0] for x in adj_bounds)}-{max(x[1] for x in adj_bounds)}"
+    if core_bounds:
+        core_span = f"{min(x[0] for x in core_bounds)}-{max(x[1] for x in core_bounds)}"
+
+    return {
+        "adjuvant_mean_plddt": round(float(np.mean(adj_vals)), 2) if adj_vals else None,
+        "adjuvant_residue_span": adj_span,
+        "adjuvant_residue_count": len(adj_vals),
+        "epitope_core_mean_plddt": round(float(np.mean(core_vals)), 2) if core_vals else None,
+        "epitope_core_residue_span": core_span,
+        "epitope_core_residue_count": len(core_vals),
+    }
 
 
 def infer_structure_source(
@@ -1531,21 +1770,22 @@ def infer_structure_source(
     used_esmfold: bool,
     structure_input: Path,
     af3_confidences: Optional[Dict[str, Any]],
+    archive_hint_names: Sequence[str] = (),
 ) -> str:
     if explicit_source:
         return explicit_source
     if used_esmfold:
         return "esmfold"
-    name_low = structure_input.name.lower()
-    if af3_confidences is not None or "af3" in name_low or "alphafold3" in name_low or name_low.startswith("fold_"):
+    haystack = " ".join([structure_input.name.lower()] + [str(n).lower() for n in archive_hint_names])
+    if af3_confidences is not None or "af3" in haystack or "alphafold3" in haystack or "summary_confidences_0" in haystack or structure_input.name.lower().startswith("fold_"):
         return "alphafold3_server"
-    if "colabfold" in name_low:
+    if "colabfold" in haystack or "rank_001_alphafold2" in haystack or "unrelaxed_rank_001" in haystack or "relaxed_rank_001" in haystack:
         return "colabfold"
-    if "boltz" in name_low:
+    if "boltz" in haystack:
         return "boltz1"
-    if "chai" in name_low:
+    if "chai" in haystack:
         return "chai1"
-    if "esmfold" in name_low:
+    if "esmfold" in haystack:
         return "esmfold"
     return "other_open"
 
@@ -1803,7 +2043,7 @@ def parse_args() -> argparse.Namespace:
         "--min-favoured-pct",
         type=float,
         default=85.0,
-        help="Minimum Ramachandran Most Favoured % for PASS status (default: 85.0; >=90% ideal).",
+        help="Minimum Ramachandran Most Favoured %% for PASS status (default: 85.0; >=90%% ideal).",
     )
     parser.add_argument(
         "--timeout",
@@ -1814,7 +2054,59 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def _emit_external_folding_gate(
+    run_dir: Path,
+    structures_dir: Path,
+    metrics_dir: Path,
+    cid: str,
+    adj_name: str,
+    seq: str,
+    start_time: float,
+    fallbacks_used: Sequence[str] = (),
+    warnings_list: Sequence[str] = (),
+) -> int:
+    af3_json, fasta_out = export_af3_inputs(structures_dir, cid, adj_name, seq)
+    metrics_path = metrics_dir / "step2_5_metrics.json"
+    gate_metrics: Dict[str, Any] = {
+        "step": "2.5_structure_validation",
+        "step_name": "Tertiary 3D Structure & Ramachandran Validation",
+        "status": "AWAITING_EXTERNAL_STRUCTURE",
+        "qc_status": "AWAITING_EXTERNAL_STRUCTURE",
+        "construct_id": cid,
+        "adjuvant_name": adj_name,
+        "length_aa": len(seq),
+        "outputs": {
+            "for_3d_server_fasta": str(fasta_out),
+            "af3_input_json": str(af3_json),
+        },
+        "warnings": list(warnings_list),
+    }
+    attach_stage2_telemetry(
+        gate_metrics,
+        start_time=start_time,
+        fallbacks_used=fallbacks_used,
+        step_id="step2_5",
+        run_dir=run_dir,
+        status="AWAITING_USER_GATE",
+        summary=f"Awaiting researcher 3D structure for {cid} ({len(seq)} aa)",
+    )
+    metrics_path.write_text(json.dumps(gate_metrics, indent=2), encoding="utf-8")
+
+    print(f"[Step 2.5] Exported 3D Server FASTA -> {fasta_out}")
+    print(f"[Step 2.5] Exported AlphaFold 3 JSON -> {af3_json}")
+    print(f"[Step 2.5] Lead Construct FASTA ({cid}, {adj_name}, {len(seq)} aa):")
+    print(fasta_out.read_text(encoding="utf-8").strip())
+    print("[Step 2.5] Open-License Zero-Key 3D Folding Servers (docking_permitted=True):")
+    print("  1. ColabFold (AlphaFold2, open-license): https://colab.research.google.com/github/sokrypton/ColabFold/blob/main/AlphaFold2.ipynb")
+    print("  2. Boltz-1 / Boltz-2 (MIT license): https://github.com/jwohlwend/boltz")
+    print("  3. Chai-1 (Apache-2.0 / Chai Lab Server): https://lab.chaidiscovery.com/")
+    print("  Note: AlphaFold 3 Server (https://alphafoldserver.com) is non-commercial and sets docking_permitted=False.")
+    print(f"[Step 2.5] Resume by passing the downloaded .zip / .pdb / .cif: python scripts/15_structure_validation.py --run-dir {run_dir} --structure-file <path>")
+    return 0
+
+
 def main() -> int:
+    start_time = time.perf_counter()
     args = parse_args()
     run_dir = Path(args.run_dir)
     tables_dir = run_dir / "tables"
@@ -1826,255 +2118,364 @@ def main() -> int:
     for d in (tables_dir, seqs_dir, structures_dir, metrics_dir, figs_dir):
         d.mkdir(parents=True, exist_ok=True)
 
-    eligible_fasta = Path(args.eligible_fasta) if args.eligible_fasta else (seqs_dir / "step2_4_eligible_constructs.fasta")
-    cid, adj_name, seq = load_eligible_construct(eligible_fasta, args.construct_id)
+    try:
+        eligible_fasta = Path(args.eligible_fasta) if args.eligible_fasta else (seqs_dir / "step2_4_eligible_constructs.fasta")
+        cid, adj_name, seq = load_eligible_construct(eligible_fasta, args.construct_id)
 
-    # Mode 1a: Export AlphaFold 3 / ColabFold inputs
-    if args.export_af3:
-        af3_json, fasta_out = export_af3_inputs(structures_dir, cid, adj_name, seq)
-        print(f"[Step 2.5] Exported AlphaFold 3 Server JSON -> {af3_json}")
-        print(f"[Step 2.5] Exported clean FASTA -> {fasta_out}")
-        print(f"[Step 2.5] Construct: {cid} ({adj_name}, {len(seq)} aa)")
-        print("[Step 2.5] Free Zero-Key 3D Prediction Servers (Globally Accessible):")
-        print("  1. AlphaFold 3 Server (Recommended): https://alphafoldserver.com")
-        print("     -> Upload JSON or paste sequence, download ZIP, and pass fold_*_model_0.cif to --structure-file")
-        print("  2. ColabFold (AlphaFold2 on Google Colab): https://colab.research.google.com/github/sokrypton/ColabFold/blob/main/AlphaFold2.ipynb")
-        return 0
-
-    final_pdb_path = structures_dir / "step2_5_final_vaccine.pdb"
-
-    # Mode 2: Zero-Key ESMFold API (strictly <= 400 aa)
-    if args.use_esmfold and not args.structure_file:
-        if len(seq) > ESMFOLD_MAX_LEN:
-            af3_json, fasta_out = export_af3_inputs(structures_dir, cid, adj_name, seq)
-            print(
-                f"[Step 2.5] Construct {cid} is {len(seq)} aa (> {ESMFOLD_MAX_LEN} aa ESMFold API limit). "
-                f"Automatically exported AlphaFold 3 inputs -> {af3_json} & {fasta_out}. "
-                "Please fold on https://alphafoldserver.com and rerun with --structure-file <path_to_model_0.cif>.",
-                flush=True,
+        # ENG-V2-16: Default mode (when neither --structure-file nor --use-esmfold is passed, or --export-af3)
+        if args.export_af3 or (not args.structure_file and not args.use_esmfold):
+            return _emit_external_folding_gate(
+                run_dir=run_dir,
+                structures_dir=structures_dir,
+                metrics_dir=metrics_dir,
+                cid=cid,
+                adj_name=adj_name,
+                seq=seq,
+                start_time=start_time,
             )
-            return 2
-        print(f"[Step 2.5] Predicting 3D structure via Meta ESMFold API ({cid}, {len(seq)} aa)...", flush=True)
-        raw_esm_pdb = structures_dir / f"{cid}_esmfold_raw.pdb"
-        fetch_esmfold_pdb(seq, raw_esm_pdb, timeout=args.timeout)
-        structure_input = raw_esm_pdb
-        source_label = "Option 2: Meta ESMFold Public API (Zero-Key)"
-    elif args.structure_file:
-        structure_input = Path(args.structure_file)
-        source_label = f"Option 1: External 3D Server ({structure_input.name})"
-    else:
-        raise ValueError(
-            "Provide --structure-file <path_to_cif_or_pdb> (Option 1), --export-af3 (to export AlphaFold 3 inputs), "
-            "or --use-esmfold (Option 2, <= 400 aa)."
+
+        final_pdb_path = structures_dir / "step2_5_final_vaccine.pdb"
+        orig_structure_arg: Optional[Path] = Path(args.structure_file) if args.structure_file else None
+        archive_hint_names: List[str] = []
+
+        # Legacy Mode 2: Zero-Key ESMFold API (strictly <= 400 aa)
+        if args.use_esmfold and not args.structure_file:
+            if len(seq) > ESMFOLD_MAX_LEN:
+                return _emit_external_folding_gate(
+                    run_dir=run_dir,
+                    structures_dir=structures_dir,
+                    metrics_dir=metrics_dir,
+                    cid=cid,
+                    adj_name=adj_name,
+                    seq=seq,
+                    start_time=start_time,
+                    fallbacks_used=["esmfold_length_limit_fallback_to_external_export"],
+                    warnings_list=[
+                        f"Construct {cid} ({len(seq)} aa) exceeds ESMFold {ESMFOLD_MAX_LEN} aa limit; exported external 3D folding inputs."
+                    ],
+                )
+            print(f"[Step 2.5] Predicting 3D structure via Meta ESMFold API ({cid}, {len(seq)} aa)...", flush=True)
+            raw_esm_pdb = structures_dir / f"{cid}_esmfold_raw.pdb"
+            try:
+                fetch_esmfold_pdb(seq, raw_esm_pdb, timeout=args.timeout)
+            except ESMFoldDeprecatedError as exc:
+                print(f"[Step 2.5] {exc} Falling back to researcher-driven external 3D export.", flush=True)
+                return _emit_external_folding_gate(
+                    run_dir=run_dir,
+                    structures_dir=structures_dir,
+                    metrics_dir=metrics_dir,
+                    cid=cid,
+                    adj_name=adj_name,
+                    seq=seq,
+                    start_time=start_time,
+                    fallbacks_used=[f"esmfold_http_{exc.code}_fallback_to_external_export"],
+                    warnings_list=[str(exc)],
+                )
+            structure_input = raw_esm_pdb
+            source_label = "Option 2: Meta ESMFold Public API (Zero-Key)"
+        else:
+            assert orig_structure_arg is not None
+            structure_input = orig_structure_arg
+            archive_hint_names.append(orig_structure_arg.name)
+            source_label = f"Option 1: External 3D Server ({orig_structure_arg.name})"
+
+        structure_input, af3_confidences = resolve_structure_input(structure_input, structures_dir)
+        pae_search_root = (
+            (structures_dir / "extracted_model")
+            if (orig_structure_arg is not None and orig_structure_arg.suffix.lower() == ".zip")
+            else structure_input.parent
+        )
+        if pae_search_root.exists():
+            archive_hint_names.extend(p.name for p in pae_search_root.rglob("*") if p.is_file())
+        pae_matrix = load_optional_pae_matrix(pae_search_root)
+
+        print(f"[Step 2.5] Parsing 3D structure & converting to docking-ready PDB -> {final_pdb_path} ...", flush=True)
+        model, src_fmt = parse_and_convert_structure(structure_input, final_pdb_path)
+        verify_structure_sequence_match(model, seq)
+
+        print("[Step 2.5] Running backbone dihedral Ramachandran, SASA patch & disulfide scans...", flush=True)
+        residue_rows, stats = analyze_structure_ramachandran_and_plddt(model)
+        plddt_by_res = {int(r["residue_number"]): float(r["plddt"]) for r in residue_rows}
+        patch_rows, patch_summary = predict_discontinuous_bcell_patches(
+            model,
+            plddt_by_res=plddt_by_res,
+            min_plddt=70.0,
+            pae_matrix=pae_matrix,
+            max_pae=10.0,
+        )
+        disulfide_rows, disulfide_summary = scan_disulfide_candidates(
+            model,
+            plddt_by_res=plddt_by_res,
+            min_plddt=70.0,
+            pae_matrix=pae_matrix,
+            max_pae=10.0,
         )
 
-    structure_input, af3_confidences = resolve_structure_input(structure_input, structures_dir)
-    print(f"[Step 2.5] Parsing 3D structure & converting to docking-ready PDB -> {final_pdb_path} ...", flush=True)
-    model, src_fmt = parse_and_convert_structure(structure_input, final_pdb_path)
+        residues_csv = tables_dir / "step2_5_ramachandran_residues.csv"
+        summary_csv = tables_dir / "step2_5_structure_summary.csv"
+        discont_csv = tables_dir / "step2_5_discontinuous_bcell.csv"
+        disulfide_csv = tables_dir / "step2_5_disulfide_candidates.csv"
+        fig_path = figs_dir / "step2_5_structure_validation.png"
+        preview_fig_path = figs_dir / "step2_5_structure_3d_preview.png"
+        construct_map_png = figs_dir / "step2_5_final_construct_map.png"
+        construct_map_svg = figs_dir / "step2_5_final_construct_map.svg"
+        metrics_path = metrics_dir / "step2_5_metrics.json"
+        summary_md_path = metrics_dir / "step2_5_summary.md"
+        components = load_construct_architecture_blocks(run_dir, cid, adj_name, seq)
+        construct_evaluation = load_step2_4_construct_metrics(tables_dir, cid)
 
-    print("[Step 2.5] Running backbone dihedral Ramachandran, SASA patch & disulfide scans...", flush=True)
-    residue_rows, stats = analyze_structure_ramachandran_and_plddt(model)
-    patch_rows, patch_summary = predict_discontinuous_bcell_patches(model)
-    disulfide_rows, disulfide_summary = scan_disulfide_candidates(model)
+        # BIO-V2-25: Domain-split pLDDT breakdown + dynamic assembly mode lookup
+        domain_plddt = compute_domain_plddt_breakdown(residue_rows, components)
+        stats["adjuvant_mean_plddt"] = domain_plddt["adjuvant_mean_plddt"]
+        stats["epitope_core_mean_plddt"] = domain_plddt["epitope_core_mean_plddt"]
+        step23_assembly_mode: Optional[str] = None
+        step23_mpath = metrics_dir / "step2_3_metrics.json"
+        if step23_mpath.exists():
+            try:
+                m23 = json.loads(step23_mpath.read_text(encoding="utf-8"))
+                step23_assembly_mode = (m23.get("parameters") or {}).get("assembly_mode")
+            except Exception:
+                pass
 
-    residues_csv = tables_dir / "step2_5_ramachandran_residues.csv"
-    summary_csv = tables_dir / "step2_5_structure_summary.csv"
-    discont_csv = tables_dir / "step2_5_discontinuous_bcell.csv"
-    disulfide_csv = tables_dir / "step2_5_disulfide_candidates.csv"
-    fig_path = figs_dir / "step2_5_structure_validation.png"
-    preview_fig_path = figs_dir / "step2_5_structure_3d_preview.png"
-    construct_map_png = figs_dir / "step2_5_final_construct_map.png"
-    construct_map_svg = figs_dir / "step2_5_final_construct_map.svg"
-    metrics_path = metrics_dir / "step2_5_metrics.json"
-    summary_md_path = metrics_dir / "step2_5_summary.md"
-    components = load_construct_architecture_blocks(run_dir, cid, adj_name, seq)
-    construct_evaluation = load_step2_4_construct_metrics(tables_dir, cid)
+        ptm_val: Optional[float] = None
+        if af3_confidences and af3_confidences.get("ptm") is not None:
+            ptm_val = float(af3_confidences["ptm"])
+        if af3_confidences and af3_confidences.get("fraction_disordered") is not None:
+            disordered_fraction = round(float(af3_confidences["fraction_disordered"]), 4)
+        else:
+            disordered_fraction = round(
+                sum(1 for r in residue_rows if float(r["plddt"]) < 50.0) / max(1, len(residue_rows)),
+                4,
+            )
 
-    ptm_val: Optional[float] = None
-    if af3_confidences and af3_confidences.get("ptm") is not None:
-        ptm_val = float(af3_confidences["ptm"])
-    if af3_confidences and af3_confidences.get("fraction_disordered") is not None:
-        disordered_fraction = round(float(af3_confidences["fraction_disordered"]), 4)
-    else:
-        disordered_fraction = round(
-            sum(1 for r in residue_rows if float(r["plddt"]) < 50.0) / max(1, len(residue_rows)),
-            4,
+        fold_status, fold_recommendation = classify_4tier_fold_status(
+            mean_plddt=float(stats["mean_plddt"]),
+            ptm=ptm_val,
+            disordered_fraction=disordered_fraction,
+            ramachandran_favored=float(stats["most_favoured_pct"]),
+            ca_clashes=int(stats["ca_steric_clashes"]),
+            construct_len=len(seq),
+            assembly_mode=step23_assembly_mode,
         )
 
-    fold_status, fold_recommendation = classify_4tier_fold_status(
-        mean_plddt=float(stats["mean_plddt"]),
-        ptm=ptm_val,
-        disordered_fraction=disordered_fraction,
-        ramachandran_favored=float(stats["most_favoured_pct"]),
-        ca_clashes=int(stats["ca_steric_clashes"]),
-    )
-    resolved_structure_source = infer_structure_source(
-        explicit_source=args.structure_source,
-        used_esmfold=bool(args.use_esmfold and not args.structure_file),
-        structure_input=structure_input,
-        af3_confidences=af3_confidences,
-    )
-    docking_permitted = resolved_structure_source != "alphafold3_server"
-    preview_renderer = generate_3d_preview_figure(
-        pdb_path=final_pdb_path,
-        out_png=preview_fig_path,
-        cid=cid,
-        adj_name=adj_name,
-        residue_rows=residue_rows,
-        fold_status=fold_status,
-    )
+        # BIO-V2-24: Flag discontinuous B-cell patches and disulfide pairs when fold fails confidence
+        if fold_status == "FAIL_LOW_CONFIDENCE_FOLD":
+            patch_summary["status"] = "INVALIDATED_BY_LOW_CONFIDENCE_FOLD"
+            patch_summary["invalidated_by_low_confidence_fold"] = True
+            disulfide_summary["status"] = "INVALIDATED_BY_LOW_CONFIDENCE_FOLD"
+            disulfide_summary["invalidated_by_low_confidence_fold"] = True
+        else:
+            patch_summary["status"] = "VALID"
+            patch_summary["invalidated_by_low_confidence_fold"] = False
+            disulfide_summary["status"] = "VALID"
+            disulfide_summary["invalidated_by_low_confidence_fold"] = False
 
-    write_csv(residues_csv, residue_rows)
-    write_csv(
-        summary_csv,
-        [
-            {
-                "construct_id": cid,
-                "adjuvant_name": adj_name,
+        resolved_structure_source = infer_structure_source(
+            explicit_source=args.structure_source,
+            used_esmfold=bool(args.use_esmfold and not args.structure_file),
+            structure_input=structure_input,
+            af3_confidences=af3_confidences,
+            archive_hint_names=archive_hint_names,
+        )
+        docking_permitted = resolved_structure_source != "alphafold3_server"
+        preview_renderer = generate_3d_preview_figure(
+            pdb_path=final_pdb_path,
+            out_png=preview_fig_path,
+            cid=cid,
+            adj_name=adj_name,
+            residue_rows=residue_rows,
+            fold_status=fold_status,
+        )
+
+        write_csv(residues_csv, residue_rows)
+        write_csv(
+            summary_csv,
+            [
+                {
+                    "construct_id": cid,
+                    "adjuvant_name": adj_name,
+                    "structure_source": resolved_structure_source,
+                    "structure_source_label": source_label,
+                    "docking_permitted": docking_permitted,
+                    "fold_status": fold_status,
+                    "ptm": ptm_val if ptm_val is not None else "",
+                    "disordered_fraction": disordered_fraction,
+                    "input_format": src_fmt,
+                    **stats,
+                }
+            ],
+        )
+        if patch_rows:
+            write_csv(discont_csv, patch_rows)
+        else:
+            with discont_csv.open("w", newline="", encoding="utf-8") as fh:
+                csv.writer(fh).writerow(["patch_id", "residue_count", "mean_protrusion_index", "max_protrusion_index", "mean_sasa_a2", "residues"])
+        if disulfide_rows:
+            write_csv(disulfide_csv, disulfide_rows)
+        else:
+            with disulfide_csv.open("w", newline="", encoding="utf-8") as fh:
+                csv.writer(fh).writerow(["pair_id", "res1", "res2", "seq_separation", "ca_ca_dist_a", "cb_cb_dist_a", "geometry_grade"])
+
+        generate_structure_validation_figure(fig_path, cid, adj_name, residue_rows, stats)
+        generate_final_construct_map_figure(
+            construct_map_png,
+            construct_map_svg,
+            cid,
+            adj_name,
+            seq,
+            components,
+            construct_evaluation,
+            stats,
+        )
+
+        warnings_list: List[str] = []
+        if stats["mean_plddt"] < 70.0:
+            warnings_list.append(
+                f"Low mean pLDDT ({stats['mean_plddt']} < 70.0; only {stats['pct_residues_plddt_ge_70']}% residues >= 70), "
+                "typical of flexible multi-epitope linker regions."
+            )
+        if af3_confidences:
+            ptm_val = af3_confidences.get("ptm")
+            frac_dis = af3_confidences.get("fraction_disordered")
+            if ptm_val is not None and float(ptm_val) < 0.50:
+                warnings_list.append(f"Low AlphaFold 3 global pTM ({ptm_val} < 0.50); interpret global domain packing cautiously.")
+            if frac_dis is not None and float(frac_dis) > 0.30:
+                warnings_list.append(f"High AlphaFold 3 predicted disordered fraction ({frac_dis} > 0.30).")
+        if stats["most_favoured_pct"] < args.min_favoured_pct:
+            warnings_list.append(
+                f"Ramachandran Most Favoured % ({stats['most_favoured_pct']}%) is below threshold ({args.min_favoured_pct}%)."
+            )
+        if stats["ca_steric_clashes"] > 0:
+            warnings_list.append(f"Detected {stats['ca_steric_clashes']} non-adjacent CA-CA steric clash(es) (< 2.0 A).")
+
+        if fold_status == "CONDITIONAL_REFINABLE":
+            warnings_list.append(f"CONDITIONAL_FOLD_WARNING: {fold_recommendation}")
+        elif fold_status in {"WARN_FLEXIBLE_CHIMERA", "FAIL_LOW_CONFIDENCE_FOLD"}:
+            warnings_list.append(f"{fold_status}: {fold_recommendation}")
+        if fold_status == "FAIL_LOW_CONFIDENCE_FOLD":
+            warnings_list.append(
+                "INVALIDATED_BY_LOW_CONFIDENCE_FOLD: Discontinuous B-cell patches and disulfide-pair geometry "
+                "are invalidated due to low-confidence fold."
+            )
+        if not docking_permitted:
+            warnings_list.append(
+                "LICENSE_GATE: structure_source='alphafold3_server' sets docking_permitted=False (non-commercial server restriction)."
+            )
+
+        run_status = "PASS" if fold_status == "PASS" else ("WARN" if fold_status != "FAIL_LOW_CONFIDENCE_FOLD" else "FAIL")
+
+        fig_outputs = [str(fig_path), str(construct_map_png)]
+        if preview_fig_path.exists():
+            fig_outputs.append(str(preview_fig_path))
+
+        metrics_payload = {
+            "step": "2.5_structure_validation",
+            "step_name": "Tertiary 3D Structure & Ramachandran Validation",
+            "status": run_status,
+            "qc_status": run_status,
+            "fold_status": fold_status,
+            "fold_recommendation": fold_recommendation,
+            "structure_source": resolved_structure_source,
+            "docking_permitted": docking_permitted,
+            "ptm": ptm_val,
+            "disordered_fraction": disordered_fraction,
+            "construct_id": cid,
+            "adjuvant_name": adj_name,
+            "input_structure_file": str(structure_input),
+            "domain_plddt_breakdown": domain_plddt,
+            "parameters": {
                 "structure_source": resolved_structure_source,
                 "structure_source_label": source_label,
                 "docking_permitted": docking_permitted,
-                "fold_status": fold_status,
-                "ptm": ptm_val if ptm_val is not None else "",
-                "disordered_fraction": disordered_fraction,
+                "preview_renderer": preview_renderer,
                 "input_format": src_fmt,
-                **stats,
-            }
-        ],
-    )
-    if patch_rows:
-        write_csv(discont_csv, patch_rows)
-    else:
-        with discont_csv.open("w", newline="", encoding="utf-8") as fh:
-            csv.writer(fh).writerow(["patch_id", "residue_count", "mean_protrusion_index", "max_protrusion_index", "mean_sasa_a2", "residues"])
-    if disulfide_rows:
-        write_csv(disulfide_csv, disulfide_rows)
-    else:
-        with disulfide_csv.open("w", newline="", encoding="utf-8") as fh:
-            csv.writer(fh).writerow(["pair_id", "res1", "res2", "seq_separation", "ca_ca_dist_a", "cb_cb_dist_a", "geometry_grade"])
+                "ramachandran_standard": (
+                    "Backbone Dihedral Ramachandran Validation "
+                    "(4-region non-Gly/non-Pro classification; Laskowski et al., 1993)"
+                ),
+                "min_favoured_pct": args.min_favoured_pct,
+            },
+            "ramachandran_stats": stats,
+            "discontinuous_bcell_summary": patch_summary,
+            "disulfide_engineering_summary": disulfide_summary,
+            "construct_architecture": {
+                "length_aa": len(seq),
+                "component_count": sum(1 for block in components if block["component_type"] != "Linker"),
+                "linker_segment_count": sum(1 for block in components if block["component_type"] == "Linker"),
+                "source": (
+                    "tables/step2_3_construct_components.csv"
+                    if (tables_dir / "step2_3_construct_components.csv").exists()
+                    else "sequence and Step 2.3 architecture metadata"
+                ),
+            },
+            "outputs": {
+                "tables": [
+                    str(summary_csv),
+                    str(residues_csv),
+                    str(discont_csv),
+                    str(disulfide_csv),
+                ],
+                "figures": fig_outputs,
+                "final_vaccine_pdb": str(final_pdb_path),
+                "structure_summary_csv": str(summary_csv),
+                "ramachandran_residues_csv": str(residues_csv),
+                "discontinuous_bcell_csv": str(discont_csv),
+                "disulfide_candidates_csv": str(disulfide_csv),
+                "summary_figure": str(fig_path),
+                "structure_3d_preview": str(preview_fig_path),
+                "final_construct_map_png": str(construct_map_png),
+                "final_construct_map_svg": str(construct_map_svg),
+                "summary_markdown": str(summary_md_path),
+            },
+            "warnings": warnings_list,
+        }
+        if af3_confidences is not None:
+            metrics_payload["af3_confidences"] = af3_confidences
 
-    generate_structure_validation_figure(fig_path, cid, adj_name, residue_rows, stats)
-    generate_final_construct_map_figure(
-        construct_map_png,
-        construct_map_svg,
-        cid,
-        adj_name,
-        seq,
-        components,
-        construct_evaluation,
-        stats,
-    )
-
-    warnings_list: List[str] = []
-    if stats["mean_plddt"] < 70.0:
-        warnings_list.append(
-            f"Low mean pLDDT ({stats['mean_plddt']} < 70.0; only {stats['pct_residues_plddt_ge_70']}% residues >= 70), "
-            "typical of flexible multi-epitope linker regions."
+        attach_stage2_telemetry(
+            metrics_payload,
+            start_time=start_time,
+            step_id="step2_5",
+            run_dir=run_dir,
+            summary=f"{cid}: fold_status={fold_status}, source={resolved_structure_source}, mean_pLDDT={stats['mean_plddt']}",
+            input_files=[structure_input],
         )
-    if af3_confidences:
-        ptm_val = af3_confidences.get("ptm")
-        frac_dis = af3_confidences.get("fraction_disordered")
-        if ptm_val is not None and float(ptm_val) < 0.50:
-            warnings_list.append(f"Low AlphaFold 3 global pTM ({ptm_val} < 0.50); interpret global domain packing cautiously.")
-        if frac_dis is not None and float(frac_dis) > 0.30:
-            warnings_list.append(f"High AlphaFold 3 predicted disordered fraction ({frac_dis} > 0.30).")
-    if stats["most_favoured_pct"] < args.min_favoured_pct:
-        warnings_list.append(
-            f"Ramachandran Most Favoured % ({stats['most_favoured_pct']}%) is below threshold ({args.min_favoured_pct}%)."
+        metrics_path.write_text(json.dumps(metrics_payload, indent=2), encoding="utf-8")
+
+        # ENG-V2-18: Record ingested structure_source and model filename into run_state.json decisions
+        try:
+            from run_state import record_decision
+
+            record_decision(
+                run_dir,
+                "step2_5",
+                f"Ingested 3D structure: structure_source={resolved_structure_source}, model={structure_input.name}",
+                propagate_stale=False,
+            )
+        except Exception:
+            pass
+
+        update_figure_captions_json(figs_dir, fig_path.name, metrics_payload)
+        write_step_summary_markdown(summary_md_path, metrics_payload)
+
+        print(
+            f"[Step 2.5] Completed ({run_status}). {cid}: Most Favoured = {stats['most_favoured_pct']}%, "
+            f"Favoured+Allowed = {stats['favoured_plus_allowed_pct']}%, Disallowed = {stats['disallowed_pct']}%, "
+            f"Mean pLDDT = {stats['mean_plddt']} | PDB -> {final_pdb_path}",
+            flush=True,
         )
-    if stats["ca_steric_clashes"] > 0:
-        warnings_list.append(f"Detected {stats['ca_steric_clashes']} non-adjacent CA-CA steric clash(es) (< 2.0 A).")
-
-    if fold_status == "CONDITIONAL_REFINABLE":
-        warnings_list.append(f"CONDITIONAL_FOLD_WARNING: {fold_recommendation}")
-    elif fold_status in {"WARN_FLEXIBLE_CHIMERA", "FAIL_LOW_CONFIDENCE_FOLD"}:
-        warnings_list.append(f"{fold_status}: {fold_recommendation}")
-    if not docking_permitted:
-        warnings_list.append(
-            "LICENSE_GATE: structure_source='alphafold3_server' sets docking_permitted=False (non-commercial server restriction)."
+        return 0
+    except Exception as exc:
+        # ENG-V2-17: Write structured failure metrics before exiting non-zero
+        write_stage2_failure_metrics(
+            run_dir,
+            "step2_5",
+            str(exc),
+            start_time=start_time,
+            error_url=ESMFOLD_API_URL if getattr(args, "use_esmfold", False) else None,
         )
-
-    qc_pass = fold_status == "PASS"
-    run_status = "PASS" if fold_status == "PASS" else ("WARN" if fold_status != "FAIL_LOW_CONFIDENCE_FOLD" else "FAIL")
-
-    fig_outputs = [str(fig_path), str(construct_map_png)]
-    if preview_fig_path.exists():
-        fig_outputs.append(str(preview_fig_path))
-
-    metrics_payload = {
-        "step": "2.5_structure_validation",
-        "step_name": "Tertiary 3D Structure & Ramachandran Validation",
-        "status": run_status,
-        "qc_status": run_status,
-        "fold_status": fold_status,
-        "fold_recommendation": fold_recommendation,
-        "structure_source": resolved_structure_source,
-        "docking_permitted": docking_permitted,
-        "ptm": ptm_val,
-        "disordered_fraction": disordered_fraction,
-        "construct_id": cid,
-        "adjuvant_name": adj_name,
-        "input_structure_file": str(structure_input),
-        "parameters": {
-            "structure_source": resolved_structure_source,
-            "structure_source_label": source_label,
-            "docking_permitted": docking_permitted,
-            "preview_renderer": preview_renderer,
-            "input_format": src_fmt,
-            "ramachandran_standard": (
-                "Backbone Dihedral Ramachandran Validation "
-                "(4-region non-Gly/non-Pro classification; Laskowski et al., 1993)"
-            ),
-            "min_favoured_pct": args.min_favoured_pct,
-        },
-        "ramachandran_stats": stats,
-        "discontinuous_bcell_summary": patch_summary,
-        "disulfide_engineering_summary": disulfide_summary,
-        "construct_architecture": {
-            "length_aa": len(seq),
-            "component_count": sum(1 for block in components if block["component_type"] != "Linker"),
-            "linker_segment_count": sum(1 for block in components if block["component_type"] == "Linker"),
-            "source": (
-                "tables/step2_3_construct_components.csv"
-                if (tables_dir / "step2_3_construct_components.csv").exists()
-                else "sequence and Step 2.3 architecture metadata"
-            ),
-        },
-        "outputs": {
-            "tables": [
-                str(summary_csv),
-                str(residues_csv),
-                str(discont_csv),
-                str(disulfide_csv),
-            ],
-            "figures": fig_outputs,
-            "final_vaccine_pdb": str(final_pdb_path),
-            "structure_summary_csv": str(summary_csv),
-            "ramachandran_residues_csv": str(residues_csv),
-            "discontinuous_bcell_csv": str(discont_csv),
-            "disulfide_candidates_csv": str(disulfide_csv),
-            "summary_figure": str(fig_path),
-            "structure_3d_preview": str(preview_fig_path),
-            "final_construct_map_png": str(construct_map_png),
-            "final_construct_map_svg": str(construct_map_svg),
-            "summary_markdown": str(summary_md_path),
-        },
-        "warnings": warnings_list,
-    }
-    if af3_confidences is not None:
-        metrics_payload["af3_confidences"] = af3_confidences
-
-    metrics_path.write_text(json.dumps(metrics_payload, indent=2), encoding="utf-8")
-    update_figure_captions_json(figs_dir, fig_path.name, metrics_payload)
-    write_step_summary_markdown(summary_md_path, metrics_payload)
-
-    print(
-        f"[Step 2.5] Completed ({run_status}). {cid}: Most Favoured = {stats['most_favoured_pct']}%, "
-        f"Favoured+Allowed = {stats['favoured_plus_allowed_pct']}%, Disallowed = {stats['disallowed_pct']}%, "
-        f"Mean pLDDT = {stats['mean_plddt']} | PDB -> {final_pdb_path}",
-        flush=True,
-    )
-    return 0
+        print(f"[Step 2.5] ERROR: {exc}", file=sys.stderr, flush=True)
+        return 1
 
 
 if __name__ == "__main__":
