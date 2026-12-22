@@ -48,6 +48,20 @@ def detect_sep(filepath: Path) -> str:
     return "\t" if header.count("\t") > header.count(",") else ","
 
 
+HTSEQ_SUMMARY_ROWS = frozenset({
+    "__no_feature", "__ambiguous", "__too_low_aQual", "__not_aligned",
+    "__alignment_not_unique",
+})
+
+
+def is_htseq_summary_row(gene_id: str) -> bool:
+    """HTSeq-count appends __-prefixed summary rows (alignment accounting,
+    not genes). They must never reach DE: huge counts distort size factors
+    and they are called as significant 'DEGs' (S-01, GSE268487)."""
+    gid = str(gene_id).strip()
+    return gid in HTSEQ_SUMMARY_ROWS or gid.startswith("__")
+
+
 def parse_multi_values(raw_val: str | None) -> list[str]:
     """Parse comma- or pipe-delimited group values cleanly."""
     if not raw_val:
@@ -608,6 +622,14 @@ def main() -> int:
         counts_raw = counts_raw.loc[~invalid_mask].copy()
         warnings_list.append(f"Dropped {dropped_invalid_genes} rows with empty/NaN gene IDs.")
 
+    # S-01: drop HTSeq summary rows before validation/filtering/DE.
+    htseq_mask = counts_raw[gene_col].map(is_htseq_summary_row)
+    dropped_htseq_rows = sorted(set(counts_raw.loc[htseq_mask, gene_col].astype(str)))
+    dropped_htseq_summary = int(htseq_mask.sum())
+    if dropped_htseq_summary > 0:
+        counts_raw = counts_raw.loc[~htseq_mask].copy()
+        print(f"[Step 1.1] Dropped {dropped_htseq_summary} HTSeq summary row(s): {dropped_htseq_rows}")
+
     # 3. Align samples first, so count validation covers exactly the
     # retained sample columns (annotation columns and excluded-arm sample
     # columns are never analysed and must not trip -- or launder -- the gate).
@@ -850,6 +872,8 @@ def main() -> int:
             "gene_id_format": gene_id_format,
             "initial_rows": initial_genes,
             "dropped_invalid_ids": dropped_invalid_genes,
+            "dropped_htseq_summary_rows": dropped_htseq_summary,
+            "dropped_htseq_summary_row_ids": dropped_htseq_rows,
             "duplicate_genes_merged": dup_genes,
             "genes_before_filtering": genes_after_dedup,
             "genes_removed_low_count": genes_removed_low,

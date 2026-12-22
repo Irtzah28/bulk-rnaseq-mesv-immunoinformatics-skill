@@ -42,7 +42,7 @@ import numpy as np
 import pandas as pd
 import requests
 
-from run_state import update_step_state
+from run_state import sync_vaccine_context, update_step_state
 from stage1_utils import (
     VALID_VACCINE_CONTEXTS,
     build_execution_telemetry,
@@ -1587,6 +1587,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         step_status = "COMPLETED_WITH_WARNINGS"
     else:
         step_status = "COMPLETED"
+    sync_vaccine_context(run_dir, args.vaccine_context)  # S-04
     update_step_state(
         run_dir,
         "step1_4",

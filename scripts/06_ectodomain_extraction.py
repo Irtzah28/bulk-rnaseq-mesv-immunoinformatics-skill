@@ -313,6 +313,61 @@ def plot_ectodomain_overview(df: pd.DataFrame, out_path: Path) -> bool:
     return True
 
 
+
+def resolve_input_fasta(run_dir: Path, tables_dir: Path, include_secreted: bool):
+    """S-03: resolve Stage 1 handoff FASTA without silently dropping
+    Tier-2 secreted targets. Default is the combined Tier1+Tier2 handoff.
+    A legacy Tier-1-only recommended_fasta (pre-fix senolytic handoffs) is
+    overridden to the combined file when secreted inclusion is on, with a
+    loud warning carrying the Tier-2 count; if the combined file is
+    missing, the warning states exactly how many Tier-2 parents are being
+    excluded. Returns (fasta_path, warnings)."""
+    warnings: list[str] = []
+    combined = tables_dir / "step1_4_target_proteins.fasta"
+    fasta_path = combined
+    handoff_path = run_dir / "stage1_handoff.json"
+    if handoff_path.exists():
+        try:
+            targets = (json.loads(handoff_path.read_text(encoding="utf-8")).get("targets") or {})
+        except Exception:
+            targets = {}
+        tier2_count = int(targets.get("tier2_count") or 0)
+        def _resolve(raw):
+            if not raw:
+                return None
+            rp = Path(str(raw))
+            if rp.exists():
+                return rp
+            alt = tables_dir / rp.name
+            return alt if alt.exists() else None
+        combined_handoff = _resolve(targets.get("combined_handoff_fasta")) or (combined if combined.exists() else None)
+        recommended = _resolve(targets.get("recommended_fasta"))
+        if include_secreted and tier2_count > 0:
+            if combined_handoff is not None:
+                if recommended is not None and recommended != combined_handoff:
+                    warnings.append(
+                        f"S-03: handoff recommended_fasta is Tier-1-only; using combined "
+                        f"Tier1+Tier2 handoff instead so {tier2_count} Tier-2 secreted "
+                        f"target(s) are not silently dropped."
+                    )
+                fasta_path = combined_handoff
+            elif recommended is not None:
+                warnings.append(
+                    f"S-03 WARNING: combined Tier1+Tier2 handoff FASTA missing; falling back to "
+                    f"Tier-1-only recommended_fasta, EXCLUDING {tier2_count} Tier-2 secreted "
+                    f"target(s). Re-run Step 1.4/handoff or pass --fasta explicitly."
+                )
+                fasta_path = recommended
+        elif recommended is not None:
+            fasta_path = recommended
+            if tier2_count > 0 and not include_secreted:
+                warnings.append(
+                    f"Tier-2 secreted targets excluded by explicit --exclude-secreted "
+                    f"({tier2_count} parent(s) in handoff)."
+                )
+    return fasta_path, warnings
+
+
 def main() -> int:
     start_time = time.perf_counter()
     parser = argparse.ArgumentParser(
@@ -400,24 +455,18 @@ def main() -> int:
     else:
         if args.fasta:
             fasta_path = Path(args.fasta)
+            if "tier1" in fasta_path.name.lower() and include_secreted:
+                warnings_list.append(
+                    "S-03 WARNING: explicit --fasta looks Tier-1-only while secreted "
+                    "inclusion is on; Tier-2 secreted targets in the handoff will not "
+                    "enter Step 2.1a unless the combined FASTA is supplied."
+                )
         else:
-            fasta_path = tables_dir / "step1_4_target_proteins.fasta"
-            handoff_path = run_dir / "stage1_handoff.json"
-            if handoff_path.exists():
-                try:
-                    handoff_data = json.loads(handoff_path.read_text(encoding="utf-8"))
-                    rec_raw = (handoff_data.get("targets") or {}).get("recommended_fasta")
-                    if rec_raw:
-                        rec_p = Path(str(rec_raw))
-                        if not rec_p.exists():
-                            alt_p = tables_dir / rec_p.name
-                            if alt_p.exists():
-                                rec_p = alt_p
-                        if rec_p.exists():
-                            fasta_path = rec_p
-                            print(f"[Step 2.1a] Using recommended_fasta from stage1_handoff.json: {fasta_path}")
-                except Exception:
-                    pass
+            fasta_path, handoff_warnings = resolve_input_fasta(run_dir, tables_dir, include_secreted)
+            warnings_list.extend(handoff_warnings)
+            for w in handoff_warnings:
+                print(f"[Step 2.1a] {w}")
+            print(f"[Step 2.1a] Using Stage 1 handoff FASTA: {fasta_path}")
         if not fasta_path.exists():
             selected_fasta_str = str(fasta_path)
             _fail_with_metrics(

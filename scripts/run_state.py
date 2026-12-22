@@ -399,6 +399,61 @@ def mark_workaround(
     return save_run_state(run_dir, state)
 
 
+def sync_vaccine_context(run_dir: Path, vaccine_context: str) -> Dict[str, Any]:
+    """Record the context a step ACTUALLY ran with (S-04). Unlike
+    set_context (a researcher scope change that stales downstream steps),
+    this only corrects the label to match completed work, with a decision
+    log entry; it never stales anything."""
+    if vaccine_context not in VALID_VACCINE_CONTEXTS:
+        raise ValueError(f"Invalid vaccine_context '{vaccine_context}'. Allowed: {VALID_VACCINE_CONTEXTS}")
+    state = load_run_state(run_dir)
+    prev_ctx = state.get("vaccine_context", "")
+    if prev_ctx != vaccine_context:
+        state["vaccine_context"] = vaccine_context
+        state["decisions"].append({
+            "timestamp_utc": utc_now_iso(), "step": "scope",
+            "decision": f"Synced vaccine_context label {prev_ctx} -> {vaccine_context} (actual Step 1.4 context; S-04)",
+        })
+        return save_run_state(run_dir, state)
+    return state
+
+
+def supersede_step0_with_local_counts(
+    run_dir: Path, counts_source: str, integer_verification: str,
+) -> Dict[str, Any]:
+    """S-02: explicit, provenance-stamped supersede of a FAILED Step 0.0
+    when NCBI counts are unavailable but the researcher supplied verified
+    local integer counts to Step 1.1 (the path Step 0.0's own error
+    instructs). Fail-closed: requires Step 0.0 FAILED, Step 1.1 completed,
+    and non-empty counts source + integer-verification provenance. Never
+    silent: decision-logged and stamped in the step note."""
+    source = str(counts_source or "").strip()
+    verification = str(integer_verification or "").strip()
+    if not source:
+        raise ValueError("--counts-source must name the local counts provenance (file/accession) for supersede.")
+    if not verification:
+        raise ValueError("--integer-verification must state how integer raw counts were verified for supersede.")
+    state = load_run_state(run_dir)
+    s0 = state["steps"]["step0_0"]["status"]
+    s11 = state["steps"]["step1_1"]["status"]
+    if s0 != "FAILED":
+        raise ValueError(f"Supersede applies only when step0_0 is FAILED (current: {s0}).")
+    if s11 not in ("COMPLETED", "COMPLETED_WITH_WARNINGS"):
+        raise ValueError(f"Supersede requires step1_1 completed with local counts (current: {s11}).")
+    note = (f"SUPERSEDED_LOCAL_COUNTS: Step 0.0 FAILED (NCBI counts unavailable) superseded by "
+            f"verified local counts; source={source}; integer_verification={verification}")
+    entry = state["steps"]["step0_0"]
+    entry["status"] = "COMPLETED_WITH_WARNINGS"
+    entry["warnings_count"] = max(1, int(entry.get("warnings_count", 0)))
+    entry["updated_at_utc"] = utc_now_iso()
+    entry["note"] = note
+    state["decisions"].append({
+        "timestamp_utc": utc_now_iso(), "step": "step0_0",
+        "decision": f"Superseded FAILED step0_0 with verified local counts (S-02): source={source}; integer_verification={verification}",
+    })
+    return save_run_state(run_dir, state)
+
+
 def format_status_snapshot(run_dir: Path) -> str:
     state = load_run_state(run_dir)
     lines = [
@@ -487,7 +542,12 @@ def write_stage1_handoff(run_dir: Path) -> Dict[str, Any]:
     tier3_new = tables_dir / "step1_4_excluded_tier3_membrane_unverified.csv"
     tier3_compat = tables_dir / "step1_4_excluded_peripheral_membrane.csv"
     excluded_tier3_csv = str(tier3_new if tier3_new.exists() else tier3_compat)
-    recommended_fasta = tier1_fasta if v_ctx == "senolytic" else combined_fasta
+    # S-03: recommended handoff is ALWAYS the combined Tier1+Tier2 FASTA
+    # (B-09 include-secreted default). Labelling Tier-1-only as recommended
+    # for senolytic silently dropped 330 secreted/SASP targets on GSE268487.
+    recommended_fasta = combined_fasta
+    if state.get("vaccine_context") != v_ctx:
+        sync_vaccine_context(run_dir, v_ctx)  # S-04 label correction
 
     handoff = {
         "generated_at_utc": utc_now_iso(),
@@ -533,6 +593,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--reason", default="", help="Reason note for --mark-workaround")
     parser.add_argument("--artifacts", default="", help="Comma-separated artifact file paths to verify for --mark-workaround")
     parser.add_argument("--write-handoff", action="store_true", help="Generate stage1_handoff.json")
+    parser.add_argument("--supersede-step0-local-counts", action="store_true",
+                        help="S-02: supersede FAILED step0_0 with verified local counts (requires --counts-source and --integer-verification; step1_1 must be completed)")
+    parser.add_argument("--counts-source", default="", help="Local counts provenance for --supersede-step0-local-counts")
+    parser.add_argument("--integer-verification", default="", help="How integer raw counts were verified, for --supersede-step0-local-counts")
     args = parser.parse_args(argv)
 
     run_dir = Path(args.run_dir)
@@ -553,11 +617,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1
     if args.record_decision:
         record_decision(run_dir, args.step, args.record_decision, propagate_stale=not args.no_propagate_stale)
+    if args.supersede_step0_local_counts:
+        try:
+            supersede_step0_with_local_counts(run_dir, args.counts_source, args.integer_verification)
+            print("[run_state] step0_0 superseded with verified local counts (COMPLETED_WITH_WARNINGS).")
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
     if args.write_handoff:
         handoff = write_stage1_handoff(run_dir)
         print(f"Handoff written: {run_dir / 'stage1_handoff.json'} (status={handoff['run_state_status']})")
     if args.status or not any(
-        [args.set_mode, args.set_context, args.update_step, args.mark_workaround, args.record_decision, args.write_handoff]
+        [args.set_mode, args.set_context, args.update_step, args.mark_workaround, args.record_decision, args.write_handoff, args.supersede_step0_local_counts]
     ):
         print(format_status_snapshot(run_dir))
         # B-16: --status exit code reflects pipeline state so set -e
