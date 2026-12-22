@@ -2,8 +2,8 @@
 
 A **100% pure-Python, zero-R** modular immunoinformatics agent skill and end-to-end discovery pipeline covering:
 
-1. **Stage 1 — Multi-Species Bulk RNA-Seq & Surfaceome Discovery** (`Steps 0.0 – 1.5`): NCBI GEO fetch -> cleaning & `edgeR::filterByExpr` -> PCA/outlier QC -> `PyDESeq2` + apeGLM shrinkage -> UniProtKB Swiss-Prot topology-aware surfaceome -> GO/KEGG/Reactome ORA.
-2. **Stage 2 — Multi-Epitope Subunit Vaccine (MESV) Design & Structural/Immune Validation** (`Steps 2.1a – 2.9` + optional `2.5b`, 17 tracked entries in `run_state.json`): ectodomain extraction -> 9-organ vital + pan-somatic HPA safety -> external-server antigen/allergen/toxin screening -> `TITLE/ABSTRACT` literature curation -> IEDB epitope prediction & 4-gate screening -> locus-separated HLA shortlisting & AFND population coverage -> compact `<= 400 aa` construct assembly & evaluation -> external-server 3D folding/validation -> TLR4/MD-2 docking -> CPU ANM NMA & Colab MD -> harmonized *E. coli* codon optimization -> `pET-28a(+)` in-silico cloning -> C-ImmSim immune simulation.
+1. **Module 1: Transcriptomic Target Discovery** — bulk RNA-seq differential expression, surfaceome/secretome prioritisation (`Steps 0.0 – 1.5`): NCBI GEO fetch -> cleaning & `edgeR::filterByExpr` -> PCA/outlier QC -> `PyDESeq2` + apeGLM shrinkage -> UniProtKB Swiss-Prot topology-aware surfaceome -> GO/KEGG/Reactome ORA.
+2. **Module 2: Multi-Epitope Subunit Vaccine Design** — MESV design with structural and immune validation (`Steps 2.1a – 2.9` + optional `2.5b`, 17 tracked entries in `run_state.json`): ectodomain extraction -> 9-organ vital + pan-somatic HPA safety -> external-server antigen/allergen/toxin screening -> `TITLE/ABSTRACT` literature curation -> IEDB epitope prediction & 4-gate screening -> locus-separated HLA shortlisting & AFND population coverage -> compact `<= 400 aa` construct assembly & evaluation -> external-server 3D folding/validation -> TLR4/MD-2 docking -> CPU ANM NMA & Colab MD -> harmonized *E. coli* codon optimization -> `pET-28a(+)` in-silico cloning -> C-ImmSim immune simulation.
 
 ---
 
@@ -19,8 +19,8 @@ A **100% pure-Python, zero-R** modular immunoinformatics agent skill and end-to-
   - **Structure, Docking & Dynamics (`2.5`, `2.6`, `2.6b`):** Domain-split `adjuvant_mean_plddt` vs `epitope_core_mean_plddt`, 4-tier fold QC (`pLDDT >= 70` / `PAE < 10 A` restricted patches & disulfides; `INVALIDATED_BY_LOW_CONFIDENCE_FOLD` flagging), non-short-circuit license+fold docking gates with opt-in `--exploratory-override` (`EXPLORATORY_NOT_FOR_PUBLICATION`), non-colliding ligand chain `L`, uppercase PDB ID casing, 3-tier construct identity resolver, dynamic truncation failure (`> 10%`), clash reliability stamping (`UNREFINED_CLASH_ESTIMATE`), adjuvant engagement & blind-pose warnings, `--render-mode {fast,publication}` PyMOL timings, per-chain B-factor variance filtering, and chain-break (`CA-CA > 4.2 A`) + Step 2.6 clash propagation in ANM NMA.
   - **Cloning & Immune Sim (`2.7`, `2.8`, `2.9`):** Unified `w < 0.20` rare-codon fraction with tandem cluster breaker, synonymous homopolymer breaker (`>= 6` nt), harmonized `45.0–58.0%` GC target + 54-nt 5' GC window, Biopython `SeqIO.write` circular GenBank output (zero `GenBank/Scanner.py` warnings), and C-ImmSim `SIM_HORIZON_MISMATCH` guard with `end_of_run` / `actual_sim_steps` / `simulated_days` metrics (`day350` populated only when `simulated_days >= 340`) + `hla_panel_mismatch` metadata.
 - **Governance, Telemetry & Offline Dashboards:**
-  - Canonical [`scripts/stage2_schema.py`](scripts/stage2_schema.py) attaches `elapsed_seconds`, `execution_telemetry`, and failure metrics across Stage 2.
-  - [`scripts/run_state.py`](scripts/run_state.py) tracks atomic step states and staleness propagation across Stage 1 and **all 17 Stage 2 entries** (`step2_1a`–`step2_9` + `stage2_report`).
+  - Canonical [`scripts/stage2_schema.py`](scripts/stage2_schema.py) attaches `elapsed_seconds`, `execution_telemetry`, and failure metrics across Module 2.
+  - [`scripts/run_state.py`](scripts/run_state.py) tracks atomic step states and staleness propagation across Module 1 and **all 17 Module 2 entries** (`step2_1a`–`step2_9` + `stage2_report`).
   - [`scripts/stage2_gate_renderer.py`](scripts/stage2_gate_renderer.py) renders deterministic, arithmetic-verified human-in-the-loop checkpoints.
   - Dual self-contained HTML dashboards ([`pipeline_report.html`](scripts/report_builder.py) and [`stage2_mesv_report.html`](scripts/stage2_report_builder.py)) with the vendored, SHA-256-checksummed [`3Dmol.js`](assets/3Dmol-min.js) viewer inlined (never downloaded from a CDN at build time; a missing/corrupt asset yields an honest "viewer unavailable offline" placeholder) and live verified PubMed/Europe PMC citations ([`scripts/literature_grounding.py`](scripts/literature_grounding.py)).
 
@@ -76,7 +76,7 @@ Authoritative detail: `SKILL.md` "External Servers & Options"; code-emitted guid
 npx skills add Irtzah28/bulk-rnaseq-mesv-immunoinformatics-skill
 ```
 
-This skill follows the Agent Skills (`SKILL.md`) open standard and is **format-compatible** with **Claude Code**, **Google Antigravity**, **Cursor**, **Codex CLI**, **Gemini CLI**, and **VS Code** (Copilot / Cline / Roo). The skill was used in **Google Antigravity** and **VS Code (GitHub Copilot)** during development, and the hardened version was end-to-end validated in a Linux agent environment (Python 3.12.3) on two real datasets (GSE50760 and GSE268487; see Limitations & Validation Status). Claude Code, Codex CLI, Cursor and Gemini CLI are format-compatible via the same standard but have not yet been individually run-tested. The host agent must be able to execute shell commands, and the system needs Python 3.12+ plus internet access for the GEO/UniProt/IEDB APIs. After installing, ask the agent to bootstrap the environment with `python scripts/setup_env.py`.
+This skill follows the Agent Skills (`SKILL.md`) open standard and is **format-compatible** with **Claude Code**, **Google Antigravity**, **Cursor**, **Codex CLI**, **Gemini CLI**, and **VS Code** (Copilot / Cline / Roo). The skill has been used in **Google Antigravity** and **VS Code (GitHub Copilot)**, and end-to-end validated in a Linux agent environment (Python 3.12.3) on two real datasets (GSE50760 and GSE268487; see Limitations & Validation Status). Claude Code, Codex CLI, Cursor and Gemini CLI are format-compatible via the same standard but have not yet been individually run-tested. The host agent must be able to execute shell commands, and the system needs Python 3.12+ plus internet access for the GEO/UniProt/IEDB APIs. After installing, ask the agent to bootstrap the environment with `python scripts/setup_env.py`.
 
 ### Option 2 — Local `.venv` Setup (Standalone CLI)
 
@@ -103,13 +103,13 @@ python -m venv .venv
 
 ## Modular 3-Mode Execution
 
-- **Mode A — Bulk RNA-Seq Only (Stage 1):** Run `00`–`05` (or any single step) and refresh `reports/pipeline_report.html`.
-- **Mode B — Direct MESV Design (Stage 2 Only):** Skip Stage 1 and pass custom protein FASTAs or UniProt IDs directly into `06_ectodomain_extraction.py`.
-- **Mode C — End-to-End (Stage 1 -> Stage 2):** Run Stage 1 through Step `1.4`/`1.5` and hand off `tables/step1_4_target_proteins.fasta` into Stage 2.
+- **Mode A — Bulk RNA-Seq Only (Module 1):** Run `00`–`05` (or any single step) and refresh `reports/pipeline_report.html`.
+- **Mode B — Direct MESV Design (Module 2 Only):** Skip Module 1 and pass custom protein FASTAs or UniProt IDs directly into `06_ectodomain_extraction.py`.
+- **Mode C — End-to-End (Module 1 -> Module 2):** Run Module 1 through Step `1.4`/`1.5` and hand off `tables/step1_4_target_proteins.fasta` into Module 2.
 
 ---
 
-## Stage 1 Pipeline Map (`Steps 0.0 – 1.5`)
+## Module 1: Transcriptomic Target Discovery — Pipeline Map (`Steps 0.0 – 1.5`)
 
 | Step | Script | Key Method / Current Default |
 | :--- | :--- | :--- |
@@ -123,7 +123,7 @@ python -m venv .venv
 
 ---
 
-## Stage 2 Pipeline Map (`Steps 2.1a – 2.9` + Optional `2.5b`)
+## Module 2: Multi-Epitope Subunit Vaccine Design — Pipeline Map (`Steps 2.1a – 2.9` + Optional `2.5b`)
 
 | Step | Script | Key Method / Current Default |
 | :--- | :--- | :--- |
@@ -152,8 +152,8 @@ python -m venv .venv
 | :--- | :--- |
 | [`setup_env.py`](scripts/setup_env.py) | Automated Python 3.12+ `.venv` bootstrapper (tested 3.12.3) and wheel-safe dependency check. |
 | [`exit_codes.py`](scripts/exit_codes.py) | Canonical exit-code/status discipline + report badge mapping (see Exit Codes below). |
-| [`stage1_utils.py`](scripts/stage1_utils.py) | Stage 1 telemetry, SHA-256 `config_hash`, and atomic JSON/text helpers. |
-| [`stage2_schema.py`](scripts/stage2_schema.py) | Canonical Stage 2 filenames, keys, `attach_stage2_telemetry`, and `write_stage2_failure_metrics`. |
+| [`stage1_utils.py`](scripts/stage1_utils.py) | Module 1 telemetry, SHA-256 `config_hash`, and atomic JSON/text helpers. |
+| [`stage2_schema.py`](scripts/stage2_schema.py) | Canonical Module 2 filenames, keys, `attach_stage2_telemetry`, and `write_stage2_failure_metrics`. |
 | [`run_state.py`](scripts/run_state.py) | Atomic `run_state.json`, `RUN_PROGRESS.md`, staleness propagation, and `stage1_handoff.json`. |
 | [`stage2_gate_renderer.py`](scripts/stage2_gate_renderer.py) | Deterministic human-in-the-loop gate Markdown renderer with arithmetic consistency assertions. |
 | [`literature_grounding.py`](scripts/literature_grounding.py) | Live NCBI E-utilities & Europe PMC PMID grounding with local JSON cache. |
@@ -164,17 +164,17 @@ python -m venv .venv
 ## Quick-Start Examples
 
 ```bash
-# Stage 1 example (GEO fetch -> ingestion -> dashboard)
+# Module 1 example (GEO fetch -> ingestion -> dashboard)
 .venv\Scripts\python.exe scripts/00_fetch_geo.py --gse GSE52778 --run-dir results/GSE52778_run
 .venv\Scripts\python.exe scripts/01_ingest_clean.py --counts results/GSE52778_run/data/GSE52778_raw_counts.tsv --metadata results/GSE52778_run/data/GSE52778_metadata.csv --run-dir results/GSE52778_run
 .venv\Scripts\python.exe scripts/report_builder.py --run-dir results/GSE52778_run
 
-# Stage 2 external screening export -> researcher return CSV -> ingest (e.g. Step 2.4)
+# Module 2 external screening export -> researcher return CSV -> ingest (e.g. Step 2.4)
 # NOTE: the export invocation exits 3 (awaiting researcher action), not 0.
 .venv\Scripts\python.exe scripts/14_construct_evaluation.py --run-dir results/GSE52778_run
 .venv\Scripts\python.exe scripts/14_construct_evaluation.py --run-dir results/GSE52778_run --ingest-screening results/GSE52778_run/tables/step2_4_external_template.csv
 
-# Stage 2 external 3D folding export -> native .zip auto-extract & validation (Step 2.5)
+# Module 2 external 3D folding export -> native .zip auto-extract & validation (Step 2.5)
 # NOTE: the export invocation exits 3 (awaiting researcher structure), not 0.
 .venv\Scripts\python.exe scripts/15_structure_validation.py --run-dir results/GSE52778_run
 .venv\Scripts\python.exe scripts/15_structure_validation.py --run-dir results/GSE52778_run --structure-file path/to/colabfold_result.zip
@@ -208,15 +208,15 @@ results/<run_name>/
 
 ## Limitations & Validation Status
 
-- **Validation scope:** End-to-end validated on two real datasets: GSE50760 (colorectal cancer vs normal colon, 18 vs 18, `cancer_taa`; 2,312 DEGs, 220 prioritised targets) and GSE268487 (replicative senescent vs proliferating human lung fibroblasts, 3 vs 3, `senolytic`; 8,942 DEGs, 917 prioritised targets; Stage 2.1 handoff tested to the researcher sign-off gate), with 255 regression tests. Earlier development versions were used in Google Antigravity and VS Code (GitHub Copilot). Other contexts/agents remain unvalidated until benchmarked, and each future benchmark dataset will be named here.
-- **Stage 1 scope:** Human bulk RNA-seq with integer raw counts and a case-vs-control design. FPKM/TPM-only matrices are rejected fail-closed (they are not valid DESeq2 input); single-cell, microarray, and pathogen-vaccine contexts are out of scope.
-- **External gates:** Several Stage 2 checks are manual or account-gated by design (e.g. VaxiJen, ANTIGENpro, docking servers, C-ImmSim). The skill documents the verified server/options/thresholds and instructs the agent to tell the researcher which checks remain; it never fabricates external scores. Local prescreen scores are preliminary, not substitutes for external evidence.
+- **Validation scope:** End-to-end validated on two real datasets: GSE50760 (colorectal cancer vs normal colon, 18 vs 18, `cancer_taa`; 2,312 DEGs, 220 prioritised targets) and GSE268487 (replicative senescent vs proliferating human lung fibroblasts, 3 vs 3, `senolytic`; 8,942 DEGs, 917 prioritised targets; Module 2 step 2.1 handoff tested to the researcher sign-off gate), with 255 regression tests. The skill has also been used in Google Antigravity and VS Code (GitHub Copilot). Other contexts/agents remain unvalidated until benchmarked, and each future benchmark dataset will be named here.
+- **Module 1 (Transcriptomic Target Discovery) scope:** Human bulk RNA-seq with integer raw counts and a case-vs-control design. FPKM/TPM-only matrices are rejected fail-closed (they are not valid DESeq2 input); single-cell, microarray, and pathogen-vaccine contexts are out of scope.
+- **External gates:** Several Module 2 (Multi-Epitope Subunit Vaccine Design) checks are manual or account-gated by design (e.g. VaxiJen, ANTIGENpro, docking servers, C-ImmSim). The skill documents the verified server/options/thresholds and instructs the agent to tell the researcher which checks remain; it never fabricates external scores. Local prescreen scores are preliminary, not substitutes for external evidence.
 - **IFNepitope:** Integrated as a documented IFN-gamma claim filter for HTL/MHC-II epitopes with fail-closed ingest validation; there is no auto-fetch mode yet.
 - **Constructs are in-silico designs** for researcher decision support, not validated vaccine candidates. Wet-lab validation is required for any candidate claim.
 - **Licence:** MIT (see [`LICENSE`](LICENSE)); vendored third-party code and external-server terms are listed in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md). Citation metadata: [`CITATION.cff`](CITATION.cff).
 
 ## Scope, Privacy & License Notes
 
-- **Host-Derived Scope:** Stage 1 supports human host-derived **Cancer TAA** (`cancer_taa`) and **Senolytic** (`senolytic`) bulk RNA-seq vaccine workflows (plus `host_surfaceome` fallback). Pathogen vaccines are out of scope.
+- **Host-Derived Scope:** Module 1 supports human host-derived **Cancer TAA** (`cancer_taa`) and **Senolytic** (`senolytic`) bulk RNA-seq vaccine workflows (plus `host_surfaceome` fallback). Pathogen vaccines are out of scope.
 - **Data Privacy:** Raw count matrices and metadata are processed strictly locally. External web-server submissions (screening, 3D folding, docking, C-ImmSim) are **researcher-driven / consent-gated** with zero silent uploads.
 - **Structure Licensing:** AlphaFold 3 Server outputs carry non-commercial terms and automatically set `docking_permitted=False` in Step `2.5`; use open-license predictors (ColabFold, Boltz-1/2, Chai-1) when proceeding to Step `2.6` docking.

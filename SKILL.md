@@ -1,6 +1,6 @@
 ---
 name: mesv-bio-skill
-description: "Modular pure-Python bioinformatics framework supporting (1) Standalone Bulk RNA-Seq Transcriptomics (Stage 1: GEO fetch, cleaning, QC/PCA, PyDESeq2, UniProt annotation/surfaceome, GO/KEGG/Reactome pathway enrichment), (2) Standalone Reverse Vaccinology / MESV Design (Stage 2: direct from user protein FASTA/UniProt IDs), or (3) Combined End-to-End RNA-Seq to Senolytic/MESV Vaccine Design. Executes deterministically with official API preflight verification, zero hallucination, and separate Stage 1 & Stage 2 interactive HTML dashboards."
+description: "Modular pure-Python bioinformatics framework supporting (1) Standalone Bulk RNA-Seq Transcriptomics (Module 1, Transcriptomic Target Discovery: GEO fetch, cleaning, QC/PCA, PyDESeq2, UniProt annotation/surfaceome, GO/KEGG/Reactome pathway enrichment), (2) Standalone Reverse Vaccinology / MESV Design (Module 2, Multi-Epitope Subunit Vaccine Design: direct from user protein FASTA/UniProt IDs), or (3) Combined End-to-End RNA-Seq to Senolytic/MESV Vaccine Design. Executes deterministically with official API preflight verification, zero hallucination, and separate Module 1 & Module 2 interactive HTML dashboards."
 ---
 
 # `mesv-bio-skill` — Agent Execution & Authenticity Protocol
@@ -9,29 +9,29 @@ description: "Modular pure-Python bioinformatics framework supporting (1) Standa
 > This skill is scoped exclusively to host-derived endogenous antigen vaccines (**Cancer TAA** and **Senolytic**) starting from human bulk RNA-seq (with an optional `host_surfaceome` fallback). Viral, bacterial, or parasitic pathogen vaccines require a separate reverse-vaccinology workflow (no host RNA-seq DEG stage, no HPA normal-tissue safety panel, and strict zero-human-homology filtering). If a user requests a pathogen vaccine, stop before running host pipelines, explain the mismatch clearly, and advise using a dedicated pathogen workflow.
 
 ## Human-in-the-Loop Contract (Not 100% End-to-End Automation)
-This skill is a **researcher-guided decision-support workflow**, not a claim of 100% end-to-end automation. Its designed scope is bulk RNA-seq differential-expression and pathway analysis (Stage 1) feeding host-derived senolytic / cancer-TAA multi-epitope vaccine design (Stage 2). The division of labour is explicit:
+This skill is a **researcher-guided decision-support workflow**, not a claim of 100% end-to-end automation. Its designed scope is bulk RNA-seq differential-expression and pathway analysis (**Module 1: Transcriptomic Target Discovery**, Steps 0.0–1.5) feeding host-derived senolytic / cancer-TAA multi-epitope vaccine design (**Module 2: Multi-Epitope Subunit Vaccine Design**, Steps 2.1–2.9). The division of labour is explicit:
 - **The agent** runs the deterministic local pipeline, applies the fail-closed gates, exports ready-to-submit input files for external servers (FASTA + CSV templates with exact columns), and ingests/validates the results the researcher returns. Closed gates stay closed: missing external evidence is `NOT_EVALUATED`/awaiting, never a silent PASS, and no external score, structure, docking result or simulation output is ever fabricated.
 - **The researcher** provides the study-specific decisions and inputs: dataset and contrast/design, target sign-off, **adjuvant(s) and linker/architecture choices** for construct assembly (a documented default panel exists, but the agent must surface it and let the researcher confirm or replace it with study-appropriate adjuvants/linkers), the **docking receptor** appropriate to the study (the agent must ask/confirm rather than silently assuming one), and submissions to manual/account-gated external servers, returning the raw results to the agent for ingest.
 - Before construct assembly (Step 2.3) and docking preparation (Step 2.6), the agent states which adjuvant/linker/receptor inputs it will use and where they came from (researcher-provided vs documented default), so the researcher can supply proper study-related data instead of inheriting silent defaults.
 
-## Stage 1 Agent Orchestration Modes & Contracts
+## Module 1 Agent Orchestration Modes & Contracts
 - **Persistent Run-State & Context-Efficient Resume:** Check progress via `<PYTHON_EXE> scripts/run_state.py --run-dir <run_dir> --status` (reads compact ~15–25 line `run_state.json` / `RUN_PROGRESS.md` without loading large CSVs).
 - **Guided vs. Autopilot Execution (Offer Once After `Step 0.0`):** After `00_fetch_geo.py` completes, summarize detected groups and `candidate_pairing_columns` and ask the user once whether to proceed in **`guided`** mode (pause after each QC/design gate) or **`autopilot`** mode (`run_state.py --set-mode autopilot`, auto-advancing unless a `WARN`/`FAILED`/`STALE` gate triggers). Record explicit overrides with `run_state.py --record-decision`.
-- **Pre-Step Brief & Post-Step Evidence-Grounded Debrief:** Before each Stage 1 step, state the biological goal, exact inputs, and key parameters; after completion, report exact metrics from `step1_*_metrics.json`, any `warnings`/`fallbacks_used`, and next recommended action.
+- **Pre-Step Brief & Post-Step Evidence-Grounded Debrief:** Before each Module 1 step, state the biological goal, exact inputs, and key parameters; after completion, report exact metrics from `step1_*_metrics.json`, any `warnings`/`fallbacks_used`, and next recommended action.
 - **Local-Counts Supersede (S-02):** If Step 0.0 fails closed because NCBI-generated counts are unavailable and the researcher supplies verified local integer counts to Step 1.1, record the provenance explicitly with `run_state.py --supersede-step0-local-counts --counts-source "<file/accession>" --integer-verification "<how integer raw counts were verified>"`. This stamps Step 0.0 `COMPLETED_WITH_WARNINGS` (decision-logged) so a valid run can reach a clean handoff; without recorded provenance the handoff stays `BLOCKED_STALE_OR_FAILED`. Never supersede silently or for unverified/FPKM/TPM input. HTSeq `__`-prefixed summary rows are dropped at Step 1.1 ingest and counted in metrics (S-01).
 - **Tier-2 Handoff (S-03):** `stage1_handoff.json` `recommended_fasta` is always the combined Tier 1 + Tier 2 FASTA, in every context including `senolytic` (secreted/SASP targets are biologically central there). Step 2.1a defaults to the combined handoff; a legacy Tier-1-only recommendation is overridden with a loud counted warning, and `--exclude-secreted` is the only, explicit, counted opt-out.
-- **Clean Stage 1 Handoff (`stage1_handoff.json`):** `report_builder.py` / `run_state.py --write-handoff` exports `vaccine_context`, Tier 1/Tier 2/Excluded Tier 3 counts, and `run_state_status` (refusing `"CLEAN"` if any Stage 1 step is `STALE` or `FAILED`).
+- **Clean Module 1 Handoff (`stage1_handoff.json`):** `report_builder.py` / `run_state.py --write-handoff` exports `vaccine_context`, Tier 1/Tier 2/Excluded Tier 3 counts, and `run_state_status` (refusing `"CLEAN"` if any Module 1 step is `STALE` or `FAILED`).
 
 ## Modular 3-Mode Execution Architecture (MANDATORY)
 This skill is strictly modular. Detect the user's intent from plain language and execute **only** what is requested—with 100% accuracy and zero unauthorized script modifications:
-1. **Mode A — Bulk RNA-Seq Only (Full Stage 1 or Any Single Step):** If the user asks for Bulk RNA-Seq analysis (or a specific step like *"clean counts"*, *"run PCA"*, *"find DEGs"*, *"annotate genes"*, *"run GO/KEGG enrichment"*), execute only the requested Stage 1 step(s) and refresh the **Stage 1 Dashboard** (`pipeline_report.html`).
-2. **Mode B — Direct Vaccine / MESV Design (Stage 2 Only):** If the user provides protein FASTA sequences or UniProt IDs directly for vaccine/epitope/ectodomain design, **skip Stage 1 completely**, start directly at Stage 2, and refresh the **Stage 2 Dashboard** (`stage2_mesv_report.html`).
-3. **Mode C — Combined End-to-End (Stage 1 -> Stage 2):** If the user asks for Bulk RNA-Seq target discovery followed by Senolytic/MESV vaccine design, run Stage 1 through Step 1.4/1.5 (refreshing `pipeline_report.html`) and automatically pass `<run_dir>/tables/step1_4_target_proteins.fasta` into Stage 2 (refreshing `stage2_mesv_report.html`).
+1. **Mode A — Bulk RNA-Seq Only (Full Module 1 or Any Single Step):** If the user asks for Bulk RNA-Seq analysis (or a specific step like *"clean counts"*, *"run PCA"*, *"find DEGs"*, *"annotate genes"*, *"run GO/KEGG enrichment"*), execute only the requested Module 1 step(s) and refresh the **Module 1 Dashboard** (`pipeline_report.html`).
+2. **Mode B — Direct Vaccine / MESV Design (Module 2 Only):** If the user provides protein FASTA sequences or UniProt IDs directly for vaccine/epitope/ectodomain design, **skip Module 1 completely**, start directly at Module 2, and refresh the **Module 2 Dashboard** (`stage2_mesv_report.html`).
+3. **Mode C — Combined End-to-End (Module 1 -> Module 2):** If the user asks for Bulk RNA-Seq target discovery followed by Senolytic/MESV vaccine design, run Module 1 through Step 1.4/1.5 (refreshing `pipeline_report.html`) and automatically pass `<run_dir>/tables/step1_4_target_proteins.fasta` into Module 2 (refreshing `stage2_mesv_report.html`).
 
 ## Plain-Language Intent Routing (Zero-Friction User Experience)
 Users will speak in plain language without naming script files or paths. Automatically map their intent to the locked scripts below and auto-detect the active `<run_dir>` under `results/`:
 
-**Stage 1 (Bulk RNA-Seq -> `scripts/report_builder.py` -> `reports/pipeline_report.html`):**
+**Module 1 (Bulk RNA-Seq -> `scripts/report_builder.py` -> `reports/pipeline_report.html`):**
 - *"Download / fetch GEO dataset GSE..."* -> **Step 0.0** (`00_fetch_geo.py`)
 - *"Clean / filter / align counts and metadata"* -> **Step 1.1** (`01_ingest_clean.py`)
 - *"Run QC / PCA / check batch effect or outliers"* -> **Step 1.2** (`02_exploratory_qc.py`)
@@ -39,7 +39,7 @@ Users will speak in plain language without naming script files or paths. Automat
 - *"Annotate DEGs / map to UniProt / find surfaceome targets / export FASTA"* -> **Step 1.4** (`04_target_prioritization.py`)
 - *"Run GO/KEGG/Reactome pathway enrichment / functional enrichment"* -> **Step 1.5** (`05_pathway_enrichment.py`)
 
-**Stage 2 (Human Host-Target / Senolytic MESV -> `scripts/stage2_report_builder.py` -> `reports/stage2_mesv_report.html`):**
+**Module 2 (Human Host-Target / Senolytic MESV -> `scripts/stage2_report_builder.py` -> `reports/stage2_mesv_report.html`):**
 - *"Perform sequence QC / verify membrane topology / extract extracellular ectodomains / check N-linked glycosylation"* -> **Step 2.1a** (`06_ectodomain_extraction.py`)
 - *"Check normal tissue expression specificity / vital-organ safety filter / HPA+GTEx safety audit / healthy blood & immune-cell expression"* -> **Step 2.1b** (`07_vital_tissue_safety.py`)
 - *"Screen parent ectodomains for antigenicity and allergenicity / rank immunogenic non-allergenic antigens"* -> **Step 2.1c** (`08_antigen_screening.py`)
@@ -72,7 +72,7 @@ Never fail on missing packages, wheel build errors (e.g., `numcodecs` / `anndata
 
 ## Dynamic External API Preflight, Schema Verification & Canary Protocol (MANDATORY)
 
-Whenever any Stage 1 or Stage 2 step interacts with an external REST API or web service (**NCBI GEO**, **UniProtKB REST API**, **g:Profiler**, **Human Protein Atlas / GTEx**, **IEDB Next-Generation Tools**, **PDB / AlphaFold**, etc.), the agent MUST act like a senior computational biologist and enforce this 4-step verification protocol:
+Whenever any Module 1 or Module 2 step interacts with an external REST API or web service (**NCBI GEO**, **UniProtKB REST API**, **g:Profiler**, **Human Protein Atlas / GTEx**, **IEDB Next-Generation Tools**, **PDB / AlphaFold**, etc.), the agent MUST act like a senior computational biologist and enforce this 4-step verification protocol:
 
 1. **Use 100% Official Endpoint & Request Schema First:** Always submit requests using the official documented endpoint URL, official `tool_group` / `method` identifiers, and exact parameter keys.
 2. **Minimal Canary / Smoke Verification Before Full Batch:** Before submitting multi-protein or large-cohort jobs, verify that the endpoint accepts the payload schema and returns parseable output columns using a lightweight canary check (for example, Step 2.2a runs a 20-aa dummy sequence `>canary_preflight\nACDEFGHIKLMNPQRSTVWY` across `mhci`, `mhcii`, and `bcell_sequence` before submitting real antigens).
@@ -96,8 +96,8 @@ Every run MUST use a single `--run-dir` / `--output-dir` (e.g., `results/GSE5277
 * `<run_dir>/metrics/` — All `step*_metrics.json` and `step*_summary.md` files
 * `<run_dir>/cache/` — Per-step fault-tolerant API response checkpoints (e.g., `cache/step2_2a/`, `cache/literature/` for NCBI E-utilities & Europe PMC PMID caches)
 * `<run_dir>/reports/` — Dedicated offline interactive dashboards:
-* `pipeline_report.html` — Stage 1 Bulk RNA-Seq dashboard (`scripts/report_builder.py`)
-* `stage2_mesv_report.html` — Stage 2 Immunoinformatics & MESV dashboard (`scripts/stage2_report_builder.py`)
+* `pipeline_report.html` — Module 1 Bulk RNA-Seq dashboard (`scripts/report_builder.py`)
+* `stage2_mesv_report.html` — Module 2 Immunoinformatics & MESV dashboard (`scripts/stage2_report_builder.py`)
 
 
 
@@ -105,19 +105,19 @@ Every run MUST use a single `--run-dir` / `--output-dir` (e.g., `results/GSE5277
 
 1. **Never Edit Deterministic Scripts During Execution:** Execute scripts in `scripts/` via CLI flags only. Do not modify script logic or hardcode paths during a pipeline run.
 2. **Never Edit `metrics.json`:** All `<run_dir>/metrics/step*_metrics.json` files are deterministically generated by Python and are the **sole source of truth**.
-3. **Universal JSON & Summary Contract:** Every Stage 2 `step2_*_metrics.json` MUST contain `"warnings": [...]` (empty list `[]` if none), `"outputs": {"tables": [...], "figures": [...], "figure_captions": {<png_name>: <caption_str>}, ...}`, and a 3-section manuscript summary `<run_dir>/metrics/step*_summary.md` (**`1. Scientific Rationale & Method`**, **`2. Key Deterministic Findings`**, **`3. QC Assessment & Transparency Notes`**) grounded **100% in exact numbers** from `metrics.json` (never invent or extrapolate statistics).
+3. **Universal JSON & Summary Contract:** Every Module 2 `step2_*_metrics.json` MUST contain `"warnings": [...]` (empty list `[]` if none), `"outputs": {"tables": [...], "figures": [...], "figure_captions": {<png_name>: <caption_str>}, ...}`, and a 3-section manuscript summary `<run_dir>/metrics/step*_summary.md` (**`1. Scientific Rationale & Method`**, **`2. Key Deterministic Findings`**, **`3. QC Assessment & Transparency Notes`**) grounded **100% in exact numbers** from `metrics.json` (never invent or extrapolate statistics).
 4. **Literature Grounding & Zero-Fabrication PMID Rule (`scripts/literature_grounding.py`):**
-   * Both Stage 1 (`0.0`–`1.5`) and Stage 2 (`2.1a`–`2.9`) support automated live literature grounding via `<PYTHON_EXE> scripts/literature_grounding.py --run-dir <run_dir> --stage all` (querying **NCBI E-utilities `gds`/`pubmed`** and **Europe PMC REST API** with local JSON cache under `cache/literature/` and retry backoff).
+   * Both Module 1 (`0.0`–`1.5`) and Module 2 (`2.1a`–`2.9`) support automated live literature grounding via `<PYTHON_EXE> scripts/literature_grounding.py --run-dir <run_dir> --stage all` (querying **NCBI E-utilities `gds`/`pubmed`** and **Europe PMC REST API** with local JSON cache under `cache/literature/` and retry backoff).
    * Short/ambiguous gene symbols (e.g., `FAP` vs. Familial Adenomatous Polyposis) are disambiguated with molecular context (`"gene" OR "protein" OR "expression" OR "mRNA"`), UniProt protein aliases, and exclusion clauses. Only live-verified `PMIDs` actually returned by the APIs are cited; zero-hit queries record `0 hits` transparently.
 5. **Mandatory Stage-Specific Dashboard Refresh:**
-* After any **Stage 1** step (`0.0`–`1.5`), run:
+* After any **Module 1** step (`0.0`–`1.5`), run:
 ```bash
 <PYTHON_EXE> scripts/report_builder.py --run-dir <run_dir>
 
 ```
 
 
-* After any **Stage 2** step (`2.1a`–`2.9`), run:
+* After any **Module 2** step (`2.1a`–`2.9`), run:
 ```bash
 <PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>
 
@@ -137,7 +137,7 @@ Every run MUST use a single `--run-dir` / `--output-dir` (e.g., `results/GSE5277
 
 ---
 
-## Stage 1: Bulk RNA-Seq Transcriptomics & Surfaceome Target Discovery (LOCKED)
+## Module 1: Transcriptomic Target Discovery — Bulk RNA-Seq & Surfaceome Prioritisation (LOCKED)
 
 ### Step 0.0: Fetch Authentic Multi-Species NCBI GEO Dataset
 
@@ -188,7 +188,7 @@ Every run MUST use a single `--run-dir` / `--output-dir` (e.g., `results/GSE5277
   --padj 0.05 --lfc 1.0
 ```
 
-* **Scientific Standard, Pairing Guard & apeGLM Shrinkage:** Places adjustment covariates before the condition of interest (`~ donor + condition`), checks `paired_donors` vs `singleton_donors` (`--drop-unpaired` supported) and design-matrix full rank before fitting (falling back cleanly if rank-deficient), runs `PyDESeq2` Wald test, snapshots `raw_df` before `lfc_shrink()` (Zhu et al., 2019), exports both `log2FoldChange_raw` and `log2FoldChange_shrunk` (retaining `log2FoldChange` alias for Stage 2 compatibility and never overwriting legitimate `NaN` rows), maps IDs via **MyGene.info v3**, and clips `padj` at `1e-300` for `-log10` Volcano plotting.
+* **Scientific Standard, Pairing Guard & apeGLM Shrinkage:** Places adjustment covariates before the condition of interest (`~ donor + condition`), checks `paired_donors` vs `singleton_donors` (`--drop-unpaired` supported) and design-matrix full rank before fitting (falling back cleanly if rank-deficient), runs `PyDESeq2` Wald test, snapshots `raw_df` before `lfc_shrink()` (Zhu et al., 2019), exports both `log2FoldChange_raw` and `log2FoldChange_shrunk` (retaining `log2FoldChange` alias for Module 2 compatibility and never overwriting legitimate `NaN` rows), maps IDs via **MyGene.info v3**, and clips `padj` at `1e-300` for `-log10` Volcano plotting.
 * **Post-Step:** Inspect `step1_3_metrics.json` (`lfc_shrinkage`, `pairing_audit`), verify 3-section `step1_3_summary.md`, and refresh `pipeline_report.html`.
 
 ### Step 1.4: Topology-Aware Surfaceome Prioritization, Composite Ranking & Cached Proteome
@@ -215,19 +215,19 @@ Every run MUST use a single `--run-dir` / `--output-dir` (e.g., `results/GSE5277
 
 * **API & Statistical Standard:** Over-Representation Analysis (Fisher's Exact / Hypergeometric test with BH-FDR) across GO:BP, GO:MF, GO:CC, KEGG, and Reactome via official **g:Profiler REST API** (`biit.cs.ut.ee/gprofiler/api/gost/profile/`, Kolberg et al., 2023). Reads mapped `gene_symbol`s directly from `step1_3_significant_degs.csv` (logging `input_degs_count`, `unique_valid_query_genes`, and `unmapped_or_dropped_count`) and uses the **tissue-expressed tested gene universe** (`tables/step1_3_deseq2_all_genes.csv`, `domain_scope="custom_annotated"`) by default to eliminate whole-genome tissue bias. Retains all significant terms in `step1_5_enrichment_all.csv` while filtering ultra-generic parent GO terms (`term_size > --max-go-term-size`, default `2000`) from dotplots and `top_5_go_bp` so specific biological mechanisms are highlighted. Exports 300 DPI `.png` + `.svg` dotplots.
 * **Post-Step:** Inspect `step1_5_metrics.json`, verify 3-section `step1_5_summary.md`, and refresh `pipeline_report.html` via `scripts/report_builder.py`.
-* **Stage 1 Literature Grounding Sync (Auto-Wired + Standalone Refresh):** Steps `0.0`–`1.5` automatically attach verified dataset/method/target `PMIDs` via `scripts/literature_grounding.py`; to refresh or backfill Stage 1 citations across an existing run without re-downloading GEO matrices, run `<PYTHON_EXE> scripts/literature_grounding.py --run-dir <run_dir> --stage stage1` (or `--stage all`) followed by `<PYTHON_EXE> scripts/report_builder.py --run-dir <run_dir>`.
+* **Module 1 Literature Grounding Sync (Auto-Wired + Standalone Refresh):** Steps `0.0`–`1.5` automatically attach verified dataset/method/target `PMIDs` via `scripts/literature_grounding.py`; to refresh or backfill Module 1 citations across an existing run without re-downloading GEO matrices, run `<PYTHON_EXE> scripts/literature_grounding.py --run-dir <run_dir> --stage stage1` (or `--stage all`) followed by `<PYTHON_EXE> scripts/report_builder.py --run-dir <run_dir>`.
 
 ---
 
-## Stage 2: Human Host-Target / Senolytic MESV Design
+## Module 2: Multi-Epitope Subunit Vaccine Design — Human Host-Target / Senolytic MESV
 
-* **Direct Entry Input:** User-supplied protein FASTA / UniProt IDs (Mode B) OR `<run_dir>/tables/step1_4_target_proteins.fasta` from Stage 1 (Mode C).
-* **Dedicated Dashboard:** Every Stage 2 step MUST refresh `<run_dir>/reports/stage2_mesv_report.html` via `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>` (never `report_builder.py`). Both dashboards render **Verified Literature Citations** boxes from `literature_citations` populated by `scripts/literature_grounding.py`.
+* **Direct Entry Input:** User-supplied protein FASTA / UniProt IDs (Mode B) OR `<run_dir>/tables/step1_4_target_proteins.fasta` from Module 1 (Mode C).
+* **Dedicated Dashboard:** Every Module 2 step MUST refresh `<run_dir>/reports/stage2_mesv_report.html` via `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>` (never `report_builder.py`). Both dashboards render **Verified Literature Citations** boxes from `literature_citations` populated by `scripts/literature_grounding.py`.
 
-### Stage 2 Researcher-Supervised Compliance Contract (MANDATORY)
+### Module 2 Researcher-Supervised Compliance Contract (MANDATORY)
 
 1. **Co-Pilot Supervision Rule:** Automate deterministic computation, structure/QC checks, and live literature curation, but **never** finalize major biological selections without explicit researcher review.
-2. **Mandatory Deterministic Gate Rendering (`stage2_gate_renderer.py`):** At every Stage 2 approval gate (`step2_1c`, `step2_1d`, `step2_2a`, `step2_2b`, `step2_2c`, `step2_3`, `step2_4`, `step2_5`, `step2_7`, `step2_8`, `step2_9`), ALWAYS run `<PYTHON_EXE> scripts/stage2_gate_renderer.py --run-dir <run_dir> --gate <step_id>` and present its verified Markdown output verbatim (zero manual transcription of counts).
+2. **Mandatory Deterministic Gate Rendering (`stage2_gate_renderer.py`):** At every Module 2 approval gate (`step2_1c`, `step2_1d`, `step2_2a`, `step2_2b`, `step2_2c`, `step2_3`, `step2_4`, `step2_5`, `step2_7`, `step2_8`, `step2_9`), ALWAYS run `<PYTHON_EXE> scripts/stage2_gate_renderer.py --run-dir <run_dir> --gate <step_id>` and present its verified Markdown output verbatim (zero manual transcription of counts).
 3. **Mandatory `step2_1d` Hard Gate (Even in `autopilot` Mode):** After `step2_1d` completes, render `--gate step2_1d` (Recommended vs. Excluded/Cautioned Target Dossier with live PMIDs) and **wait for explicit researcher sign-off** (Approve recommended list / Add or remove specific genes / Provide custom gene list), logged via `run_state.py --record-decision --step step2_1d`, before starting `step2_2a`.
 4. **Additional Hard Consent Gates:** Pause for explicit researcher confirmation before:
    - External web-API/server submissions (AllerCatPro 2.0, IEDB, ANTIGENpro, IFNepitope (HTL/MHC-II only), folding, docking, C-ImmSim — see External Servers & Options for per-gate automation status; VaxiJen/AllerTOP are manual-browser only, C-ImmSim/docking servers account-gated)
@@ -240,7 +240,7 @@ Every run MUST use a single `--run-dir` / `--output-dir` (e.g., `results/GSE5277
 
 ### External Servers & Options — Authoritative Gate Reference (MANDATORY)
 
-This section is the authoritative record of which external servers/options each Stage 2 gate uses, verified live on **2026-12-21**. Code-emitted guidance mirrors it from the single source `scripts/stage2_schema.py` (`EXTERNAL_SERVER_GUIDANCE` / `external_guidance_lines()`); `README.md` mirrors the essentials. If a server's behaviour changes, update all three together and re-verify live — never silently substitute a different server, model, or threshold.
+This section is the authoritative record of which external servers/options each Module 2 gate uses, verified live on **2026-12-21**. Code-emitted guidance mirrors it from the single source `scripts/stage2_schema.py` (`EXTERNAL_SERVER_GUIDANCE` / `external_guidance_lines()`); `README.md` mirrors the essentials. If a server's behaviour changes, update all three together and re-verify live — never silently substitute a different server, model, or threshold.
 
 **Universal rules (every external gate):**
 
@@ -319,7 +319,7 @@ Queries **only** AllerCatPro 2.0 (batch, B-18 dummy + length verification, per-s
 
 ### Step 2.1a: Sequence QC, UniProt Topology & Extracellular Ectodomain Extraction
 
-* **Mode C (From Stage 1):**
+* **Mode C (From Module 1):**
 
 ```bash
 <PYTHON_EXE> scripts/06_ectodomain_extraction.py --run-dir <run_dir>
@@ -335,7 +335,7 @@ Queries **only** AllerCatPro 2.0 (batch, B-18 dummy + length verification, per-s
 
 * **Optional Flags:** `--fasta <path>`, `--min-ectodomain-len 20`, `--exclude-secreted`, `--allow-unverified-topology`. Tier 2 secreted targets are included BY DEFAULT as mature secreted segments (`segment_type=tier2_secreted_mature`, signal peptide removed, tier label preserved) for downstream safety screening; `--include-secreted` is still accepted, `--exclude-secreted` is the explicit counted opt-out (see `tier_counts` in `step2_1a_metrics.json`).
 * **API & Scientific Standard:** Performs strict sequence QC (deduplication, length >= 30 aa, non-standard AA <= 5%), queries official **UniProtKB REST API** (`rest.uniprot.org/uniprotkb/{accession}.json`) for exact `Signal`, `Propeptide`, `Transmembrane`, `Topological domain (Extracellular)`, and `N-linked Glycosylation` coordinates, extracts exposed extracellular ectodomains/loops (`>= 20 aa`), and flags heavily glycosylated domains (`> 5 sites / 100 aa`). Never fabricates missing UniProt topology coordinates.
-* **QC Gate & Post-Step:** Inspect `metrics/step2_1a_metrics.json` (proceed to Step 2.1b only if `ectodomains_extracted >= 1`), write `metrics/step2_1a_summary.md` strictly from `step2_1a_metrics.json`, and refresh the **Stage 2 Dashboard** via `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
+* **QC Gate & Post-Step:** Inspect `metrics/step2_1a_metrics.json` (proceed to Step 2.1b only if `ectodomains_extracted >= 1`), write `metrics/step2_1a_summary.md` strictly from `step2_1a_metrics.json`, and refresh the **Module 2 Dashboard** via `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
 
 ### Step 2.1b: Healthy Vital-Tissue & Blood/Immune-Cell Safety Audit
 
@@ -346,7 +346,7 @@ Queries **only** AllerCatPro 2.0 (batch, B-18 dummy + length verification, per-s
 
 * **Optional Flags:** `--ectodomains-csv <path>`, `--ectodomains-fasta <path>`, `--max-vital-ntpm 15.0`, `--caution-vital-ntpm 50.0`, `--allow-caution`, `--exclude-high-immune`.
 * **API & Scientific Standard:** Live-fetches and caches the official **Human Protein Atlas + GTEx Consensus Tissue TSV** (`rna_tissue_consensus.tsv.zip`) and **HPA Blood/Immune-Cell TSV** (`rna_immune_cell.tsv.zip`) in `<run_dir>/data/`. Evaluates exact baseline `nTPM` across 9 vital organs (`heart muscle`, `cerebral cortex`, `liver`, `kidney`, `lung`, `bone marrow`, `skeletal muscle`, `spinal cord`, `retina`), stratifies healthy blood/immune-cell expression, and records direct HPA Tissue IHC & Immune Atlas links. Never fabricates `0.0` for missing genes (`UNVERIFIED` targets are excluded by default).
-* **QC Gate & Post-Step:** Inspect `metrics/step2_1b_metrics.json` (proceed to Step 2.1c only if `safe_targets_passed >= 1`, exported to `tables/step2_1b_safe_ectodomains.fasta`), write `metrics/step2_1b_summary.md` strictly from `step2_1b_metrics.json`, and refresh the **Stage 2 Dashboard** via `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
+* **QC Gate & Post-Step:** Inspect `metrics/step2_1b_metrics.json` (proceed to Step 2.1c only if `safe_targets_passed >= 1`, exported to `tables/step2_1b_safe_ectodomains.fasta`), write `metrics/step2_1b_summary.md` strictly from `step2_1b_metrics.json`, and refresh the **Module 2 Dashboard** via `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
 
 ### Step 2.1c: Parent Ectodomain Antigenicity, Allergenicity & Toxicity Screening (`ARCH-V2-01` External Server Default)
 
@@ -373,7 +373,7 @@ Queries **only** AllerCatPro 2.0 (batch, B-18 dummy + length verification, per-s
 * **External Server Matrix & Mandatory User-Confirmation Gate (Applies to Steps `2.1c`, `2.2b`, and `2.4`):** See **External Servers & Options** above for the authoritative per-gate table. In short: antigenicity = VaxiJen v2.0 **tumour** `>= 0.4` (**manual browser only** — Cloudflare-blocked to programmatic and automated-browser clients; submit singly, never claim automation) **or** ANTIGENpro via SCRATCH (`https://scratch.proteomics.igb.uci.edu/`, one sequence per submission, tick only ANTIGENpro, email mandatory/results by email, probability `>= 0.5`, different model — never mix scales); allergenicity = AllerCatPro 2.0 (`https://allercatpro.bii.a-star.edu.sg/`, programmatic batch <= 50 with sacrificial dummy + length verification; AllerTOP is likewise Cloudflare-blocked); toxicity = ToxinPred2 hybrid `<= 0.6` Non-Toxin for targets/constructs, ToxinPred v1 peptide SVM `< 0.0` for short epitopes (ToxinPred2 on 8–20-mers is out-of-domain).
   - **Submission Transport, Consent & Fallback Rule:** **ALWAYS require user confirmation before submitting sequences externally**, and respect each server's automation status (programmatic OK / manual browser / account-gated / blocked). Never bypass Cloudflare/CAPTCHA/account gates. If a server is unreachable, blocked, or pending (e.g. ANTIGENpro email delivery), tell the researcher exactly which check remains outstanding, record an explicit warning (`--external-warning` where supported, metrics `warnings`, summary), and either pause at the awaiting gate or — only with explicit researcher choice — use `--fill-missing-local` labelled preliminary. Never fabricate the missing score.
 * **Scientific Standard:** Screens parent ectodomains for antigenicity, allergenicity, and toxicity. Physicochemical profiling (`ProtParam`) is intentionally **not** applied to parent ectodomains and is reserved for the final assembled MESV construct (Step 2.3).
-* **QC Gate & Post-Step:** Inspect `metrics/step2_1c_metrics.json` (proceed only if `screened_antigens_passed >= 1`, exported to `tables/step2_1c_screened_antigens.fasta`), write `metrics/step2_1c_summary.md` strictly from `step2_1c_metrics.json`, and refresh the **Stage 2 Dashboard** via `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
+* **QC Gate & Post-Step:** Inspect `metrics/step2_1c_metrics.json` (proceed only if `screened_antigens_passed >= 1`, exported to `tables/step2_1c_screened_antigens.fasta`), write `metrics/step2_1c_summary.md` strictly from `step2_1c_metrics.json`, and refresh the **Module 2 Dashboard** via `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
 
 ### Step 2.1d: UniProtKB & Europe PMC Literature Evidence Curation (`08b_target_evidence_curation.py`)
 
@@ -384,7 +384,7 @@ Queries **only** AllerCatPro 2.0 (batch, B-18 dummy + length verification, per-s
   ```
 * **CLI Flags:** `--input-csv <path>`, `--input-fasta <path>`, `--disease-context <query>`, `--top-n 15`, `--keep-all`, `--max-papers 5`, `--workers 4`, `--timeout 30`.
 * **Outputs:** `tables/step2_1d_target_evidence_curation.csv`, `sequences/step2_1d_curated_priority_targets.fasta`, `metrics/step2_1d_metrics.json`, `metrics/step2_1d_summary.md`.
-* **QC Gate & Post-Step:** Inspect `metrics/step2_1d_metrics.json`, obtain user approval on the curated target list, and refresh the **Stage 2 Dashboard** via `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
+* **QC Gate & Post-Step:** Inspect `metrics/step2_1d_metrics.json`, obtain user approval on the curated target list, and refresh the **Module 2 Dashboard** via `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
 
 ### Step 2.2a: MHC-I, MHC-II & Linear B-Cell Epitope Prediction & Per-Protein Yield Breakdown
 
@@ -397,7 +397,7 @@ Queries **only** AllerCatPro 2.0 (batch, B-18 dummy + length verification, per-s
 
 ```
 
-* **Protein-source routing:** Pass `--input-fasta <run_dir>/tables/step2_1c_screened_antigens.fasta` for standard Stage 2 progression, or pass a researcher-provided custom protein FASTA path directly for Mode B direct Step 2.2a entry.
+* **Protein-source routing:** Pass `--input-fasta <run_dir>/tables/step2_1c_screened_antigens.fasta` for standard Module 2 progression, or pass a researcher-provided custom protein FASTA path directly for Mode B direct Step 2.2a entry.
 * **Host & HLA reference panel routing:** `--mhc-i-alleles` and `--mhc-ii-alleles` accept either a comma-separated list of official allele names or a file path containing alleles. For human hosts without a researcher-specified allele set, the script uses the **27-allele IEDB global reference panels** (global population coverage: >97% for MHC-I and >99% for MHC-II). For population-specific studies or non-human hosts, require the researcher to supply valid IEDB-supported host alleles; never infer host alleles from the antigen's source organism.
 * **CLI Flags (`09_epitope_prediction.py`):**
 * `--input-fasta <path>` (required; input FASTA from Step 2.1c or custom FASTA)
@@ -443,7 +443,7 @@ Queries **only** AllerCatPro 2.0 (batch, B-18 dummy + length verification, per-s
 * `metrics/step2_2a_summary.md` (auto-generated Markdown summary with per-protein table synced with `step2_2a_metrics.json`)
 
 
-* **QC Gate & Post-Step:** Inspect `metrics/step2_2a_metrics.json` and proceed to Step 2.2b only if `status == "PASS"` (`qc_status == "PASS"`) and `counts.total_unique_epitopes >= 1`. Never fabricate synthetic scores on API timeouts or empty candidate sets (`status == "WARN"`). Refresh the **Stage 2 Dashboard** via `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
+* **QC Gate & Post-Step:** Inspect `metrics/step2_2a_metrics.json` and proceed to Step 2.2b only if `status == "PASS"` (`qc_status == "PASS"`) and `counts.total_unique_epitopes >= 1`. Never fabricate synthetic scores on API timeouts or empty candidate sets (`status == "WARN"`). Refresh the **Module 2 Dashboard** via `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
 * **References:** [IEDB Next-Gen Tools Usage & Human Reference Panels](https://nextgen-tools.iedb.org/docs/usage/), [IEDB MHC-I Tools](https://nextgen-tools.iedb.org/docs/tools/tcell/), [IEDB MHC-II Tools](https://nextgen-tools.iedb.org/docs/tools/tcell_ii/), [IEDB B-Cell Sequence Tools](https://nextgen-tools.iedb.org/docs/tools/bcell_sequence/), and [IEDB Percentile Rank Cutoffs](https://discuss.iedb.org/t/selecting-thresholds-cut-offs-for-mhc-class-i-and-ii-binding-predictions/182).
 
 ### Step 2.2b: Sequential 4-Gate Epitope Screening, Human Off-Target Mimicry & Antigenicity-First Ranking
@@ -513,7 +513,7 @@ Queries **only** AllerCatPro 2.0 (batch, B-18 dummy + length verification, per-s
 * `metrics/step2_2b_metrics.json` & `metrics/step2_2b_summary.md`
 
 
-* **QC Gate & Post-Step:** Inspect `metrics/step2_2b_metrics.json`, verify `status == "PASS"` (`qc_status == "PASS"`) and `counts.final_passed_total >= 1` before proceeding to downstream selection/construct steps, ensure `step2_2b_summary.md` matches `step2_2b_metrics.json`, and refresh the **Stage 2 Dashboard** via `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
+* **QC Gate & Post-Step:** Inspect `metrics/step2_2b_metrics.json`, verify `status == "PASS"` (`qc_status == "PASS"`) and `counts.final_passed_total >= 1` before proceeding to downstream selection/construct steps, ensure `step2_2b_summary.md` matches `step2_2b_metrics.json`, and refresh the **Module 2 Dashboard** via `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
 
 ### Step 2.2c: Final Vaccine Epitope Shortlisting, Adaptive Antigen Balance & Master Table
 
@@ -569,7 +569,7 @@ Queries **only** AllerCatPro 2.0 (batch, B-18 dummy + length verification, per-s
 * `metrics/step2_2c_metrics.json` & `metrics/step2_2c_summary.md`
 
 
-* **QC Gate & Post-Step:** Inspect `metrics/step2_2c_metrics.json`, verify `status == "PASS"` (`qc_status == "PASS"`) and `counts.total_selected_epitopes >= 1`, ensure `step2_2c_summary.md` matches `step2_2c_metrics.json`, and refresh the **Stage 2 Dashboard** via `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
+* **QC Gate & Post-Step:** Inspect `metrics/step2_2c_metrics.json`, verify `status == "PASS"` (`qc_status == "PASS"`) and `counts.total_selected_epitopes >= 1`, ensure `step2_2c_summary.md` matches `step2_2c_metrics.json`, and refresh the **Module 2 Dashboard** via `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
 
 
 ### Step 2.2d: Global & Regional HLA Population Coverage Analysis (Official IEDB API)
@@ -599,7 +599,7 @@ Queries **only** AllerCatPro 2.0 (batch, B-18 dummy + length verification, per-s
   - `figures/step2_2d_population_coverage.png` (300 DPI regional coverage and Average Hit / PC90 chart; caption recorded in `figures/captions.json`)
   - `metrics/step2_2d_metrics.json` and `metrics/step2_2d_summary.md`
 
-- **QC Gate & Post-Step:** Inspect `metrics/step2_2d_metrics.json`, verify `status == "PASS"` (`qc_status == "PASS"`) and `world_coverage.combined_coverage_pct > 0`, confirm `step2_2d_summary.md` matches the metrics, and refresh the Stage 2 Dashboard with `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
+- **QC Gate & Post-Step:** Inspect `metrics/step2_2d_metrics.json`, verify `status == "PASS"` (`qc_status == "PASS"`) and `world_coverage.combined_coverage_pct > 0`, confirm `step2_2d_summary.md` matches the metrics, and refresh the Module 2 Dashboard with `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
 
 ### Step 2.3: Dynamic Multi-Epitope Subunit Vaccine (MESV) Construct Assembly
 
@@ -653,7 +653,7 @@ Queries **only** AllerCatPro 2.0 (batch, B-18 dummy + length verification, per-s
   - `figures/step2_3_construct_schematic.png` (300 DPI proportional construct architecture diagram; caption recorded in `figures/captions.json`)
   - `metrics/step2_3_metrics.json` and `metrics/step2_3_summary.md`
 
-- **QC Gate & Post-Step:** Inspect `metrics/step2_3_metrics.json`, verify `status == "PASS"` (`qc_status == "PASS"`) and `counts.constructs_assembled >= 1`, confirm `step2_3_summary.md` matches the metrics, and refresh the Stage 2 Dashboard using `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
+- **QC Gate & Post-Step:** Inspect `metrics/step2_3_metrics.json`, verify `status == "PASS"` (`qc_status == "PASS"`) and `counts.constructs_assembled >= 1`, confirm `step2_3_summary.md` matches the metrics, and refresh the Module 2 Dashboard using `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
 
 ### Step 2.4: MESV Construct Safety, Antigenicity & Physicochemical Evaluation (2-Option Hybrid)
 
@@ -697,7 +697,7 @@ Queries **only** AllerCatPro 2.0 (batch, B-18 dummy + length verification, per-s
   - `figures/step2_4_construct_evaluation.png` (300 DPI four-panel comparison of Instability Index, GRAVY, Aliphatic Index, and Antigenicity; caption recorded in `figures/captions.json`)
   - `metrics/step2_4_metrics.json` and `metrics/step2_4_summary.md`
 
-- **QC Gate & Post-Step:** Inspect `metrics/step2_4_metrics.json`, verify `status == "PASS"` (`qc_status == "PASS"`) and `counts.gate1_passed_count >= 1`, confirm `step2_4_summary.md` matches the metrics, and refresh the Stage 2 Dashboard using `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
+- **QC Gate & Post-Step:** Inspect `metrics/step2_4_metrics.json`, verify `status == "PASS"` (`qc_status == "PASS"`) and `counts.gate1_passed_count >= 1`, confirm `step2_4_summary.md` matches the metrics, and refresh the Module 2 Dashboard using `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
 
 ### Step 2.5: Tertiary 3D Structure Prediction / Ingestion & Ramachandran Validation
 
@@ -732,7 +732,7 @@ Queries **only** AllerCatPro 2.0 (batch, B-18 dummy + length verification, per-s
   - `figures/step2_5_final_construct_map.svg` (editable vector version with live text for Illustrator, Inkscape, or PowerPoint)
   - `metrics/step2_5_metrics.json` and `metrics/step2_5_summary.md`
 
-- **QC Gate & Post-Step:** Inspect `metrics/step2_5_metrics.json`, verify `status == "PASS"` (`qc_status == "PASS"`), confirm `step2_5_summary.md` matches the metrics, and refresh the Stage 2 Dashboard using `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
+- **QC Gate & Post-Step:** Inspect `metrics/step2_5_metrics.json`, verify `status == "PASS"` (`qc_status == "PASS"`), confirm `step2_5_summary.md` matches the metrics, and refresh the Module 2 Dashboard using `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
 
   - **Conditional Refinement Trigger (Link to Step 2.5b):** After inspecting `metrics/step2_5_metrics.json`, evaluate three stereochemical criteria: `most_favoured_pct < 90.0`, `disallowed_pct > 2.0`, or `ca_steric_clashes > 0`.
     - **If ANY criterion is triggered:** Proactively inform the user that stereochemical refinement is recommended and offer to run **Step 2.5b** (`15b_structure_refinement.py --export-guide` -> GalaxyRefine -> `--refined-file`) before proceeding to Step 2.6. `--export-guide` **exits with code 3** (awaiting researcher refinement — not success).
@@ -757,7 +757,7 @@ Queries **only** AllerCatPro 2.0 (batch, B-18 dummy + length verification, per-s
   - `figures/step2_5b_refinement_comparison.png` (300 DPI refined Ramachandran plot plus Before/After comparison bar chart; caption in `figures/captions.json`)
   - `metrics/step2_5b_metrics.json` and `metrics/step2_5b_summary.md`
 
-- **QC Gate & Post-Step:** Inspect `metrics/step2_5b_metrics.json`, verify stereochemical improvement and preserved fold (`ca_rmsd_angstrom`), confirm `step2_5b_summary.md` matches the metrics, and refresh the Stage 2 Dashboard via `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
+- **QC Gate & Post-Step:** Inspect `metrics/step2_5b_metrics.json`, verify stereochemical improvement and preserved fold (`ca_rmsd_angstrom`), confirm `step2_5b_summary.md` matches the metrics, and refresh the Module 2 Dashboard via `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
 
 ### Step 2.6: Receptor–Vaccine Molecular Docking & Interface Bond Analysis (2-Phase Interactive Workflow)
 
@@ -789,10 +789,10 @@ Queries **only** AllerCatPro 2.0 (batch, B-18 dummy + length verification, per-s
   - `figures/step2_6_docking_analysis.png` (clean bond-breakdown bar chart plus two-column receptor–vaccine bond ladder)
   - `figures/step2_6_docked_complex_3d.png` (300 DPI global and zoomed 3D docked-complex views showing receptor/vaccine backbones, salt bridges, hydrogen bonds, and non-overlapping interface-residue labels)
   - `metrics/step2_6_metrics.json` and `metrics/step2_6_summary.md`
-- **Report Figures:** Phase 2 registers both figures in `metrics/step2_6_metrics.json` and `figures/captions.json`; the Stage 2 report builder embeds both images with their captions in the Stage 2 HTML dashboard.
+- **Report Figures:** Phase 2 registers both figures in `metrics/step2_6_metrics.json` and `figures/captions.json`; the Module 2 report builder embeds both images with their captions in the Module 2 HTML dashboard.
 - **HDOCK PDB Compatibility:** Phase 1 ensures the prepared receptor and ligand PDBs begin with `HEADER    PROTEIN` and use Unix `LF` line endings so HDOCK parses them as structural PDB inputs.
 - **3D Publication Figure Visual QC Rule (MANDATORY):** After generating `figures/step2_6_docked_complex_3d.png`, the agent MUST visually inspect the rendered image (`read_file`) to confirm: (a) Panel A shows complete global complex geometry with clear chain colors, (b) Panel B clearly displays sticks and dashed H-bonds/salt bridges with `Å` units, and (c) **zero overlapping residue or distance labels** (and zero clipping outside panel borders). If any overlap, collision, or clipping is detected, adjust label offsets/camera framing and re-render before finalizing the HTML dashboard.
-- **QC Gate & Post-Step:** Inspect `metrics/step2_6_metrics.json`, verify `status == "PASS"` (`>= 5` interface residue pairs and `>= 2` hydrogen bonds/salt bridges), confirm `step2_6_summary.md` matches the metrics, and refresh the Stage 2 Dashboard via `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
+- **QC Gate & Post-Step:** Inspect `metrics/step2_6_metrics.json`, verify `status == "PASS"` (`>= 5` interface residue pairs and `>= 2` hydrogen bonds/salt bridges), confirm `step2_6_summary.md` matches the metrics, and refresh the Module 2 Dashboard via `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
 
 ### Step 2.6b: Receptor–Vaccine Normal Mode Analysis & Dynamics Stability (`16b_nma_dynamics.py`)
 
@@ -809,7 +809,7 @@ Queries **only** AllerCatPro 2.0 (batch, B-18 dummy + length verification, per-s
   - `figures/step2_6b_nma_stability.png` (300 DPI 6-panel iMODS-equivalent figure) & `.svg`
   - `dynamics/step2_6b_openmm_colab.ipynb` (optional T4 GPU explicit-solvent OpenMM MD protocol)
   - `metrics/step2_6b_metrics.json` & `metrics/step2_6b_summary.md`
-- **QC Gate & Post-Step:** Inspect `metrics/step2_6b_metrics.json`, verify `connected_components == 1` and `qc_status == "PASS"`, confirm 3-section `step2_6b_summary.md`, and refresh the Stage 2 Dashboard via `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
+- **QC Gate & Post-Step:** Inspect `metrics/step2_6b_metrics.json`, verify `connected_components == 1` and `qc_status == "PASS"`, confirm 3-section `step2_6b_summary.md`, and refresh the Module 2 Dashboard via `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
 
 ### Step 2.7: Codon Optimization & Expression Readiness (E. coli K-12)
 
@@ -827,7 +827,7 @@ Queries **only** AllerCatPro 2.0 (batch, B-18 dummy + length verification, per-s
   - `tables/step2_7_codon_optimization_summary.csv` and `tables/step2_7_sliding_window_profile.csv`
   - `figures/step2_7_codon_optimization.png` (300 DPI) and `figures/step2_7_codon_optimization.svg` (vector; caption in `figures/captions.json`)
   - `metrics/step2_7_metrics.json` and `metrics/step2_7_summary.md`
-- **QC Gate & Post-Step:** Inspect `metrics/step2_7_metrics.json`, verify `status == "PASS"` (`CAI >= 0.80`, `30% <= GC% <= 70%`, zero internal cloning-site conflicts, and 100% exact translation), confirm `step2_7_summary.md` matches the metrics, and refresh the Stage 2 Dashboard via `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
+- **QC Gate & Post-Step:** Inspect `metrics/step2_7_metrics.json`, verify `status == "PASS"` (`CAI >= 0.80`, `30% <= GC% <= 70%`, zero internal cloning-site conflicts, and 100% exact translation), confirm `step2_7_summary.md` matches the metrics, and refresh the Module 2 Dashboard via `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
 
 ### Step 2.8: Dynamic In-Silico Cloning & Recombinant Plasmid Map
 
@@ -849,7 +849,7 @@ Queries **only** AllerCatPro 2.0 (batch, B-18 dummy + length verification, per-s
   - `tables/step2_8_cloning_summary.csv`, `tables/step2_8_plasmid_features.csv`, & `tables/step2_8_cloning_primers.csv`
   - `figures/step2_8_plasmid_map.png` (300 DPI circular map with directional arrowheads) & `.svg`, plus `figures/step2_8_virtual_gel.png` & `.svg`
   - `metrics/step2_8_metrics.json` & `metrics/step2_8_summary.md`
-- **QC Gate & Post-Step:** Inspect `metrics/step2_8_metrics.json`, verify `status == "PASS"` (`internal_5p_cuts == 0`, `internal_3p_cuts == 0`, `orf_in_frame_verified == true`), confirm `step2_8_summary.md` matches the metrics, and refresh the Stage 2 Dashboard via `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
+- **QC Gate & Post-Step:** Inspect `metrics/step2_8_metrics.json`, verify `status == "PASS"` (`internal_5p_cuts == 0`, `internal_3p_cuts == 0`, `orf_in_frame_verified == true`), confirm `step2_8_summary.md` matches the metrics, and refresh the Module 2 Dashboard via `<PYTHON_EXE> scripts/stage2_report_builder.py --run-dir <run_dir>`.
 
 ### Step 2.9: C-ImmSim Immune Simulation (2-Phase Interactive, Zero-Fabrication Workflow)
 
@@ -865,4 +865,4 @@ Queries **only** AllerCatPro 2.0 (batch, B-18 dummy + length verification, per-s
   # Phase 2: Ingest authentic C-ImmSim results
   <PYTHON_EXE> scripts/19_immune_simulation.py --run-dir <run_dir> --ingest-results <path>
   ```
-- **QC Gate & Post-Step:** Inspect `metrics/step2_9_metrics.json`, verify `status == "PASS"`, confirm `step2_9_summary.md` matches the metrics, enrich Stage 2 literature citations via `<PYTHON_EXE> scripts/literature_grounding.py --run-dir <run_dir> --stage all` (NCBI E-utilities + Europe PMC with local `cache/literature/` and zero-fabrication PMID rule), and refresh both dashboards (`scripts/report_builder.py` and `scripts/stage2_report_builder.py`).
+- **QC Gate & Post-Step:** Inspect `metrics/step2_9_metrics.json`, verify `status == "PASS"`, confirm `step2_9_summary.md` matches the metrics, enrich Module 2 literature citations via `<PYTHON_EXE> scripts/literature_grounding.py --run-dir <run_dir> --stage all` (NCBI E-utilities + Europe PMC with local `cache/literature/` and zero-fabrication PMID rule), and refresh both dashboards (`scripts/report_builder.py` and `scripts/stage2_report_builder.py`).
