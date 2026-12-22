@@ -76,7 +76,7 @@ Authoritative detail: `SKILL.md` "External Servers & Options"; code-emitted guid
 npx skills add Irtzah28/bulk-rnaseq-mesv-immunoinformatics-skill
 ```
 
-Works with **Claude Code**, **Google Antigravity**, **Cursor**, **Codex CLI**, **Gemini CLI**, and **VS Code** (Copilot / Cline / Roo). After installing, ask the agent to bootstrap the environment with `python scripts/setup_env.py`.
+This skill follows the Agent Skills (`SKILL.md`) open standard and is **format-compatible** with **Claude Code**, **Google Antigravity**, **Cursor**, **Codex CLI**, **Gemini CLI**, and **VS Code** (Copilot / Cline / Roo). End-to-end validation to date was performed in one environment (Linux, Python 3.12.3); other agents have not yet been individually run-tested. The host agent must be able to execute shell commands, and the system needs Python 3.12+ plus internet access for the GEO/UniProt/IEDB APIs. After installing, ask the agent to bootstrap the environment with `python scripts/setup_env.py`.
 
 ### Option 2 — Local `.venv` Setup (Standalone CLI)
 
@@ -204,6 +204,16 @@ results/<run_name>/
 ```
 
 ---
+
+
+## Limitations & Validation Status
+
+- **Validation scope:** End-to-end validated on one real dataset (GSE50760, colorectal cancer vs normal colon, 18 vs 18, integer raw counts) with 235 regression tests. Benchmarking on additional datasets/contexts is planned; treat other contexts as unvalidated until then.
+- **Stage 1 scope:** Human bulk RNA-seq with integer raw counts and a case-vs-control design. FPKM/TPM-only matrices are rejected fail-closed (they are not valid DESeq2 input); single-cell, microarray, and pathogen-vaccine contexts are out of scope.
+- **External gates:** Several Stage 2 checks are manual or account-gated by design (e.g. VaxiJen, ANTIGENpro, docking servers, C-ImmSim). The skill documents the verified server/options/thresholds and instructs the agent to tell the researcher which checks remain; it never fabricates external scores. Local prescreen scores are preliminary, not substitutes for external evidence.
+- **IFNepitope:** Integrated as a documented IFN-gamma claim filter for HTL/MHC-II epitopes with fail-closed ingest validation; there is no auto-fetch mode yet.
+- **Constructs are in-silico designs** for researcher decision support, not validated vaccine candidates. Wet-lab validation is required for any candidate claim.
+- **Licence:** MIT (see [`LICENSE`](LICENSE)); vendored third-party code and external-server terms are listed in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md). Citation metadata: [`CITATION.cff`](CITATION.cff).
 
 ## Scope, Privacy & License Notes
 

@@ -1,0 +1,27 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "bulk-rnaseq-mesv-immunoinformatics-skill: a fail-closed, human-in-the-loop, transcriptome-first workflow for multi-epitope subunit vaccine design"
+abstract: >-
+  Pure-Python agent skill and end-to-end pipeline from public bulk
+  RNA-seq (GEO) through differential expression and surfaceome/
+  secretome target prioritisation to multi-epitope subunit vaccine
+  construct design, with fail-closed safety gates, verified
+  external-server options/thresholds, and per-result provenance.
+  Constructs are in-silico designs for researcher decision support,
+  not validated vaccine candidates.
+authors:
+  - given-names: "Muhammad Irtza"
+    family-names: "Hussain"
+    # orcid: "https://orcid.org/0000-0000-0000-0000"  # optional, add if available
+repository-code: "https://github.com/Irtzah28/bulk-rnaseq-mesv-immunoinformatics-skill"
+url: "https://github.com/Irtzah28/bulk-rnaseq-mesv-immunoinformatics-skill"
+license: MIT
+version: "2.0.0"
+# date-released: "YYYY-MM-DD"  # set on the day the GitHub release is created
+keywords:
+  - bulk RNA-seq
+  - immunoinformatics
+  - reverse vaccinology
+  - multi-epitope subunit vaccine
+  - fail-closed safety gates
+  - human-in-the-loop
