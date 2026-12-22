@@ -17,8 +17,11 @@ in a strict two-gate hierarchy:
 Supports two execution modes:
   - Option 1 (Automated Local — Default): Runs deterministic local engines for Gate 1 + Gate 2.
   - Option 2 (Researcher-Assisted External Web Servers):
-      * `--export-template` exports `tables/step2_4_external_template.csv` and prints official URLs
-        (VaxiJen v2.0, AllerTOP v2.0, ToxinPred, ExPASy ProtParam).
+      * `--export-template` exports `tables/step2_4_external_template.csv` and prints the
+        authoritative external-server guidance (stage2_schema.EXTERNAL_SERVER_GUIDANCE):
+        VaxiJen v2.0 tumour >=0.4 manual-browser only (Cloudflare), ANTIGENpro
+        (SCRATCH/email) probability >=0.5 alternative, AllerCatPro 2.0 batch,
+        ToxinPred2 hybrid <=0.6, Protein-Sol PopAvrSol 0.45.
       * `--external-scores <csv>` ingests researcher-supplied scores deterministically (optionally
         filling blank cells locally with `--fill-missing-local`).
 """
@@ -60,7 +63,18 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
-from stage2_schema import STAGE2_FILES, attach_stage2_telemetry, write_stage2_failure_metrics
+from stage2_schema import (
+    STAGE2_FILES,
+    attach_stage2_telemetry,
+    derive_gate_status,
+    external_guidance_lines,
+    resolve_antigenicity_threshold,
+    resolve_toxin_threshold,
+    sequence_sha256,
+    validate_exact_id_set,
+    write_stage2_failure_metrics,
+)
+from exit_codes import EXIT_AWAITING, EXIT_CODE_EPILOG, exit_code_for_status
 
 
 UNIPROT_STREAM_URL = "https://rest.uniprot.org/uniprotkb/stream"
@@ -121,19 +135,6 @@ def _safe_float(val: Any) -> Optional[float]:
         return None
 
 
-def _normalize_status(raw: Any, positive_is_pass: bool = True) -> Optional[str]:
-    if raw is None:
-        return None
-    s = str(raw).strip().upper()
-    if not s:
-        return None
-    if s in {"PASS", "NON-ALLERGEN", "NONALLERGEN", "NON-TOXIN", "NONTOXIN", "SAFE", "ANTIGEN", "PROBABLE ANTIGEN", "YES", "TRUE"}:
-        return "PASS" if positive_is_pass else "FAIL"
-    if s in {"FAIL", "ALLERGEN", "TOXIN", "TOXIC", "NON-ANTIGEN", "NONANTIGEN", "PROBABLE NON-ANTIGEN", "NO", "FALSE"}:
-        return "FAIL" if positive_is_pass else "PASS"
-    return None
-
-
 def load_constructs(fasta_path: Path, arch_csv: Optional[Path]) -> List[ConstructInput]:
     if not fasta_path.exists():
         raise FileNotFoundError(
@@ -186,6 +187,13 @@ def load_constructs(fasta_path: Path, arch_csv: Optional[Path]) -> List[Construc
 
     if not constructs:
         raise RuntimeError(f"Zero construct sequences parsed from {fasta_path}.")
+    seen_ids = [c.construct_id for c in constructs]
+    dup_ids = sorted({cid for cid in seen_ids if seen_ids.count(cid) > 1})
+    if dup_ids:
+        raise ValueError(
+            f"Duplicate construct ID(s) in {fasta_path}: {dup_ids}. "
+            "Construct identity must be unique for screening ingest."
+        )
     return constructs
 
 
@@ -507,10 +515,17 @@ def export_external_server_fasta(fasta_out: Path, constructs: Sequence[Construct
 def export_external_template(template_path: Path, constructs: Sequence[ConstructInput]) -> None:
     fieldnames = [
         "candidate_id",
+        "sequence_len",
+        "sequence_sha256",
         "antigenicity_score",
         "antigen_verdict",
+        "antigenicity_method",
+        "allergen_score",
         "allergen_verdict",
+        "allergenicity_method",
+        "toxin_score",
         "toxin_verdict",
+        "toxicity_method",
         "protein_sol_score",
         "tools_used",
     ]
@@ -522,12 +537,20 @@ def export_external_template(template_path: Path, constructs: Sequence[Construct
             writer.writerow(
                 {
                     "candidate_id": c.construct_id,
+                    "sequence_len": len(c.sequence),
+                    "sequence_sha256": sequence_sha256(c.sequence),
                     "antigenicity_score": "",
                     "antigen_verdict": "",
+                    "antigenicity_method": "",
+                    "allergen_score": "",
                     "allergen_verdict": "",
+                    "allergenicity_method": "",
+                    "toxin_score": "",
                     "toxin_verdict": "",
+                    "toxicity_method": "",
                     "protein_sol_score": "",
-                    "tools_used": "VaxiJen v2.0; AllerTOP v2.0; ToxinPred2; Protein-Sol",
+                    # Not prefilled: provenance must record tools actually run.
+                    "tools_used": "",
                 }
             )
 
@@ -536,12 +559,138 @@ def load_external_scores(csv_path: Path) -> Dict[str, Dict[str, str]]:
     if not csv_path.exists():
         raise FileNotFoundError(f"External scores CSV not found: {csv_path}")
     out: Dict[str, Dict[str, str]] = {}
+    errors: List[str] = []
     with csv_path.open("r", newline="", encoding="utf-8-sig") as fh:
-        for row in csv.DictReader(fh):
+        for lineno, row in enumerate(csv.DictReader(fh), start=2):
             cid = str(row.get("candidate_id") or row.get("construct_id") or row.get("id") or "").strip()
-            if cid:
-                out[cid] = {k.strip(): str(v or "").strip() for k, v in row.items() if k}
+            if not cid:
+                errors.append(f"line {lineno}: blank candidate_id")
+                continue
+            if cid in out:
+                errors.append(f"duplicate external row for construct '{cid}'")
+                continue
+            out[cid] = {k.strip(): str(v or "").strip() for k, v in row.items() if k}
+    if errors:
+        raise ValueError(
+            "External screening ingest validation failed (fail-closed):\n  - "
+            + "\n  - ".join(errors)
+        )
     return out
+
+
+def _ext_gate14(ext: Dict[str, str], gate: str, *, vaxijen_threshold: float, algpred_threshold: float):
+    specs = {
+        "allergenicity": (("allergen_score", "allergenicity_score", "algpred_score"),
+                          ("allergen_verdict", "allergenicity_status", "allergenicity_verdict"),
+                          algpred_threshold, "lt"),
+        "toxicity": (("toxin_score", "toxicity_score", "toxinpred_score"),
+                     ("toxin_verdict", "toxicity_status", "toxicity_verdict"),
+                     resolve_toxin_threshold(
+                         f"{ext.get('toxicity_method', '')} {ext.get('tools_used', '')}"),
+                     "lt"),
+        "antigenicity": (("antigenicity_score", "vaxijen_score"),
+                         ("antigen_verdict", "antigenicity_status", "antigenicity_verdict"),
+                         # ANTIGENpro probability >=0.5 vs VaxiJen tumour
+                         # >=0.4: named method decides, never mix scales.
+                         resolve_antigenicity_threshold(
+                             ext.get("antigenicity_method", ""),
+                             ext.get("tools_used", ""),
+                             vaxijen_threshold=vaxijen_threshold),
+                         "ge"),
+    }
+    score_keys, verdict_keys, thr, direction = specs[gate]
+    def _pick(keys):
+        lower = {k.strip().lower(): v for k, v in ext.items()}
+        for k in keys:
+            v = str(lower.get(k.lower(), "")).strip()
+            if v and v.lower() not in {"nan", "none", "null", "na", "-"}:
+                return v
+        return ""
+    status, score, err = derive_gate_status(
+        gate, score_raw=_pick(score_keys), verdict_raw=_pick(verdict_keys),
+        threshold=thr, score_passes_when=direction,
+    )
+    if err:
+        raise ValueError(err)
+    return status, score
+
+
+def validate_external_constructs(
+    constructs: Sequence[ConstructInput],
+    external_map: Dict[str, Dict[str, str]],
+    *,
+    fill_missing_local: bool,
+    vaxijen_threshold: float,
+    algpred_threshold: float,
+) -> None:
+    """Fail-closed external ingest validation (B-02), before DB downloads.
+
+    Exact construct-ID set, sequence length/SHA-256 identity when the
+    template columns are present, per-gate verdict/score consistency, and
+    required evidence (allergen/toxin/antigenicity + Protein-Sol) unless
+    --fill-missing-local explicitly fills locally.
+    """
+    errors: List[str] = []
+    errors += validate_exact_id_set(
+        [c.construct_id for c in constructs], list(external_map),
+        label="external construct screening CSV",
+        allow_missing=fill_missing_local,
+    )
+    hash_present = any("sequence_sha256" in row for row in external_map.values())
+    for c in constructs:
+        ext = external_map.get(c.construct_id)
+        if ext is None:
+            continue
+        if hash_present:
+            got = str(ext.get("sequence_sha256", "")).strip().lower()
+            if got != sequence_sha256(c.sequence):
+                errors.append(
+                    f"{c.construct_id}: sequence_sha256 mismatch (scores do "
+                    "not belong to the exported construct sequence)"
+                )
+        got_len = str(ext.get("sequence_len", "")).strip()
+        if got_len:
+            try:
+                if int(float(got_len)) != len(c.sequence):
+                    errors.append(
+                        f"{c.construct_id}: sequence_len {got_len} != {len(c.sequence)}"
+                    )
+            except ValueError:
+                errors.append(f"{c.construct_id}: non-numeric sequence_len '{got_len}'")
+        for gate in ("allergenicity", "toxicity", "antigenicity"):
+            try:
+                status, _score = _ext_gate14(
+                    ext, gate,
+                    vaxijen_threshold=vaxijen_threshold,
+                    algpred_threshold=algpred_threshold,
+                )
+            except ValueError as exc:
+                errors.append(f"{c.construct_id}: {exc}")
+                continue
+            if status is None and not fill_missing_local:
+                errors.append(
+                    f"{c.construct_id}: missing {gate} evidence (blank score "
+                    "and verdict); supply external results or use --fill-missing-local"
+                )
+        sol_raw = str(ext.get("protein_sol_score", "")).strip()
+        if not sol_raw or sol_raw.lower() in {"nan", "none", "null", "na", "-"}:
+            if not fill_missing_local:
+                errors.append(
+                    f"{c.construct_id}: missing protein_sol_score in strict "
+                    "external mode (local proxy requires --fill-missing-local)"
+                )
+        else:
+            sol = _safe_float(sol_raw)
+            if sol is None or not (0.0 <= sol <= 1.0):
+                errors.append(
+                    f"{c.construct_id}: protein_sol_score '{sol_raw}' is not a "
+                    "finite scaled solubility in [0, 1]"
+                )
+    if errors:
+        raise ValueError(
+            "External screening ingest validation failed (fail-closed, no "
+            "outputs written):\n  - " + "\n  - ".join(errors)
+        )
 
 
 def compute_composite_score(row: Dict[str, Any], max_instability: float) -> float:
@@ -575,8 +724,10 @@ def compute_composite_score(row: Dict[str, Any], max_instability: float) -> floa
     # Junction hits: 1.0 if 0 hits, else 0.0
     s_junc = 1.0 if j_hits == 0 else max(0.0, 1.0 - 0.25 * j_hits)
 
-    # Antigenicity: handles both Kolaskar-Tongaonkar (~0.9-1.3) and VaxiJen (~0.3-1.2)
-    if any(k in str(row.get("antigenicity_method", "")).lower() for k in ("vaxijen", "vaxigen")):
+    # Antigenicity: Kolaskar-Tongaonkar (~0.9-1.3) vs VaxiJen (~0.3-1.2)
+    # vs ANTIGENpro probability (0-1); the latter two normalize on /1.0.
+    if any(k in str(row.get("antigenicity_method", "")).lower()
+           for k in ("vaxijen", "vaxigen", "antigenpro")):
         s_anti = max(0.0, min(1.0, antig / 1.0))
     else:
         s_anti = max(0.0, min(1.0, (antig - 0.85) / 0.35))
@@ -604,10 +755,10 @@ def write_csv(path: Path, rows: Sequence[Dict[str, Any]]) -> None:
 
 
 def write_eligible_fasta(path: Path, rows: Sequence[Dict[str, Any]], seq_map: Dict[str, str]) -> int:
+    # Fail closed (B-02): only overall PASS constructs are eligible for
+    # downstream structure/docking. CONDITIONAL constructs must never be
+    # silently promoted into the eligible FASTA when nothing passes.
     eligible = [r for r in rows if r["overall_status"] == "PASS"]
-    if not eligible:
-        # Fallback: export Gate-1-safe CONDITIONAL constructs so researcher can inspect 3D structure if needed
-        eligible = [r for r in rows if r["gate1_safety_antigenicity"] == "PASS"]
 
     with path.open("w", encoding="utf-8") as fh:
         for r in eligible:
@@ -791,7 +942,8 @@ def write_step_summary_markdown(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Step 2.4: MESV Construct Safety, Antigenicity & Physicochemical Evaluation."
+        description="Step 2.4: MESV Construct Safety, Antigenicity & Physicochemical Evaluation.",
+        epilog=EXIT_CODE_EPILOG,
     )
     parser.add_argument("--run-dir", required=True, help="Active run directory (e.g. results/GSE52778_run).")
     parser.add_argument(
@@ -815,7 +967,7 @@ def parse_args() -> argparse.Namespace:
         "--ingest-screening",
         dest="external_scores",
         default=None,
-        help="Path to researcher-filled external screening CSV (VaxiJen, AllerTOP, ToxinPred, Protein-Sol).",
+        help="Path to researcher-filled external screening CSV (VaxiJen tumour >=0.4 manual-only or ANTIGENpro >=0.5, AllerCatPro, ToxinPred2 hybrid <=0.6, Protein-Sol PopAvrSol 0.45).",
     )
     parser.add_argument(
         "--local-prescreen-only",
@@ -843,7 +995,13 @@ def parse_args() -> argparse.Namespace:
         "--vaxijen-threshold",
         type=float,
         default=0.4,
-        help="VaxiJen v2.0 external antigenicity threshold when ingesting external scores (default: 0.4).",
+        help="VaxiJen v2.0 tumour external antigenicity threshold (default: 0.4; ANTIGENpro rows named in antigenicity_method use probability >= 0.5 instead).",
+    )
+    parser.add_argument(
+        "--algpred-threshold",
+        type=float,
+        default=0.3,
+        help="AlgPred 2.0 external allergenicity score cutoff when ingesting external scores (default: 0.3).",
     )
     parser.add_argument(
         "--allergen-kmer",
@@ -986,24 +1144,31 @@ def main() -> int:
             step_id="step2_4",
             run_dir=run_dir,
             status="AWAITING_USER_GATE",
-            summary="Awaiting external VaxiJen/AllerTOP/ToxinPred/Protein-Sol screening",
+            summary="Awaiting external antigenicity (VaxiJen manual / ANTIGENpro) / AllerCatPro / ToxinPred2 / Protein-Sol screening",
             input_files=[fasta_path],
         )
         metrics_path.write_text(json.dumps(gate_metrics, indent=2), encoding="utf-8")
 
         print(f"[Step 2.4] Exported FASTA for external servers -> {ext_fasta}")
         print(f"[Step 2.4] Exported external screening template -> {tpl_path}")
-        print("[Step 2.4] Official External Web Servers (Zero-Key Researcher Workflow):")
-        print("  - Antigenicity (VaxiJen v2.0): https://www.ddg-pharmfac.net/vaxijen/VaxiJen/VaxiJen.html")
-        print("  - Allergenicity (AllerTOP v2.0 / AlgPred 2.0): https://www.ddg-pharmfac.net/AllerTOP/ | https://webs.iiitd.edu.in/raghava/algpred2/")
-        print("  - Toxicity (ToxinPred2): https://webs.iiitd.edu.in/raghava/toxinpred2/")
-        print("  - Solubility (Protein-Sol): https://protein-sol.manchester.ac.uk/")
+        print("[Step 2.4] External servers & options (authoritative; see SKILL.md):")
+        for _line in external_guidance_lines("step2_4"):
+            print(f"  * {_line}")
         print(f"[Step 2.4] Resume after filling CSV: python scripts/14_construct_evaluation.py --run-dir {run_dir} --ingest-screening {tpl_path}")
-        return 0
+        print("[Step 2.4] AWAITING_EXTERNAL_SCREENING: export complete; "
+              "researcher action required (exit 3, not success).")
+        return EXIT_AWAITING
 
     external_map: Dict[str, Dict[str, str]] = {}
     if use_external:
         external_map = load_external_scores(Path(args.external_scores))
+        validate_external_constructs(
+            constructs,
+            external_map,
+            fill_missing_local=args.fill_missing_local,
+            vaxijen_threshold=args.vaxijen_threshold,
+            algpred_threshold=args.algpred_threshold,
+        )
 
     need_local_dbs = local_prescreen_only or args.fill_missing_local
     allergen_records: List[Tuple[str, str]] = []
@@ -1045,9 +1210,12 @@ def main() -> int:
         tools_used = ext.get("tools_used", "") if use_external else ""
 
         # --- Gate 1a: Allergenicity ---
-        alg_raw = ext.get("allergen_verdict") or ext.get("allergenicity_status") if use_external else None
-        alg_status = _normalize_status(alg_raw) if use_external else None
-        alg_score_str = ext.get("allergenicity_score", "") if use_external else ""
+        alg_status, _alg_score = (
+            _ext_gate14(ext, "allergenicity", vaxijen_threshold=args.vaxijen_threshold,
+                        algpred_threshold=args.algpred_threshold)
+            if use_external else (None, None)
+        )
+        alg_score_str = str(_alg_score) if _alg_score is not None else ""
         alg_method = (ext.get("allergenicity_method") or tools_used) if use_external else ""
         alg_hit_acc = ""
         alg_window_id = 0.0
@@ -1069,12 +1237,15 @@ def main() -> int:
             alg_method = f"Codex/EFSA ({args.allergen_kmer}-mer + 80aa>=35% vs UniProt KW-0020)"
             alg_score_str = f"max_80aa_id={win_id}%"
         elif not alg_method:
-            alg_method = "External Server (AllerTOP v2.0 / AlgPred 2.0)"
+            alg_method = "External Server (method not recorded)"
 
         # --- Gate 1b: Toxicity ---
-        tox_raw = ext.get("toxin_verdict") or ext.get("toxicity_status") if use_external else None
-        tox_status = _normalize_status(tox_raw) if use_external else None
-        tox_score_str = ext.get("toxicity_score", "") if use_external else ""
+        tox_status, _tox_score = (
+            _ext_gate14(ext, "toxicity", vaxijen_threshold=args.vaxijen_threshold,
+                        algpred_threshold=args.algpred_threshold)
+            if use_external else (None, None)
+        )
+        tox_score_str = str(_tox_score) if _tox_score is not None else ""
         tox_method = (ext.get("toxicity_method") or tools_used) if use_external else ""
         tox_hit_acc = ""
 
@@ -1096,15 +1267,17 @@ def main() -> int:
             tox_method = "External Server (ToxinPred2)"
 
         # --- Gate 1c: Antigenicity ---
-        antig_score = _safe_float(ext.get("antigenicity_score")) if use_external else None
-        antig_raw = ext.get("antigen_verdict") or ext.get("antigenicity_status") if use_external else None
-        antig_status = _normalize_status(antig_raw) if use_external else None
+        antig_status, antig_score = (
+            _ext_gate14(ext, "antigenicity", vaxijen_threshold=args.vaxijen_threshold,
+                        algpred_threshold=args.algpred_threshold)
+            if use_external else (None, None)
+        )
         antig_method = (ext.get("antigenicity_method") or tools_used) if use_external else ""
 
-        if antig_score is None:
+        if antig_status is None:
             if use_external and not args.fill_missing_local:
                 raise ValueError(
-                    f"Missing external antigenicity_score for {c.construct_id}. "
+                    f"Missing external antigenicity evidence for {c.construct_id}. "
                     "Fill the CSV or pass --fill-missing-local."
                 )
             bcell_seq = bcell_seq_map.get(c.construct_id, "")
@@ -1112,18 +1285,26 @@ def main() -> int:
             antig_score = compute_kt_antigenicity(kt_target_seq)
             antig_status = "PASS" if antig_score >= args.kt_threshold else "FAIL"
             antig_method = "Kolaskar-Tongaonkar (1990) [B-cell block]" if bcell_seq else "Kolaskar-Tongaonkar (1990) [Full construct fallback]"
+            antig_threshold_row = args.kt_threshold
         else:
-            if antig_status is None:
-                antig_status = "PASS" if antig_score >= args.vaxijen_threshold else "FAIL"
+            if antig_score is None:
+                # Verdict-only external evidence: keep the verdict; score
+                # stays explicitly absent rather than fabricated.
+                antig_score = float("nan")
             if not antig_method:
-                antig_method = "External Server (VaxiJen v2.0)"
+                antig_method = "External Server (method not recorded)"
+            antig_threshold_row = resolve_antigenicity_threshold(
+                ext.get("antigenicity_method", ""), tools_used,
+                vaxijen_threshold=args.vaxijen_threshold)
 
-        # --- Gate 2: Physicochemical (ProtParam, with optional external overrides) ---
-        mw_kda = _safe_float(ext.get("molecular_weight_kda")) or pp["molecular_weight_kda"]
-        pi_val = _safe_float(ext.get("theoretical_pi")) or pp["theoretical_pi"]
-        inst_val = _safe_float(ext.get("instability_index")) or pp["instability_index"]
-        aliph_val = _safe_float(ext.get("aliphatic_index")) or pp["aliphatic_index"]
-        gravy_val = _safe_float(ext.get("gravy")) if _safe_float(ext.get("gravy")) is not None else pp["gravy"]
+        # --- Gate 2: Physicochemical (deterministic local ProtParam only;
+        # undocumented external overrides of MW/pI/instability/GRAVY were
+        # removed -- they could silently flip Gate 2 without provenance).
+        mw_kda = pp["molecular_weight_kda"]
+        pi_val = pp["theoretical_pi"]
+        inst_val = pp["instability_index"]
+        aliph_val = pp["aliphatic_index"]
+        gravy_val = pp["gravy"]
 
         stability_status = "STABLE" if inst_val < args.max_instability else "UNSTABLE"
         solubility_status = "HYDROPHILIC" if gravy_val < args.max_gravy else "HYDROPHOBIC"
@@ -1166,6 +1347,8 @@ def main() -> int:
             notes.append(f"Hydrophobic GRAVY >= {args.max_gravy} ({gravy_val})")
         if cys_flag != "OK":
             notes.append(f"Unpaired Cys={unpaired_cys} ({cys_flag})")
+        if sol_class == "LOW_SOLUBILITY":
+            notes.append(f"Low solubility ({sol_method} score={sol_score})")
         if j_total_hits > 0:
             notes.append(f"Unresolved junction hits={j_total_hits} (self-match={j_self_hits})")
 
@@ -1208,6 +1391,7 @@ def main() -> int:
             "antigenicity_score": antig_score,
             "antigenicity_status": antig_status,
             "antigenicity_method": antig_method,
+            "antigenicity_threshold": antig_threshold_row,
             "gate1_safety_antigenicity": "PASS" if gate1_pass else "FAIL",
             "gate2_physicochemical": "PASS" if gate2_pass else "WARN",
             "overall_status": overall_status,
@@ -1232,6 +1416,13 @@ def main() -> int:
     )
     for rank_idx, r in enumerate(evaluated_rows, start=1):
         r["construct_rank"] = rank_idx
+    # Figure/metrics cutoff follows the top-ranked construct's actual
+    # method (VaxiJen 0.4 / ANTIGENpro 0.5 / KT 1.0), not a blanket
+    # VaxiJen label -- per-row thresholds are in the evaluation CSV.
+    if evaluated_rows:
+        active_antig_threshold = float(
+            evaluated_rows[0].get("antigenicity_threshold",
+                                  active_antig_threshold))
 
     eval_csv = tables_dir / "step2_4_construct_evaluation.csv"
     eligible_fasta = seqs_dir / "step2_4_eligible_constructs.fasta"
@@ -1254,7 +1445,15 @@ def main() -> int:
     conditional_cnt = sum(1 for r in evaluated_rows if r["overall_status"] == "CONDITIONAL")
     failed_cnt = sum(1 for r in evaluated_rows if r["overall_status"] == "FAIL")
 
-    run_status = "PASS" if gate1_passed >= 1 else "WARN"
+    # B-16: PASS only with >=1 fully-passed construct; CONDITIONAL (exit 0)
+    # when Gate 1 passed but every construct is conditional; FAIL (exit 1)
+    # when zero constructs pass Gate 1 safety/antigenicity.
+    if fully_passed >= 1:
+        run_status = "PASS"
+    elif gate1_passed >= 1 or conditional_cnt >= 1:
+        run_status = "CONDITIONAL"
+    else:
+        run_status = "FAIL"
     mode_label = (
         "External Server Screening (Ingested)"
         if use_external
@@ -1269,7 +1468,7 @@ def main() -> int:
             "were used instead of external web servers (VaxiJen v2.0, AllerTOP v2.0, ToxinPred2, Protein-Sol)."
         )
     if gate1_passed == 0:
-        warnings_list.append("0 constructs passed Gate 1 (Safety + Antigenicity).")
+        warnings_list.append("FAIL: 0 constructs passed Gate 1 (Safety + Antigenicity); no construct may proceed to structure validation.")
     for r in evaluated_rows:
         cid = r["construct_id"]
         if r["overall_status"] in {"CONDITIONAL", "FAIL"}:
@@ -1414,7 +1613,7 @@ def main() -> int:
         f"GRAVY={top_row['gravy']}) -> {eval_csv}",
         flush=True,
     )
-    return 0
+    return exit_code_for_status(run_status)
 
 
 if __name__ == "__main__":

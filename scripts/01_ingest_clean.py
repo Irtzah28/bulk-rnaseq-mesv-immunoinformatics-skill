@@ -30,18 +30,36 @@ import pandas as pd
 
 from run_state import update_step_state
 from stage1_utils import (
+    CountValidationError,
     build_execution_telemetry,
     collect_reproducibility_manifest,
     detect_candidate_pairing_columns,
     utc_now_iso,
+    validate_raw_count_matrix,
+    write_failure_metrics,
     write_json_atomic,
 )
+from exit_codes import EXIT_CODE_EPILOG, exit_code_for_status
 
 
 def detect_sep(filepath: Path) -> str:
     with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
         header = f.readline()
     return "\t" if header.count("\t") > header.count(",") else ","
+
+
+HTSEQ_SUMMARY_ROWS = frozenset({
+    "__no_feature", "__ambiguous", "__too_low_aQual", "__not_aligned",
+    "__alignment_not_unique",
+})
+
+
+def is_htseq_summary_row(gene_id: str) -> bool:
+    """HTSeq-count appends __-prefixed summary rows (alignment accounting,
+    not genes). They must never reach DE: huge counts distort size factors
+    and they are called as significant 'DEGs' (S-01, GSE268487)."""
+    gid = str(gene_id).strip()
+    return gid in HTSEQ_SUMMARY_ROWS or gid.startswith("__")
 
 
 def parse_multi_values(raw_val: str | None) -> list[str]:
@@ -393,18 +411,19 @@ Raw gene-level count matrices require rigorous pre-filtering and metadata synchr
 - **Candidate pairing / blocking covariates:** {cand_txt}.{nested_note}
 
 ## QC Assessment & Transparency Notes
-- **QC Status:** `{metrics['qc_status']}` | Integer count matrix verified: `{di['was_integer_matrix']}` | Missing cells imputed to zero: `{di['nan_cells_filled']}`.
+- **QC Status:** `{metrics['qc_status']}` | Integer count matrix verified: `{di['was_integer_matrix']}` | Missing cells imputed to zero: `{di['nan_cells_filled']}` | Non-integer override (non-publication): `{di.get('non_publication', False)}`.
 - **Subsetting & Alignment Notes:** {warn_text}
 """
     out_path.write_text(md, encoding="utf-8")
 
 
-def main():
+def main() -> int:
     started_at_utc = utc_now_iso()
     t0 = time.monotonic()
 
     parser = argparse.ArgumentParser(
-        description="Stage 1.1: Dynamic RNA-Seq Counts & Metadata Ingestion, Subsetting & Cleaning"
+        description="Stage 1.1: Dynamic RNA-Seq Counts & Metadata Ingestion, Subsetting & Cleaning",
+        epilog=EXIT_CODE_EPILOG,
     )
     parser.add_argument("--counts", required=True, help="Path to raw counts matrix (CSV/TSV)")
     parser.add_argument("--metadata", required=True, help="Path to sample metadata (CSV/TSV)")
@@ -425,6 +444,7 @@ def main():
     parser.add_argument("--large-n", type=int, default=10, help="edgeR filterByExpr large_n parameter (default: 10)")
     parser.add_argument("--min-prop", type=float, default=0.7, help="edgeR filterByExpr min_prop parameter for n_min > large_n (default: 0.7)")
     parser.add_argument("--min-samples", type=int, default=None, help="Explicit fixed sample-count override; triggers fixed mode when supplied")
+    parser.add_argument("--allow-non-integer-counts", action="store_true", help="Explicit override: round fractional estimated counts (e.g. Salmon/tximport) instead of failing; outputs are stamped NON-PUBLICATION because DESeq2 assumes raw integer counts. FPKM/TPM must never be analysed this way")
     parser.add_argument("--dry-run", action="store_true", help="Run pre-flight schema checks and filtering simulation without writing outputs")
     parser.add_argument("--run-dir", default="results/geo_run", help="Root run directory (5-folder standard)")
     args = parser.parse_args()
@@ -602,44 +622,81 @@ def main():
         counts_raw = counts_raw.loc[~invalid_mask].copy()
         warnings_list.append(f"Dropped {dropped_invalid_genes} rows with empty/NaN gene IDs.")
 
-    counts_df = counts_raw.set_index(gene_col).apply(pd.to_numeric, errors="coerce")
-    nan_cells = int(counts_df.isna().sum().sum())
-    if nan_cells > 0:
-        counts_df = counts_df.fillna(0)
-        warnings_list.append(f"Filled {nan_cells} missing/non-numeric count cells with 0.")
+    # S-01: drop HTSeq summary rows before validation/filtering/DE.
+    htseq_mask = counts_raw[gene_col].map(is_htseq_summary_row)
+    dropped_htseq_rows = sorted(set(counts_raw.loc[htseq_mask, gene_col].astype(str)))
+    dropped_htseq_summary = int(htseq_mask.sum())
+    if dropped_htseq_summary > 0:
+        counts_raw = counts_raw.loc[~htseq_mask].copy()
+        print(f"[Step 1.1] Dropped {dropped_htseq_summary} HTSeq summary row(s): {dropped_htseq_rows}")
 
-    neg_cells = int((counts_df < 0).sum().sum())
-    if neg_cells > 0:
-        sys.exit(f"ERROR: Detected {neg_cells} negative values. Raw non-negative counts are required.")
-
-    is_integer_matrix = bool(np.all(np.equal(np.mod(counts_df.values, 1), 0)))
-    if not is_integer_matrix:
-        counts_df = counts_df.round().astype(int)
-        warnings_list.append("Non-integer float counts detected; rounded to nearest integer for PyDESeq2.")
-    else:
-        counts_df = counts_df.astype(int)
-
-    # 3. Merge duplicate gene IDs & detect gene_id_format
-    dup_genes = int(counts_df.index.duplicated().sum())
-    if dup_genes > 0:
-        counts_df = counts_df.groupby(counts_df.index).sum()
-        warnings_list.append(f"Merged {dup_genes} duplicate gene IDs by summing counts.")
-
-    gene_id_format = detect_gene_id_format(list(counts_df.index.astype(str)))
-
-    # 4. Align samples
+    # 3. Align samples first, so count validation covers exactly the
+    # retained sample columns (annotation columns and excluded-arm sample
+    # columns are never analysed and must not trip -- or launder -- the gate).
     sample_col = find_sample_col(meta_raw, args.sample_col)
     meta_raw[sample_col] = meta_raw[sample_col].astype(str).str.strip()
-    counts_df.columns = [str(c).strip() for c in counts_df.columns]
+    counts_raw.columns = [str(c).strip() for c in counts_raw.columns]
+    gene_col = str(gene_col).strip()
 
     meta_samples = list(meta_raw[sample_col])
-    count_samples = list(counts_df.columns)
+    count_samples = [c for c in counts_raw.columns if c != gene_col]
     common_samples = [s for s in meta_samples if s in set(count_samples)]
     unmatched_meta = [s for s in meta_samples if s not in set(count_samples)]
     unmatched_counts = [s for s in count_samples if s not in set(meta_samples)]
 
     if len(common_samples) < 2:
         sys.exit(f"ERROR: Only {len(common_samples)} overlapping sample(s) found.")
+
+    # 4. Fail-closed raw-count validation (B-01): DESeq2's NB model assumes
+    # raw integer counts. Non-integer (FPKM/TPM/normalized) input, missing/
+    # non-numeric cells, infinities and negatives are fatal -- never rounded
+    # or zero-imputed silently. The only escape is the explicit
+    # --allow-non-integer-counts override, stamped non-publication.
+    try:
+        counts_df, data_integrity = validate_raw_count_matrix(
+            counts_raw.set_index(gene_col)[common_samples],
+            allow_non_integer=args.allow_non_integer_counts,
+            context="count matrix (Step 1.1 ingest)",
+        )
+    except CountValidationError as exc:
+        if not args.dry_run:
+            write_failure_metrics(
+                run_dir,
+                step_key="step1_1",
+                step_name="1.1_data_ingestion_and_cleaning",
+                error_message=str(exc),
+                started_at_utc=started_at_utc,
+                elapsed_seconds=time.monotonic() - t0,
+                cli_args=vars(args),
+                extra={"data_integrity": exc.stats},
+            )
+            # Quarantine stale cleaned counts from a prior successful run so
+            # downstream steps cannot silently consume them after this failure.
+            stale_cleaned = tables_dir / "step1_1_cleaned_counts.csv"
+            if stale_cleaned.exists():
+                stale_cleaned.replace(
+                    stale_cleaned.with_name("step1_1_cleaned_counts.STALE_FAILED_RERUN.csv")
+                )
+        sys.exit(f"ERROR: {exc}")
+    if data_integrity["counts_rounded"]:
+        warnings_list.append(
+            "NON_PUBLICATION: --allow-non-integer-counts override used; "
+            f"{data_integrity['non_integer_cells']} fractional cell(s) rounded. "
+            "DESeq2 assumes raw integer counts -- do not publish these results."
+        )
+    if data_integrity["suspected_tpm"]:
+        warnings_list.append(
+            "Column sums are ~1e6, consistent with TPM rather than raw counts; "
+            "verify the input is genuine raw counts."
+        )
+
+    # 5. Merge duplicate gene IDs & detect gene_id_format
+    dup_genes = int(counts_df.index.duplicated().sum())
+    if dup_genes > 0:
+        counts_df = counts_df.groupby(counts_df.index).sum()
+        warnings_list.append(f"Merged {dup_genes} duplicate gene IDs by summing counts.")
+
+    gene_id_format = detect_gene_id_format(list(counts_df.index.astype(str)))
 
     if unmatched_meta:
         warnings_list.append(f"Dropped {len(unmatched_meta)} metadata sample(s) missing in counts.")
@@ -739,7 +796,7 @@ def main():
             f"[Step 1.1 DRY-RUN] Mode={filtering_rule['filter_mode']} | Samples={len(common_samples)} | "
             f"Genes={genes_retained:,}/{genes_after_dedup:,} | k_ceil={effective_min_samples}"
         )
-        return
+        return 1 if genes_retained == 0 else 0
 
     # 6. Export cleaned CSVs to <run_dir>/tables/
     cleaned_counts_path = tables_dir / "step1_1_cleaned_counts.csv"
@@ -765,6 +822,18 @@ def main():
     )
 
     qc_status = "PASS" if (genes_retained >= 100 and len(common_samples) >= 4) else "WARN"
+    if data_integrity["non_publication"]:
+        # Rounded fractional counts can never carry a PASS badge (B-01).
+        qc_status = "WARN"
+    if genes_retained == 0:
+        # B-16: zero genes retained is a pipeline-progression FAIL, not a
+        # WARN -- no downstream step can run on an empty count matrix.
+        qc_status = "FAIL"
+        warnings_list.append(
+            "FAIL: 0 genes retained after low-count filtering; downstream "
+            "steps cannot run. Relax --min-count/--min-samples or check "
+            "that the input is a raw count matrix for the right samples."
+        )
     if genes_retained < 100:
         warnings_list.append(f"Low gene retention ({genes_retained} genes).")
     if len(common_samples) < 4:
@@ -803,6 +872,8 @@ def main():
             "gene_id_format": gene_id_format,
             "initial_rows": initial_genes,
             "dropped_invalid_ids": dropped_invalid_genes,
+            "dropped_htseq_summary_rows": dropped_htseq_summary,
+            "dropped_htseq_summary_row_ids": dropped_htseq_rows,
             "duplicate_genes_merged": dup_genes,
             "genes_before_filtering": genes_after_dedup,
             "genes_removed_low_count": genes_removed_low,
@@ -821,10 +892,7 @@ def main():
             "median_library_size": int(lib_sizes.median()),
             "max_library_size": int(lib_sizes.max()),
         },
-        "data_integrity": {
-            "was_integer_matrix": is_integer_matrix,
-            "nan_cells_filled": nan_cells,
-        },
+        "data_integrity": data_integrity,
         "outputs": {
             "cleaned_counts": str(cleaned_counts_path),
             "aligned_metadata": str(aligned_meta_path),
@@ -862,7 +930,12 @@ def main():
     except Exception:
         pass
 
-    step_status = "COMPLETED_WITH_WARNINGS" if (qc_status == "WARN" or metrics["warnings"]) else "COMPLETED"
+    if qc_status == "FAIL":
+        step_status = "FAILED"
+    elif qc_status == "WARN" or metrics["warnings"]:
+        step_status = "COMPLETED_WITH_WARNINGS"
+    else:
+        step_status = "COMPLETED"
     update_step_state(
         run_dir,
         "step1_1",
@@ -880,7 +953,8 @@ def main():
     print(f"[Step 1.1] Tables  -> {tables_dir}")
     print(f"[Step 1.1] Figures -> {figures_dir}")
     print(f"[Step 1.1] Metrics -> {metrics_path}")
+    return exit_code_for_status(qc_status)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

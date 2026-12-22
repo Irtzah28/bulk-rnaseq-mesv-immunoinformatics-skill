@@ -41,6 +41,7 @@ if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
 from stage2_schema import STAGE2_FILES, attach_stage2_telemetry
+from exit_codes import EXIT_CODE_EPILOG, exit_code_for_status
 
 try:
     import matplotlib
@@ -497,7 +498,7 @@ def optimize_sequence_jcat(
 
     substitutions += break_tandem_low_weight_clusters(codons, protein_seq)
     substitutions += break_homopolymer_runs(codons, protein_seq, avoid_motifs, prefer_non_rare=True)
-    return codons, substitutions
+    return "".join(codons) + "TAA", substitutions
 
 
 def optimize_sequence_harmonized(
@@ -789,7 +790,8 @@ def write_csv(path: Path, rows: Sequence[Dict[str, Any]]) -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Step 2.7: Codon Optimization & Expression Readiness Analysis (E. coli K-12)."
+        description="Step 2.7: Codon Optimization & Expression Readiness Analysis (E. coli K-12).",
+        epilog=EXIT_CODE_EPILOG,
     )
     parser.add_argument("--run-dir", required=True, help="Active run directory (e.g. results/GSE52778_run).")
     parser.add_argument("--construct-id", default=None, help="Optional construct ID override.")
@@ -977,7 +979,15 @@ def main() -> int:
         warnings.append(f"Unresolved avoided motifs remaining: {', '.join(sorted(remaining_motifs.keys()))}.")
 
     qc_pass = (opt_cai >= args.min_cai) and (gc_low <= opt_gc <= gc_high) and translation_exact and (len(remaining_motifs) == 0)
-    run_status = "PASS" if qc_pass else "WARN"
+    # B-16: a CDS that does not back-translate exactly is an identity FAIL
+    # (exit 1); CAI/GC/motif shortfalls are WARN (exit 0, completed result).
+    if not translation_exact:
+        run_status = "FAIL"
+        warnings.append(
+            "FAIL: optimized CDS does not back-translate exactly to the "
+            "target protein; do not clone this sequence.")
+    else:
+        run_status = "PASS" if qc_pass else "WARN"
 
     fig_caption = (
         f"Step 2.7 Codon Optimization Profile for {cid} ({adj_name}) in Escherichia coli K-12 "
@@ -1101,7 +1111,7 @@ def main() -> int:
         f"Internal motif conflicts = {len(remaining_motifs)} | CDS -> {cds_fasta}",
         flush=True,
     )
-    return 0
+    return exit_code_for_status(run_status)
 
 
 if __name__ == "__main__":

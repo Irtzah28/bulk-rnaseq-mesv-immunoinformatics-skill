@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
+from exit_codes import EXIT_AWAITING, EXIT_CODE_EPILOG, exit_code_for_status
 
 try:
     from Bio.PDB import MMCIFParser, PDBIO, PDBParser, PPBuilder, Superimposer
@@ -488,7 +489,8 @@ def write_csv(path: Path, rows: Sequence[Dict[str, Any]]) -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Step 2.5b: Optional 3D Structure Refinement & Before/After Validation."
+        description="Step 2.5b: Optional 3D Structure Refinement & Before/After Validation.",
+        epilog=EXIT_CODE_EPILOG,
     )
     parser.add_argument("--run-dir", required=True, help="Active run directory (e.g. results/GSE52778_run).")
     parser.add_argument(
@@ -539,7 +541,9 @@ def main() -> int:
         print("  1. GalaxyRefine (Recommended): https://galaxy.seoklab.org/cgi-bin/submit.cgi?type=REFINE")
         print("     -> Upload step2_5_final_vaccine.pdb, download refined model (e.g. model_1.pdb or ZIP),")
         print("        then run: python scripts/15b_structure_refinement.py --run-dir <run_dir> --refined-file <path>")
-        return 0
+        print("[Step 2.5b] AWAITING_EXTERNAL_REFINEMENT: guide exported; "
+              "researcher action required (exit 3, not success).")
+        return EXIT_AWAITING
 
     if not args.refined_file:
         raise ValueError("Provide --refined-file <path_to_refined_pdb_or_zip> or --export-guide.")
@@ -612,6 +616,8 @@ def main() -> int:
         and ref_stats["disallowed_pct"] <= 2.0
         and ref_stats["ca_steric_clashes"] == 0
     )
+    # B-16: a WARN refinement is a completed optional step (exit 0); the
+    # unrefined Step 2.5 structure remains usable. Never PASS when qc fails.
     run_status = "PASS" if qc_pass else "WARN"
 
     metrics_payload = {
@@ -703,7 +709,7 @@ def main() -> int:
         f"{ref_stats['disallowed_pct']}% | CA-RMSD = {ca_rmsd} Å -> {refined_pdb_out}",
         flush=True,
     )
-    return 0
+    return exit_code_for_status(run_status)
 
 
 if __name__ == "__main__":

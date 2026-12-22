@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Sequence
 
 import requests
+from exit_codes import EXIT_CODE_EPILOG
 
 EUTILS_BASE = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
 EUROPEPMC_SEARCH_URL = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
@@ -783,7 +784,8 @@ def enrich_stage1_run(run_dir: Path) -> Dict[str, Any]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Enrich Stage 1 / Stage 2 metrics and summaries with live NCBI/Europe PMC literature grounding."
+        description="Enrich Stage 1 / Stage 2 metrics and summaries with live NCBI/Europe PMC literature grounding.",
+        epilog=EXIT_CODE_EPILOG,
     )
     parser.add_argument("--run-dir", required=True, help="Root run directory (5-folder standard)")
     parser.add_argument(

@@ -35,6 +35,7 @@ from stage1_utils import (
     utc_now_iso,
     write_json_atomic,
 )
+from exit_codes import EXIT_CODE_EPILOG, exit_code_for_status
 
 
 def auto_detect_group_col(meta_df: pd.DataFrame, sample_col: str, user_col: str | None) -> str | None:
@@ -359,6 +360,182 @@ def plot_correlation_heatmap(
     )
 
 
+# --- B-10: collinearity / estimability guards ---------------------------------
+# A covariate that is an exact alias of condition (e.g. GEO `tissue` /
+# `source_name` relabelling the same two groups) is not a confounder: adding
+# it to the DESeq2 GLM alongside condition makes the design matrix
+# rank-deficient, so the condition contrast is no longer identifiable
+# (DESeq2 would drop a coefficient / fail with "model matrix not full rank").
+# The same applies to covariates nested within condition. Recommendations
+# below are therefore only issued after a design-matrix rank check.
+P_VALUE_FLOOR = 1e-300
+# Minimum MAD scale for correlation robust-z: mean within-group correlations
+# of near-identical replicates can have MAD ~1e-3, which turns a trivial
+# 0.03-0.10 correlation drop into z=-19..-29. Differences below ~0.01 in
+# mean r are technical noise, so the scale is floored at 0.01.
+MIN_MAD_SCALE = 0.01
+NEAR_ALIAS_CONCORDANCE = 0.95
+
+
+def floor_p_value(p_val: float) -> float:
+    """Floor a p-value at 1e-300; a p-value is never exactly 0."""
+    try:
+        p = float(p_val)
+    except (TypeError, ValueError):
+        return 1.0
+    if not np.isfinite(p):
+        return 1.0
+    return min(1.0, max(P_VALUE_FLOOR, p))
+
+
+def format_p_value(p_val: float) -> str:
+    p = floor_p_value(p_val)
+    if p <= P_VALUE_FLOOR:
+        return "<1e-300"
+    return f"{p:.2g}"
+
+
+def _store_p_value(p_val: float) -> float:
+    """Store a floored p-value without rounding tiny values to 0.0."""
+    p = floor_p_value(p_val)
+    return round(p, 6) if p >= 1e-4 else float(f"{p:.3g}")
+
+
+def robust_z_score(value: float, median: float, mad: float,
+                   min_scale: float = MIN_MAD_SCALE) -> float:
+    """MAD robust z (Iglewicz & Hoaglin) with a minimum scale floor."""
+    scale = max(float(mad), float(min_scale))
+    return 0.6745 * (float(value) - float(median)) / scale
+
+
+def _as_labels(values) -> list[str]:
+    return [str(v).strip() for v in values]
+
+
+def _majority_concordance(source: list[str], target: list[str]) -> float:
+    """Fraction of samples whose target equals the majority target per source level."""
+    if not source:
+        return 0.0
+    correct = 0
+    for level in dict.fromkeys(source):
+        targets = [t for s, t in zip(source, target) if s == level]
+        correct += max(targets.count(t) for t in dict.fromkeys(targets))
+    return correct / len(source)
+
+
+def _determines(source: list[str], target: list[str]) -> bool:
+    """True if every source level maps to exactly one target level."""
+    mapping: dict[str, str] = {}
+    for s, t in zip(source, target):
+        if mapping.setdefault(s, t) != t:
+            return False
+    return bool(mapping)
+
+
+def is_condition_alias(covariate, condition) -> bool:
+    """Exact alias: deterministic mapping both ways (a relabelling)."""
+    cov, cond = _as_labels(covariate), _as_labels(condition)
+    if len(cov) != len(cond) or len(set(cond)) < 2:
+        return False
+    return _determines(cov, cond) and _determines(cond, cov)
+
+
+def _dummy_columns(labels: list[str]) -> list[list[float]]:
+    levels = list(dict.fromkeys(labels))
+    return [[1.0 if v == lv else 0.0 for v in labels] for lv in levels[1:]]
+
+
+def covariate_is_estimable(condition, covariate, pairing=None,
+                           covariate_is_numeric: bool = False) -> bool:
+    """Rank check for ~ covariate (+ pairing) + condition.
+
+    The covariate may only be recommended if the full design matrix is
+    full column rank with residual degrees of freedom to spare; otherwise
+    the condition contrast is not identifiable in the DESeq2 GLM.
+    """
+    cond = _as_labels(condition)
+    n = len(cond)
+    cols: list[list[float]] = [[1.0] * n]
+    cols += _dummy_columns(cond)
+    if covariate_is_numeric:
+        try:
+            cols.append([float(v) for v in covariate])
+        except (TypeError, ValueError):
+            return False
+    else:
+        cols += _dummy_columns(_as_labels(covariate))
+    if pairing is not None:
+        cols += _dummy_columns(_as_labels(pairing))
+    design = np.array(cols, dtype=float).T
+    if design.shape[0] <= design.shape[1]:
+        return False
+    return int(np.linalg.matrix_rank(design)) == design.shape[1]
+
+
+def collinearity_with_condition(covariate, condition,
+                               covariate_is_numeric: bool = False) -> dict:
+    cov, cond = _as_labels(covariate), _as_labels(condition)
+    if covariate_is_numeric:
+        # Continuous covariate: unique values trivially "determine"
+        # condition, so use per-condition value sets / ranges and eta^2.
+        try:
+            vals = np.array([float(v) for v in covariate], dtype=float)
+        except (TypeError, ValueError):
+            vals = np.zeros(len(cond))
+        per_cond = {lv: vals[[i for i, c in enumerate(cond) if c == lv]]
+                    for lv in dict.fromkeys(cond)}
+        single_valued = all(len(set(v.tolist())) == 1 for v in per_cond.values())
+        distinct = len({float(v[0]) for v in per_cond.values() if len(v)}) == len(per_cond)
+        ranges = [(float(v.min()), float(v.max())) for v in per_cond.values() if len(v)]
+        disjoint = all(ranges[i][1] < ranges[j][0] or ranges[j][1] < ranges[i][0]
+                       for i in range(len(ranges)) for j in range(i + 1, len(ranges)))
+        grand = float(vals.mean()) if len(vals) else 0.0
+        ss_tot = float(np.sum((vals - grand) ** 2))
+        ss_bet = float(sum(len(v) * (float(v.mean()) - grand) ** 2
+                           for v in per_cond.values() if len(v)))
+        eta2 = ss_bet / ss_tot if ss_tot > 1e-12 else 0.0
+        return {
+            "condition_alias": bool(single_valued and distinct),
+            "determines_condition": bool(disjoint),
+            "concordance_with_condition": round(float(eta2), 4),
+            "near_collinear_with_condition": bool(eta2 >= 0.98 and not (single_valued and distinct)),
+            "estimable_with_condition": covariate_is_estimable(
+                cond, covariate, covariate_is_numeric=True),
+        }
+    alias = is_condition_alias(cov, cond)
+    determines = _determines(cov, cond)
+    concordance = min(_majority_concordance(cov, cond),
+                      _majority_concordance(cond, cov))
+    return {
+        "condition_alias": alias,
+        "determines_condition": determines,
+        "concordance_with_condition": round(float(concordance), 4),
+        "near_collinear_with_condition": bool(
+            not alias and concordance >= NEAR_ALIAS_CONCORDANCE),
+        "estimable_with_condition": covariate_is_estimable(
+            cond, covariate, covariate_is_numeric=covariate_is_numeric),
+    }
+
+
+def classify_flagged_sample(*, closer_other_centroid: bool, mean_r_own: float,
+                            mean_r_best_other: float, library_pct: float,
+                            detected_pct: float) -> str:
+    """Diagnostic class for a flagged sample.
+
+    POSSIBLE_LABEL_SWAP requires expression-correlation evidence (mean r to
+    another group clearly exceeding mean r to its own group), a PC centroid
+    closer to that group, and normal depth. PC centroid distance alone only
+    earns a cautious classification.
+    """
+    if library_pct < 25.0 or detected_pct < 75.0:
+        return "LOW_DEPTH_OR_DROPOUT"
+    if closer_other_centroid and (mean_r_best_other - mean_r_own) >= 0.03:
+        return "POSSIBLE_LABEL_SWAP"
+    if closer_other_centroid:
+        return "PC_CENTROID_CLOSER_TO_OTHER_GROUP_CAUTION"
+    return "BIOLOGICAL_HETEROGENEITY_WARN"
+
+
 def compute_pca_covariate_attribution(
     pca_df: pd.DataFrame,
     meta_df: pd.DataFrame,
@@ -369,8 +546,11 @@ def compute_pca_covariate_attribution(
     Compute PC1-PC3 variance explained by each metadata covariate:
       - Numeric columns (>=3 unique numeric values): Pearson r^2 + p-value.
       - Categorical columns: one-way ANOVA eta^2 (SS_between / SS_total) + p-value.
-    Emits BATCH_OR_LINEAGE_CONFOUNDING_DETECTED if a non-condition covariate explains
-    R^2 >= 0.50 (p < 0.01) on PC1 or PC2.
+    Warns if a non-condition covariate explains R^2 >= 0.50 (p < 0.01) on
+    PC1 or PC2, except exact condition aliases, which are excluded. Only
+    covariates estimable alongside condition (design-matrix rank check) are
+    recommended via --covariate-cols; nested/near-collinear covariates are
+    named as not estimable instead (B-10).
     """
     attribution: dict[str, dict] = {}
     confounding_warnings: list[str] = []
@@ -416,7 +596,7 @@ def compute_pca_covariate_attribution(
                 r_val, p_val = pearsonr(x, y)
                 entry[pc] = {
                     "r2": round(float(r_val * r_val), 4),
-                    "p_value": round(float(p_val), 6),
+                    "p_value": _store_p_value(p_val),
                     "method": "pearson_r2",
                 }
             else:
@@ -434,21 +614,100 @@ def compute_pca_covariate_attribution(
                     p_out = 1.0
                 entry[pc] = {
                     "r2": round(float(eta2), 4),
-                    "p_value": round(p_out, 6),
+                    "p_value": _store_p_value(p_out),
                     "method": "anova_eta2",
                 }
 
+        # B-10: classify the covariate's relationship to condition before
+        # warning. Exact aliases (tissue/source_name relabelling condition)
+        # are excluded entirely; nested / near-collinear covariates are
+        # named as not estimable and never recommended, because adding them
+        # alongside condition destroys contrast identifiability (rank-
+        # deficient DESeq2 design). Only estimable covariates are
+        # recommended, validated by a design-matrix rank check that also
+        # includes an obvious pairing column when one is present.
+        if group_col and col != group_col and group_col in merged.columns:
+            cond_valid = merged.loc[valid_mask, group_col].astype(str).str.strip()
+            rel = collinearity_with_condition(
+                s_valid.astype(str).str.strip().tolist(), cond_valid.tolist(),
+                covariate_is_numeric=is_numeric)
+            entry.update(rel)
+            if rel["condition_alias"]:
+                entry["excluded_from_confounding"] = True
+                entry["note"] = (
+                    f"Exact alias of condition column '{group_col}' "
+                    "(deterministic relabelling); not a confounder and must "
+                    "not be added as a covariate/pairing column.")
         attribution[str(col)] = entry
-        if col != group_col:
+        if col != group_col and not entry.get("condition_alias"):
             pc1 = entry["PC1"]
             pc2 = entry["PC2"]
-            if (pc1["r2"] >= 0.50 and pc1["p_value"] < 0.01) or (pc2["r2"] >= 0.50 and pc2["p_value"] < 0.01):
-                confounding_warnings.append(
-                    f"BATCH_OR_LINEAGE_CONFOUNDING_DETECTED: Non-condition covariate '{col}' explains "
-                    f"substantial variance on PC1 (R2={pc1['r2']:.3f}, p={pc1['p_value']:.2g}) / "
-                    f"PC2 (R2={pc2['r2']:.3f}, p={pc2['p_value']:.2g}); include it via "
-                    f"--paired-col {col} or --covariate-cols {col} in Step 1.3."
-                )
+            strong = (pc1["r2"] >= 0.50 and pc1["p_value"] < 0.01) or \
+                (pc2["r2"] >= 0.50 and pc2["p_value"] < 0.01)
+            if strong:
+                stats_txt = (f"PC1 (R2={pc1['r2']:.3f}, p={format_p_value(pc1['p_value'])}) / "
+                             f"PC2 (R2={pc2['r2']:.3f}, p={format_p_value(pc2['p_value'])})")
+                if entry.get("determines_condition") or not entry.get("estimable_with_condition", True):
+                    confounding_warnings.append(
+                        f"COVARIATE_NESTED_WITHIN_CONDITION_NOT_ESTIMABLE: Covariate '{col}' explains "
+                        f"substantial variance on {stats_txt}, but it is nested within / collinear with "
+                        f"condition '{group_col}', so its effect is not separately estimable from the "
+                        f"condition contrast: adding it via --covariate-cols/--paired-col would make the "
+                        f"Step 1.3 DESeq2 design rank-deficient. Do not adjust for it alongside condition; "
+                        f"check whether it is a batch/lineage variable confounded by design and, if so, "
+                        f"treat the contrast as confounded rather than modelling it away.")
+                elif entry.get("near_collinear_with_condition"):
+                    confounding_warnings.append(
+                        f"NEAR_COLLINEAR_WITH_CONDITION: Covariate '{col}' explains substantial variance "
+                        f"on {stats_txt} and is near-perfectly concordant with condition '{group_col}' "
+                        f"(concordance={entry.get('concordance_with_condition')}); adjusting for it would "
+                        f"leave the condition contrast barely identifiable with greatly inflated variance. "
+                        f"Do not add it as a covariate/pairing column; investigate the discordant samples "
+                        f"and whether '{col}' is effectively a relabelling of condition.")
+                else:
+                    # Validate the recommendation, including an obvious
+                    # pairing column if present in the metadata.
+                    pairing_col = next(
+                        (c for c in meta_df.columns
+                         if c not in (col, group_col, sample_col)
+                         and any(k in str(c).lower() for k in
+                                 ("patient", "donor", "subject", "pair"))),
+                        None)
+                    estimable = entry.get("estimable_with_condition", True)
+                    pairing_note = ""
+                    if pairing_col is not None and group_col:
+                        pairing_vals = merged.loc[valid_mask, pairing_col].astype(str).str.strip()
+                        if pairing_vals.nunique() >= 2:
+                            with_pairing = covariate_is_estimable(
+                                cond_valid.tolist(),
+                                s_valid.astype(str).str.strip().tolist(),
+                                pairing=pairing_vals.tolist(),
+                                covariate_is_numeric=is_numeric)
+                            if not with_pairing:
+                                estimable = False
+                                pairing_note = (
+                                    f" It is estimable with condition alone but not together with "
+                                    f"pairing column '{pairing_col}' (rank-deficient combined design).")
+                    if estimable:
+                        concordance = entry.get("concordance_with_condition", 0.0)
+                        issue = (
+                            "partially confounded with condition, so unadjusted DE may attribute "
+                            "covariate effects to condition; adjustment is estimable but check "
+                            "covariate balance across conditions"
+                            if concordance >= 0.65 else
+                            "crossed with condition (not confounded by design), so it is a "
+                            "precision/batch covariate rather than a confounder of the contrast")
+                        confounding_warnings.append(
+                            f"BATCH_OR_LINEAGE_COVARIATE_DETECTED: Non-condition covariate '{col}' explains "
+                            f"substantial variance on {stats_txt}; it is {issue}. If it is a pre-specified "
+                            f"batch/technical variable, include it via --covariate-cols {col} in Step 1.3 "
+                            f"(design rank checked: estimable alongside condition"
+                            f"{' and pairing column ' + repr(pairing_col) if pairing_col else ''}).")
+                    else:
+                        confounding_warnings.append(
+                            f"COVARIATE_NOT_ESTIMABLE_WITH_CONDITION: Covariate '{col}' explains substantial "
+                            f"variance on {stats_txt}, but the Step 1.3 design including it would be "
+                            f"rank-deficient, so it is not recommended as a covariate.{pairing_note}")
 
     return attribution, confounding_warnings
 
@@ -521,12 +780,17 @@ Unsupervised Principal Component Analysis (PCA) and pairwise sample correlation 
             "| :--- | :---: | :---: | :---: | :---: | :---: |",
         ]
         for cname, cinfo in pca_attr.items():
-            tag = f"`{cname}` (condition)" if cinfo.get("is_condition_col") else f"`{cname}`"
+            if cinfo.get("is_condition_col"):
+                tag = f"`{cname}` (condition)"
+            elif cinfo.get("condition_alias"):
+                tag = f"`{cname}` (condition alias — excluded from confounding)"
+            else:
+                tag = f"`{cname}`"
             attr_lines.append(
                 f"| {tag} | {cinfo['type']} | {cinfo['unique_levels']} | "
-                f"{cinfo['PC1']['r2']:.3f} ({cinfo['PC1']['p_value']:.2g}) | "
-                f"{cinfo['PC2']['r2']:.3f} ({cinfo['PC2']['p_value']:.2g}) | "
-                f"{cinfo['PC3']['r2']:.3f} ({cinfo['PC3']['p_value']:.2g}) |"
+                f"{cinfo['PC1']['r2']:.3f} ({format_p_value(cinfo['PC1']['p_value'])}) | "
+                f"{cinfo['PC2']['r2']:.3f} ({format_p_value(cinfo['PC2']['p_value'])}) | "
+                f"{cinfo['PC3']['r2']:.3f} ({format_p_value(cinfo['PC3']['p_value'])}) |"
             )
         md += "\n".join(attr_lines) + "\n"
 
@@ -539,12 +803,13 @@ Unsupervised Principal Component Analysis (PCA) and pairwise sample correlation 
     out_path.write_text(md, encoding="utf-8")
 
 
-def main():
+def main() -> int:
     started_at_utc = utc_now_iso()
     t0 = time.monotonic()
 
     parser = argparse.ArgumentParser(
-        description="Stage 1.2: Exploratory QC, PCA & Within-Group Sample Correlation Analysis"
+        description="Stage 1.2: Exploratory QC, PCA & Within-Group Sample Correlation Analysis",
+        epilog=EXIT_CODE_EPILOG,
     )
     parser.add_argument("--run-dir", required=True, help="Root run directory (5-folder standard)")
     parser.add_argument("--counts", default=None, help="Path to cleaned counts CSV (default: <run_dir>/tables/step1_1_cleaned_counts.csv)")
@@ -654,7 +919,7 @@ def main():
     global_z_scores = {}
     global_flagged = []
     for s, r_val in global_mean_corr.items():
-        z_val = (0.6745 * (r_val - g_med_all) / g_mad_all) if g_mad_all > 1e-12 else 0.0
+        z_val = robust_z_score(r_val, g_med_all, g_mad_all)  # B-10: MAD scale floored
         global_z_scores[s] = round(float(z_val), 3)
         if z_val < args.z_thresh:
             global_flagged.append(s)
@@ -694,7 +959,7 @@ def main():
                 grp_outliers = []
                 for s in grp_samples:
                     r_val = within_mean_corr[s]
-                    z_val = (0.6745 * (r_val - med_g) / mad_g) if mad_g > 1e-12 else 0.0
+                    z_val = robust_z_score(r_val, med_g, mad_g)  # B-10: MAD scale floored
                     within_z_scores[s] = round(float(z_val), 3)
                     is_mad_out = (z_val < args.z_thresh) and ((med_g - r_val) >= args.min_corr_drop)
                     is_low_r = r_val < args.min_within_r
@@ -808,6 +1073,7 @@ def main():
             own_dist = float(np.linalg.norm(pc_vec - own_centroid))
 
             closer_other = False
+            closer_other_group = None
             if len(grp_to_samples) >= 2:
                 for og, omems in grp_to_samples.items():
                     if og == s_grp or not omems:
@@ -816,14 +1082,29 @@ def main():
                     o_dist = float(np.linalg.norm(pc_vec - o_centroid))
                     if o_dist < own_dist:
                         closer_other = True
+                        closer_other_group = og
                         break
 
-            if closer_other:
-                diag_cls = "POSSIBLE_LABEL_SWAP"
-            elif lib_pct < 25.0 or det_pct < 75.0:
-                diag_cls = "LOW_DEPTH_OR_DROPOUT"
-            else:
-                diag_cls = "BIOLOGICAL_HETEROGENEITY_WARN"
+            # B-10: label-swap claims need correlation evidence, not PC
+            # centroid distance alone. Compare mean expression correlation
+            # to own-group peers vs the best-matching other group.
+            mean_r_own = float(corr_df.loc[s, own_peers].mean()) if own_peers else 0.0
+            mean_r_best_other = 0.0
+            best_other_group = None
+            for og, omems in grp_to_samples.items():
+                if og == s_grp or not omems:
+                    continue
+                r_other = float(corr_df.loc[s, omems].mean())
+                if best_other_group is None or r_other > mean_r_best_other:
+                    mean_r_best_other = r_other
+                    best_other_group = og
+            diag_cls = classify_flagged_sample(
+                closer_other_centroid=closer_other,
+                mean_r_own=mean_r_own,
+                mean_r_best_other=mean_r_best_other,
+                library_pct=lib_pct,
+                detected_pct=det_pct,
+            )
 
             flagged_samples_table.append(
                 {
@@ -840,6 +1121,11 @@ def main():
                     "PC2": round(float(pc_vec[1]), 4),
                     "PC3": round(float(pc_vec[2]), 4),
                     "diagnostic_classification": diag_cls,
+                    "mean_r_own_group": round(mean_r_own, 4),
+                    "mean_r_best_other_group": round(mean_r_best_other, 4),
+                    "best_other_group": best_other_group,
+                    "pc_centroid_closer_to_other_group": closer_other,
+                    "pc_centroid_closer_group": closer_other_group,
                 }
             )
 
@@ -917,6 +1203,7 @@ def main():
             "mad_z_threshold": args.z_thresh,
             "min_corr_drop": args.min_corr_drop,
             "min_within_group_r": args.min_within_r,
+            "min_mad_scale": MIN_MAD_SCALE,
         },
         "inputs": {
             "counts_file": str(counts_path),
@@ -1014,7 +1301,10 @@ def main():
     )
     print(f"[Step 1.2] Figures -> {figures_dir}")
     print(f"[Step 1.2] Metrics -> {metrics_path}")
+    # B-16: QC WARN (outliers/low correlation) is a completed result the
+    # researcher must see, not a progression failure -- exit 0, documented.
+    return exit_code_for_status(qc_status)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

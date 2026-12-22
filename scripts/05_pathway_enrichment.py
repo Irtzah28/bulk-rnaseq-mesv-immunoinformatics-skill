@@ -36,26 +36,77 @@ from run_state import update_step_state
 from stage1_utils import (
     build_execution_telemetry,
     utc_now_iso,
+    write_failure_metrics,
     write_json_atomic,
 )
+from exit_codes import EXIT_CODE_EPILOG, exit_code_for_status
 
 GPROFILER_URL = "https://biit.cs.ut.ee/gprofiler/api/gost/profile/"
 DEFAULT_SOURCES = ["GO:BP", "GO:MF", "GO:CC", "KEGG", "REAC"]
 
 
+# NCBI taxon -> g:Profiler organism code for the species Step 0.0 can detect.
+TAXON_TO_GPROFILER = {
+    9606: "hsapiens", 10090: "mmusculus", 10116: "rnorvegicus", 7955: "drerio",
+    7227: "dmelanogaster", 6239: "celegans", 559292: "scerevisiae",
+    9823: "sscrofa", 9913: "btaurus", 9031: "ggallus", 9544: "mmulatta",
+    9615: "cfamiliaris", 3702: "athaliana",
+}
+
+
 def resolve_organism(run_dir: Path, cli_org: str | None) -> str:
-    """Resolve g:Profiler organism code from CLI flag or Step 0.0 metrics (fallback: hsapiens)."""
+    """Resolve g:Profiler organism from CLI / Step 0.0 / Step 1.3 taxon.
+
+    B-08 (fail-closed species identity): all available sources must agree
+    and at least one must identify the organism. Enriching mouse DEGs
+    against hsapiens (the old silent fallback) fabricates pathway results
+    for the wrong species, so unknown/mismatched organism raises instead.
+    """
+    sources: dict[str, str] = {}
     if cli_org:
-        return cli_org.strip()
-    m0_path = run_dir / "metrics" / "step0_0_metrics.json"
-    if m0_path.exists():
+        code = cli_org.strip()
+        if not re.fullmatch(r"[a-z][a-z0-9_]*", code):
+            raise ValueError(f"Invalid --organism '{cli_org}': expected a g:Profiler code like 'hsapiens'.")
+        sources["--organism"] = code
+    for fname, key in (("step0_0_metrics.json", "suggested_gprofiler_organism"),):
+        m_path = run_dir / "metrics" / fname
+        if m_path.exists():
+            try:
+                m = json.loads(m_path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                raise ValueError(f"Unreadable {fname} ({exc}); cannot validate organism.") from exc
+            if m.get(key):
+                sources[fname] = str(m[key]).strip()
+            taxon = m.get("suggested_taxon_id")
+            if taxon and int(taxon) in TAXON_TO_GPROFILER:
+                sources[f"{fname}:taxon"] = TAXON_TO_GPROFILER[int(taxon)]
+    m13_path = run_dir / "metrics" / "step1_3_metrics.json"
+    if m13_path.exists():
         try:
-            m0 = json.loads(m0_path.read_text(encoding="utf-8"))
-            if m0.get("suggested_gprofiler_organism"):
-                return str(m0["suggested_gprofiler_organism"]).strip()
-        except Exception:
-            pass
-    return "hsapiens"
+            m13 = json.loads(m13_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise ValueError(f"Unreadable step1_3_metrics.json ({exc}); cannot validate organism.") from exc
+        taxon = (m13.get("deg_stats") or {}).get("taxon_id_used")
+        if taxon and int(taxon) in TAXON_TO_GPROFILER:
+            sources["step1_3_taxon"] = TAXON_TO_GPROFILER[int(taxon)]
+        elif taxon and not sources:
+            raise ValueError(
+                f"Step 1.3 taxon {taxon} has no known g:Profiler organism code; "
+                "pass --organism explicitly (refusing hsapiens fallback, B-08)."
+            )
+    distinct = set(sources.values())
+    if len(distinct) > 1:
+        raise ValueError(
+            f"Organism mismatch across sources {sources}; refusing to enrich "
+            "against a guessed species -- make --organism / Step 0.0 / Step 1.3 agree (B-08)."
+        )
+    if not distinct:
+        raise ValueError(
+            "Organism could not be validated from --organism, Step 0.0 metrics, "
+            "or Step 1.3 taxon; pass --organism explicitly. Refusing to default "
+            "to hsapiens (human) for an unidentified species (B-08)."
+        )
+    return distinct.pop()
 
 
 def extract_clean_gene_list(df: pd.DataFrame) -> list[str]:
@@ -418,17 +469,18 @@ To characterize the biological pathways driving the `{inp['direction_filter']}`-
     out_path.write_text(md, encoding="utf-8")
 
 
-def main():
+def main() -> int:
     started_at_utc = utc_now_iso()
     t0 = time.monotonic()
 
     parser = argparse.ArgumentParser(
-        description="Stage 1.5: GO (BP/MF/CC), KEGG & Reactome Pathway Enrichment (g:Profiler)"
+        description="Stage 1.5: GO (BP/MF/CC), KEGG & Reactome Pathway Enrichment (g:Profiler)",
+        epilog=EXIT_CODE_EPILOG,
     )
     parser.add_argument("--run-dir", required=True, help="Root run directory (5-folder standard)")
     parser.add_argument("--input", default=None, help="Optional DEG CSV (default: Step 1.3 significant DEGs, fallback Step 1.4)")
     parser.add_argument("--direction", choices=["up", "down", "both"], default="up", help="DEG direction (default: up)")
-    parser.add_argument("--organism", default=None, help="g:Profiler organism code (auto-detected from Step 0.0 if omitted; fallback: hsapiens)")
+    parser.add_argument("--organism", default=None, help="g:Profiler organism code (from Step 0.0/Step 1.3 taxon if omitted; REQUIRED if species cannot be validated -- never defaults to hsapiens)")
     parser.add_argument("--padj", type=float, default=0.05, help="Adjusted p-value cutoff (default: 0.05)")
     parser.add_argument("--correction", choices=["fdr", "g_SCS", "bonferroni"], default="fdr", help="Multiple-testing correction (default: fdr)")
     parser.add_argument(
@@ -457,7 +509,20 @@ def main():
     for d in (tables_dir, figures_dir, metrics_dir):
         d.mkdir(parents=True, exist_ok=True)
 
-    organism = resolve_organism(run_dir, args.organism)
+    try:
+        organism = resolve_organism(run_dir, args.organism)
+    except ValueError as exc:
+        write_failure_metrics(
+            run_dir,
+            step_key="step1_5",
+            step_name="1.5_functional_pathway_enrichment",
+            error_message=str(exc),
+            started_at_utc=started_at_utc,
+            elapsed_seconds=time.monotonic() - t0,
+            cli_args=vars(args),
+            extra={"species_validation": {"status": "FAILED", "reason": str(exc)}},
+        )
+        sys.exit(f"ERROR: {exc}")
     warnings_list: list[str] = []
     fallbacks_used: list[str] = []
     query_genes, input_degs_count, src_path = load_query_genes(run_dir, args.input, args.direction)
@@ -539,6 +604,9 @@ def main():
 
     if n_total == 0:
         warnings_list.append(f"No significantly enriched GO/KEGG/Reactome terms found at {args.correction} < {args.padj}.")
+    # B-16: zero enriched terms is defensible biology (no enrichment at the
+    # chosen FDR), not a gate failure -- WARN, exit 0, never PASS. Unlike
+    # zero DEGs/targets, no downstream step consumes enrichment terms.
     qc_status = "PASS" if n_total > 0 else "WARN"
 
     gobp_specific_df = go_plot_df.loc[go_plot_df["source"] == "GO:BP"]
@@ -567,6 +635,7 @@ def main():
             "source_file": str(src_path),
             "background_file": str(bg_path_used) if bg_path_used else None,
             "organism": organism,
+            "species_validation": {"status": "PASS", "gprofiler_organism": organism},
             "direction_filter": args.direction,
             "padj_cutoff": args.padj,
             "max_go_term_size": args.max_go_term_size,
@@ -648,7 +717,8 @@ def main():
     print(f"[Step 1.5] Tables  -> {tables_dir}")
     print(f"[Step 1.5] Figures -> {figures_dir}")
     print(f"[Step 1.5] Metrics -> {metrics_path}")
+    return exit_code_for_status(qc_status)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

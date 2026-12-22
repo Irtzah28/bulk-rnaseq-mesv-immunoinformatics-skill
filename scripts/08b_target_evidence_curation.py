@@ -44,6 +44,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from stage1_utils import build_execution_telemetry, utc_now_iso, write_json_atomic
 from stage2_schema import attach_stage2_telemetry
+from exit_codes import EXIT_CODE_EPILOG, exit_code_for_status
 
 
 UNIPROT_API_TMPL = "https://rest.uniprot.org/uniprotkb/{accession}.json"
@@ -90,7 +91,8 @@ OLFACTORY_RECEPTOR_RE = re.compile(r"^OR\d+[A-Z]\d+$", re.IGNORECASE)
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Step 2.1d: UniProtKB & Literature Evidence Curation + Target Selection Dossier."
+        description="Step 2.1d: UniProtKB & Literature Evidence Curation + Target Selection Dossier.",
+        epilog=EXIT_CODE_EPILOG,
     )
     parser.add_argument("--run-dir", required=True, help="Active run directory (e.g. results/GSE50760_run).")
     parser.add_argument(
@@ -112,13 +114,17 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "--top-n",
         type=int,
         default=15,
-        help="Number of top-ranked priority targets to export to FASTA (default: 15).",
+        help="Cap on the number of INCLUDE targets exported to the priority FASTA "
+             "(default: 15). CAUTION targets do not consume INCLUDE slots; they are "
+             "exported separately unless --include-caution is set, in which case "
+             "exported CAUTION targets also count toward the cap. INCLUDE-eligible "
+             "targets beyond the cap become EXCLUDE with a --top-n cap reason.",
     )
     parser.add_argument(
         "--keep-all",
         action="store_true",
         default=False,
-        help="Export all passing targets to FASTA without truncating to --top-n.",
+        help="Export all INCLUDE targets to the priority FASTA without the --top-n cap.",
     )
     parser.add_argument(
         "--include-caution",
@@ -576,6 +582,16 @@ def _build_rationale_and_decision(
         )
 
     caution_flags: List[str] = []
+    # Fail closed (B-04): missing Step 2.1b context or an unevaluated/
+    # unverified safety tier must never reach INCLUDE on literature alone.
+    if safety_tier in {"UNKNOWN", "NOT_EVALUATED", "UNVERIFIED", "UNVERIFIED_ABSENT", "UNSAFE", ""}:
+        caution_flags.append(
+            f"vital-tissue safety {safety_tier or 'UNKNOWN'} (Step 2.1b context missing or not evaluated)"
+        )
+    elif s2b_info.get("step2_1b_status") and s2b_info.get("step2_1b_status") != "PASS":
+        caution_flags.append(
+            f"Step 2.1b status {s2b_info.get('step2_1b_status')} ({safety_tier})"
+        )
     if safety_tier in {"HIGH_MUCOSAL_RISK_CAUTION", "CAUTION_MUCOSAL_OFFTARGET", "OTHER_SOMATIC_TISSUE_CAUTION", "SAFE_WITH_HIGH_IMMUNE_CAUTION", "CAUTION"}:
         caution_flags.append(f"{safety_tier} (Tier-1={vital_ntpm} nTPM{mucosal_note})")
     if glyc_flag:
@@ -753,27 +769,35 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
 
     n_total = len(curated_results)
-    n_keep = n_total if args.keep_all else min(n_total, max(1, args.top_n))
+    # B-11: --top-n caps INCLUDE export to the priority FASTA. It is not a
+    # pre-decision pool size: a CAUTION target ranked first must not consume
+    # a slot and silently shrink the exported panel, and INCLUDE-eligible
+    # targets beyond the cap are EXCLUDE with an explicit cap reason.
+    export_cap = n_total if args.keep_all else max(1, args.top_n)
 
     csv_rows: List[Dict[str, Any]] = []
     dossier_rows: List[Dict[str, Any]] = []
     recommended_targets: List[Dict[str, Any]] = []
     excluded_or_cautioned_targets: List[Dict[str, Any]] = []
+    pre_gate_excluded_targets: List[Dict[str, Any]] = []
     fasta_blocks: List[str] = []
     caution_fasta_blocks: List[str] = []
     exported_targets_count = 0
+    caution_exported_targets_count = 0
+    export_slots_used = 0
     dossier_items: List[Tuple[Dict[str, Any], List[Dict[str, str]]]] = []
 
     for rank_idx, (rec, papers) in enumerate(curated_results, start=1):
-        is_selected = rank_idx <= n_keep
         acc = rec["uniprot_id"]
         gene = rec["gene"]
         s1_info = stage1_ctx.get(acc.upper()) or stage1_ctx.get(gene.upper()) or {}
         s2b_info = step2b_ctx.get(acc.upper()) or step2b_ctx.get(gene.upper()) or {}
+        # Decision first (INCLUDE vs CAUTION from evidence/safety flags),
+        # independent of rank; the --top-n cap is applied to export below.
         decision, rationale = _build_rationale_and_decision(
             gene=gene,
             acc=acc,
-            in_selected_pool=is_selected,
+            in_selected_pool=True,
             screen_status="PASS",
             screen_reason="",
             evidence_tier=rec["evidence_tier"],
@@ -787,17 +811,33 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             tissue_specificity=rec["uniprot_tissue_specificity"],
             disease_text=rec["uniprot_disease"],
         )
+        export_eligible = decision == "INCLUDE" or (decision == "CAUTION" and args.include_caution)
+        is_exported = export_eligible and export_slots_used < export_cap
+        if is_exported:
+            export_slots_used += 1
+        elif decision == "INCLUDE":
+            # INCLUDE-eligible but beyond the --top-n export cap.
+            decision, rationale = _build_rationale_and_decision(
+                gene=gene, acc=acc, in_selected_pool=False, screen_status="PASS",
+                screen_reason="", evidence_tier=rec["evidence_tier"],
+                lit_hits=rec["literature_hit_count"], papers=papers,
+                ag_score=rec["antigenicity_score"], ecto_len=rec["ectodomain_len"],
+                glyc_flag=rec["glyc_shield_flag"], s1_info=s1_info, s2b_info=s2b_info,
+                tissue_specificity=rec["uniprot_tissue_specificity"],
+                disease_text=rec["uniprot_disease"],
+            )
+        elif decision == "CAUTION" and args.include_caution:
+            rationale += " Not exported to priority FASTA: --top-n export cap reached."
 
         out_row = {
             "rank": rank_idx,
             **{k: v for k, v in rec.items() if k != "_tier_rank"},
-            "priority_selected": is_selected,
+            "priority_selected": is_exported,
             "dossier_decision": decision,
             "dossier_rationale": rationale,
         }
         csv_rows.append(out_row)
-
-        dossier_entry = {
+        dossier_rows.append({
             "rank": rank_idx,
             "gene": gene,
             "uniprot_id": acc,
@@ -816,34 +856,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "literature_hit_count": rec["literature_hit_count"],
             "top_pmids": rec["top_pmids"],
             "selection_rationale": rationale,
-        }
-        dossier_rows.append(dossier_entry)
+        })
 
-        if is_selected:
-            dossier_items.append((out_row, papers))
-            recommended_targets.append(
-                {
-                    "rank": rank_idx,
-                    "gene": gene,
-                    "uniprot_id": acc,
-                    "decision": decision,
-                    "evidence_tier": rec["evidence_tier"],
-                    "literature_hit_count": rec["literature_hit_count"],
-                    "verified_pmids": [p["pmid"] for p in papers if p.get("pmid")],
-                    "selection_rationale": rationale,
-                }
-            )
-            if decision == "CAUTION":
-                excluded_or_cautioned_targets.append(
-                    {
-                        "gene": gene,
-                        "uniprot_id": acc,
-                        "decision": "CAUTION",
-                        "verified_pmids": [p["pmid"] for p in papers if p.get("pmid")],
-                        "reason": rationale,
-                    }
-                )
+        if decision == "INCLUDE":
+            recommended_targets.append({
+                "rank": rank_idx, "gene": gene, "uniprot_id": acc,
+                "decision": decision, "evidence_tier": rec["evidence_tier"],
+                "literature_hit_count": rec["literature_hit_count"],
+                "verified_pmids": [pp["pmid"] for pp in papers if pp.get("pmid")],
+                "selection_rationale": rationale,
+            })
+        else:
+            excluded_or_cautioned_targets.append({
+                "gene": gene, "uniprot_id": acc, "decision": decision,
+                "verified_pmids": [pp["pmid"] for pp in papers if pp.get("pmid")],
+                "reason": rationale,
+            })
 
+        if is_exported or decision == "CAUTION":
             seg_records: List[Tuple[str, str]] = []
             for seg_tok in rec["segment_ids"].split(";"):
                 st = seg_tok.strip()
@@ -853,32 +883,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 seg_records = list(fasta_by_acc[acc.upper()])
             if not seg_records and acc in fasta_by_tok:
                 seg_records = [fasta_by_tok[acc]]
-
             if seg_records:
-                target_blocks = (
-                    fasta_blocks
-                    if (decision == "INCLUDE" or args.include_caution)
-                    else caution_fasta_blocks
-                )
-                if decision == "INCLUDE" or args.include_caution:
+                target_blocks = fasta_blocks if is_exported else caution_fasta_blocks
+                if is_exported:
                     exported_targets_count += 1
+                    dossier_items.append((out_row, papers))
+                else:
+                    caution_exported_targets_count += 1
                 for orig_h, seq in seg_records:
                     wrapped = "\n".join(seq[i : i + 80] for i in range(0, len(seq), 80))
                     target_blocks.append(
                         f">{orig_h}|tier={rec['evidence_tier']}|lit_hits={rec['literature_hit_count']}|decision={decision}\n{wrapped}"
                     )
-            else:
+            elif is_exported:
                 warnings.append(f"Sequence for {acc} ({gene}) missing from {in_fasta.name}.")
-        else:
-            excluded_or_cautioned_targets.append(
-                {
-                    "gene": gene,
-                    "uniprot_id": acc,
-                    "decision": "EXCLUDE",
-                    "verified_pmids": [p["pmid"] for p in papers if p.get("pmid")],
-                    "reason": rationale,
-                }
-            )
 
     # Also append excluded candidates from Step 2.1c CSV (and Step 2.1b failures not reaching 2.1c)
     seen_dossier_accs = {r["uniprot_id"].upper() for r in dossier_rows}
@@ -942,7 +960,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "selection_rationale": rationale_ex,
             }
         )
-        excluded_or_cautioned_targets.append(
+        pre_gate_excluded_targets.append(
             {
                 "gene": gene,
                 "uniprot_id": acc,
@@ -970,12 +988,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "Tier_3_Limited_Evidence": sum(1 for r in csv_rows if r["evidence_tier"] == "Tier_3_Limited_Evidence"),
     }
 
-    if n_keep == 0:
+    if exported_targets_count == 0:
         warnings.append("Zero curated priority targets exported to FASTA.")
     if tier_counts["Tier_1_High_Confidence"] == 0:
         warnings.append("No Tier_1_High_Confidence targets met >= 5 disease-context papers + verified surface location.")
 
-    run_status = "PASS" if fasta_blocks else "WARN"
+    # B-16: zero curated targets exported = progression FAIL (exit 1).
+    run_status = "PASS" if fasta_blocks else "FAIL"
     top_preview = [
         {
             "rank": r["rank"],
@@ -987,7 +1006,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "antigenicity_score": r["antigenicity_score"],
             "top_pmids": r["top_pmids"],
         }
-        for r in csv_rows[:n_keep]
+        for r in csv_rows if r["dossier_decision"] == "INCLUDE"
     ]
 
     metrics_payload: Dict[str, Any] = {
@@ -999,6 +1018,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "parameters": {
             "disease_context": args.disease_context,
             "top_n": args.top_n,
+            "top_n_semantics": "caps INCLUDE targets exported to priority FASTA; CAUTION does not consume INCLUDE slots unless --include-caution",
             "keep_all": bool(args.keep_all),
             "include_caution": bool(args.include_caution),
             "max_papers_per_target": args.max_papers,
@@ -1007,11 +1027,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "pubmed_fallback_api": NCBI_ESEARCH_URL,
         },
         "counts": {
+            # Decision-column counts over curated (2.1c PASS) targets:
+            # include + caution + exclude == input_screened_antigens.
             "input_screened_antigens": n_total,
-            "curated_priority_exported": exported_targets_count,
-            "caution_targets_exported_separate": len(caution_fasta_blocks),
-            "exported_fasta_segments": len(fasta_blocks),
+            "include_count": sum(1 for r in csv_rows if r["dossier_decision"] == "INCLUDE"),
+            "caution_count": sum(1 for r in csv_rows if r["dossier_decision"] == "CAUTION"),
+            "exclude_count": sum(1 for r in csv_rows if r["dossier_decision"] == "EXCLUDE"),
             "excluded_or_cautioned_count": len(excluded_or_cautioned_targets),
+            "pre_gate_excluded_count": len(pre_gate_excluded_targets),
+            "dossier_total_rows": len(dossier_rows),
+            # Exported counts match the FASTA files actually written:
+            # curated_priority_exported is a segment count (a target may
+            # contribute multiple ectodomain segments).
+            "curated_priority_exported": len(fasta_blocks),
+            "curated_priority_exported_targets": exported_targets_count,
+            "exported_fasta_segments": len(fasta_blocks),
+            "caution_targets_exported_separate": len(caution_fasta_blocks),
+            "caution_targets_exported_separate_targets": caution_exported_targets_count,
             "targets_with_literature_hits": sum(1 for r in csv_rows if r["literature_hit_count"] > 0),
             "targets_verified_surface": sum(1 for r in csv_rows if r["verified_surface_location"]),
             "targets_with_therapeutic_xrefs": sum(1 for r in csv_rows if r["therapeutic_xref_count"] > 0),
@@ -1020,6 +1052,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "top_priority_targets": top_preview,
         "recommended_targets": recommended_targets,
         "excluded_or_cautioned_targets": excluded_or_cautioned_targets,
+        "pre_gate_excluded_targets": pre_gate_excluded_targets,
         "warnings": sorted(set(warnings)),
         "outputs": {
             "tables": [str(out_csv), str(out_dossier_csv)],
@@ -1038,7 +1071,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         fallbacks_used=fallbacks_used,
         step_id="step2_1d",
         run_dir=run_dir,
-        summary=f"{exported_targets_count} INCLUDE exported ({len(caution_fasta_blocks)} CAUTION sep.)",
+        summary=f"{exported_targets_count} target(s) exported to priority FASTA ({len(fasta_blocks)} segments; {len(caution_fasta_blocks)} CAUTION segments sep.)",
         cli_args=vars(args),
         input_files=[in_csv, in_fasta],
     )
@@ -1115,7 +1148,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         f"T3={tier_counts['Tier_3_Limited_Evidence']}) -> exported {len(fasta_blocks)} sequence(s) to {out_fasta}",
         flush=True,
     )
-    return 0
+    return exit_code_for_status(run_status)
 
 
 if __name__ == "__main__":

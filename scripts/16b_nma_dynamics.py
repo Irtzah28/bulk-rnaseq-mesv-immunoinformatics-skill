@@ -14,12 +14,19 @@ eigenmodes (skipping the 6 rigid-body zero modes):
   4. Individual & cumulative mode variance (%)
   5. Dynamic Cross-Correlation Matrix (DCCM) & inter-chain receptor-ligand coupling
   6. Elastic Network Model (ENM) CA-CA contact map
+
+External options: iMODS outputs ingest via --imods-dir; the OpenMM Colab
+notebook needs the researcher's Google account/GPU. The fold-confidence gate
+blocks NMA on low-pLDDT/disordered folds fail-closed (see
+stage2_schema.EXTERNAL_SERVER_GUIDANCE["step2_6b"] / SKILL.md); a blocked
+NMA is a result to report, not to bypass silently.
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import importlib.util
 import json
 import math
 import sys
@@ -54,7 +61,8 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
-from stage2_schema import STAGE2_FILES, attach_stage2_telemetry, write_stage2_failure_metrics
+from stage2_schema import STAGE2_FILES, attach_stage2_telemetry, external_guidance_lines, write_stage2_failure_metrics
+from exit_codes import EXIT_CODE_EPILOG, exit_code_for_status
 
 
 AA_THREE_TO_ONE: Dict[str, str] = {
@@ -69,7 +77,9 @@ AA_THREE_TO_ONE: Dict[str, str] = {
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     """Parse CLI arguments for Step 2.6b NMA & dynamics stability."""
     parser = argparse.ArgumentParser(
-        description="Step 2.6b: Pure-Python ANM Normal Mode Analysis & OpenMM Colab MD Prep"
+        description="Step 2.6b: Pure-Python ANM Normal Mode Analysis & OpenMM Colab MD Prep. "
+        + " ".join(external_guidance_lines("step2_6b")),
+        epilog=EXIT_CODE_EPILOG,
     )
     parser.add_argument(
         "--run-dir",
@@ -158,16 +168,20 @@ def load_step26_context(run_dir: Path) -> Dict[str, Any]:
     """Read upstream Step 2.6 context metadata & clash/truncation warnings if present."""
     metrics_path = run_dir / "metrics" / "step2_6_metrics.json"
     ctx: Dict[str, Any] = {
-        "construct_id": "MESV_Construct",
+        "construct_id": "",
         "adjuvant_name": "Adjuvant",
         "receptor": "TLR4/MD-2 (4G8A)",
-        "receptor_chains": {"A", "C"},
-        "vaccine_chains": {"B"},
+        # No guessed chain defaults (B-05): chain roles must come from a
+        # verified Step 2.6 run, never from convention.
+        "receptor_chains": set(),
+        "vaccine_chains": set(),
         "step26_heavy_clashes": 0,
         "step26_ca_clashes": 0,
         "step26_missing_vac_aa": 0,
         "step26_missing_vac_pct": 0.0,
         "step26_status": "",
+        "step26_metrics_present": metrics_path.exists(),
+        "step26_metrics_readable": False,
     }
     if not metrics_path.exists():
         return ctx
@@ -188,9 +202,160 @@ def load_step26_context(run_dir: Path) -> Dict[str, Any]:
         ctx["step26_ca_clashes"] = int(stats.get("interchain_ca_clashes", 0) or 0)
         ctx["step26_missing_vac_aa"] = int(stats.get("missing_vaccine_aa", 0) or 0)
         ctx["step26_missing_vac_pct"] = float(stats.get("missing_vaccine_pct", 0.0) or 0.0)
+        ctx["step26_metrics_readable"] = True
     except Exception:
-        pass
+        ctx["step26_status"] = "UNREADABLE"
     return ctx
+
+
+def _docking_identity_helpers():
+    """Load exact-identity helpers from Step 2.6 (single source of truth)."""
+    spec = importlib.util.spec_from_file_location(
+        "step2_6_molecular_docking", _SCRIPT_DIR / "16_molecular_docking.py"
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def verify_nma_input_identity(
+    run_dir: Path,
+    complex_path: Path,
+    ctx: Dict[str, Any],
+    nma_mode: str,
+) -> Dict[str, Any]:
+    """Fail-closed identity guard before NMA (B-05).
+
+    Complex mode requires a non-FAIL Step 2.6 result whose declared
+    receptor/vaccine chain sets exactly cover the file, and the vaccine
+    chain sequence must exactly equal the expected construct sequence --
+    so doctored Step 2.6 metrics cannot launder a receptor-only complex.
+    Monomer mode requires a single chain exactly matching the construct.
+    """
+    dock = _docking_identity_helpers()
+    if not complex_path.exists():
+        raise ValueError(f"FAIL_IDENTITY_MISMATCH: NMA input structure not found: {complex_path}")
+    chain_seqs = dock.pdb_chain_sequences(complex_path)
+    if not chain_seqs:
+        raise ValueError(f"FAIL_IDENTITY_MISMATCH: no protein chains in {complex_path}")
+
+    cid = str(ctx.get("construct_id") or "").strip() or None
+    if cid in {"MESV_Construct", "UNKNOWN_CONSTRUCT"}:
+        cid = None
+    if cid is None:
+        m25_path = run_dir / "metrics" / "step2_5_metrics.json"
+        if m25_path.exists():
+            try:
+                cid = str(json.loads(m25_path.read_text(encoding="utf-8")).get("construct_id") or "").strip() or None
+            except Exception:
+                cid = None
+    expected_seq, _sources = dock.resolve_expected_vaccine_sequence(
+        cid, run_dir / "tables", run_dir / "sequences", run_dir / "structures"
+    )
+    if expected_seq is None:
+        # Identify only by exact chain match against Step 2.3 constructs.
+        exact = [
+            (rec_cid, adj, seq)
+            for rec_cid, adj, seq in dock.read_fasta_records(
+                run_dir / "sequences" / "step2_3_mesv_constructs.fasta"
+            )
+            if seq in set(chain_seqs.values())
+        ]
+        if len(exact) != 1:
+            raise ValueError(
+                "FAIL_IDENTITY_MISMATCH: expected vaccine construct sequence is "
+                "unavailable and no unique Step 2.3 construct exactly matches a "
+                "chain in the NMA input; refusing to guess."
+            )
+        cid, _adj, expected_seq = exact[0]
+        ctx["construct_id"] = cid
+    elif cid:
+        ctx["construct_id"] = cid
+
+    if nma_mode == "monomer":
+        if len(chain_seqs) != 1:
+            raise ValueError(
+                "FAIL_IDENTITY_MISMATCH: monomer NMA requires exactly one protein "
+                f"chain; found {sorted(chain_seqs)}."
+            )
+        vac_chain = next(iter(chain_seqs))
+        if chain_seqs[vac_chain] != expected_seq:
+            raise ValueError(
+                f"FAIL_IDENTITY_MISMATCH: monomer chain {vac_chain} "
+                f"({len(chain_seqs[vac_chain])} aa) does not exactly match the "
+                f"expected construct sequence ({len(expected_seq)} aa)."
+            )
+        ctx["receptor_chains"] = set()
+        ctx["vaccine_chains"] = {vac_chain}
+        return {
+            "identity_verified": True,
+            "vaccine_chain": vac_chain,
+            "receptor_chains": [],
+            "chain_lengths": {c: len(v) for c, v in chain_seqs.items()},
+        }
+
+    # Complex mode.
+    if not ctx.get("step26_metrics_present"):
+        raise ValueError(
+            "FAIL_IDENTITY_MISMATCH: Step 2.6 metrics not found; complex NMA "
+            "requires a verified docking result (chain roles are never guessed)."
+        )
+    status = str(ctx.get("step26_status") or "")
+    if not ctx.get("step26_metrics_readable") or not status or status.startswith("FAIL"):
+        raise ValueError(
+            f"FAIL_IDENTITY_MISMATCH: Step 2.6 status is '{status or 'MISSING'}'; "
+            "NMA on a failed/unverified docking result is blocked."
+        )
+    rec_chains = set(ctx.get("receptor_chains") or set())
+    vac_chains = set(ctx.get("vaccine_chains") or set())
+    if not rec_chains or len(vac_chains) != 1:
+        raise ValueError(
+            "FAIL_IDENTITY_MISMATCH: Step 2.6 metrics must declare >=1 receptor "
+            f"chain and exactly 1 vaccine chain; got receptor={sorted(rec_chains)}, "
+            f"vaccine={sorted(vac_chains)}."
+        )
+    if rec_chains & vac_chains:
+        raise ValueError(
+            f"FAIL_IDENTITY_MISMATCH: receptor/vaccine chain sets overlap: {sorted(rec_chains & vac_chains)}."
+        )
+    if rec_chains | vac_chains != set(chain_seqs):
+        raise ValueError(
+            "FAIL_IDENTITY_MISMATCH: declared Step 2.6 chains "
+            f"{sorted(rec_chains | vac_chains)} do not exactly cover complex chains "
+            f"{sorted(chain_seqs)} (missing vaccine chain or extra chain present)."
+        )
+    vac_chain = next(iter(vac_chains))
+    if chain_seqs[vac_chain] != expected_seq:
+        raise ValueError(
+            f"FAIL_IDENTITY_MISMATCH: chain {vac_chain} labelled vaccine "
+            f"({len(chain_seqs[vac_chain])} aa) does not exactly match the expected "
+            f"construct sequence ({len(expected_seq)} aa); refusing NMA on a "
+            "misidentified complex."
+        )
+    # Receptor sequences vs prepared receptor, when the reference exists.
+    receptor_verified = False
+    structures_dir = run_dir / "structures"
+    prepared = sorted(structures_dir.glob("step2_6_receptor_*.pdb")) if structures_dir.exists() else []
+    if prepared:
+        from collections import Counter
+
+        want = Counter(dock.pdb_chain_sequences(prepared[0]).values())
+        got = Counter(chain_seqs[c] for c in rec_chains)
+        if got != want:
+            raise ValueError(
+                "FAIL_IDENTITY_MISMATCH: receptor chain sequences do not match the "
+                f"prepared receptor {prepared[0].name}."
+            )
+        receptor_verified = True
+    return {
+        "identity_verified": True,
+        "vaccine_identity_verified": True,
+        "receptor_identity_verified": receptor_verified,
+        "vaccine_chain": vac_chain,
+        "receptor_chains": sorted(rec_chains),
+        "chain_lengths": {c: len(v) for c, v in chain_seqs.items()},
+        "step26_status": status,
+    }
 
 
 def extract_ca_residues(
@@ -219,7 +384,13 @@ def extract_ca_residues(
         elif cid in receptor_chains:
             role = "Receptor"
         else:
-            role = "Vaccine" if len(chain_spans) > 0 and cid not in receptor_chains else "Receptor"
+            # Fail closed (B-05): an unlabelled chain must never be guessed
+            # into a role; that hid a missing vaccine chain.
+            raise ValueError(
+                f"FAIL_IDENTITY_MISMATCH: chain '{cid}' in {complex_path} is neither a "
+                f"declared receptor chain {sorted(receptor_chains)} nor vaccine chain "
+                f"{sorted(vaccine_chains)}."
+            )
 
         start_idx = len(residues)
         for res in chain:
@@ -356,9 +527,10 @@ def compute_nma_metrics(
 
     pos_mask = all_evals > 1e-6
     pos_indices = np.where(pos_mask)[0]
-    if len(pos_indices) < n_modes:
-        # Fallback: drop first 6 rigid-body modes
-        pos_indices = np.arange(min(6, len(all_evals)), len(all_evals))
+    # Never reintroduce zero/near-zero modes (extra crash fix): disconnected
+    # components each contribute rigid-body zero modes, and 1/eval then
+    # produces inf/NaN metrics and crashes figure generation. Use fewer
+    # modes instead.
     selected_idx = pos_indices[:n_modes]
     if len(selected_idx) == 0:
         raise RuntimeError("No positive non-trivial eigenmodes recovered from ANM Hessian.")
@@ -1137,10 +1309,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         refined = run_dir / "structures" / "step2_5b_refined_vaccine.pdb"
         final_vac = run_dir / "structures" / "step2_5_final_vaccine.pdb"
         complex_path = refined if refined.exists() else final_vac
-        ctx["receptor_chains"] = set()
-        ctx["vaccine_chains"] = {"A"}
     else:
         complex_path = run_dir / "structures" / "step2_6_docked_complex.pdb"
+
+    try:
+        identity_details = verify_nma_input_identity(run_dir, complex_path, ctx, nma_mode)
+    except ValueError as exc:
+        print(f"[Step 2.6b] {exc}", file=sys.stderr, flush=True)
+        write_stage2_failure_metrics(
+            run_dir,
+            "step2_6b",
+            str(exc),
+            start_time=start_time,
+            extra={
+                "status": "FAIL_IDENTITY_MISMATCH",
+                "qc_status": "FAIL",
+                "nma_mode": nma_mode,
+                "identity_verified": False,
+                "input_complex_pdb": str(complex_path),
+            },
+        )
+        return 2
+    if not ctx.get("construct_id"):
+        ctx["construct_id"] = "MESV_Construct"
 
     residues, chain_spans = extract_ca_residues(complex_path, ctx["receptor_chains"], ctx["vaccine_chains"])
     bfactor_source = enrich_receptor_pdb_bfactors(run_dir, residues)
@@ -1148,7 +1339,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     coords = np.vstack([r["coord"] for r in residues])
 
     hessian, pairs, n_components = build_anm_hessian(coords, float(args.cutoff))
-    nma = compute_nma_metrics(residues, pairs, hessian, int(args.n_modes), n_components, run_dir)
+    try:
+        nma = compute_nma_metrics(residues, pairs, hessian, int(args.n_modes), n_components, run_dir)
+    except RuntimeError as exc:
+        # Extra crash fix: a disconnected/degenerate complex (e.g. synthetic
+        # linear ligand) has no positive ANM modes; report FAIL cleanly
+        # instead of NaN metrics or a traceback.
+        print(f"[Step 2.6b] FAIL_NMA_NO_POSITIVE_MODES: {exc}", file=sys.stderr, flush=True)
+        write_stage2_failure_metrics(
+            run_dir,
+            "step2_6b",
+            str(exc),
+            start_time=start_time,
+            extra={
+                "status": "FAIL_NMA_NO_POSITIVE_MODES",
+                "qc_status": "FAIL",
+                "nma_mode": nma_mode,
+                "identity_verified": True,
+                "identity_verification": identity_details,
+                "n_components": int(n_components),
+                "input_complex_pdb": str(complex_path),
+            },
+        )
+        return 2
     imods_ingested = ingest_imods_directory(args.imods_dir)
 
     summary = nma["summary"]
@@ -1333,8 +1546,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     metrics_payload: Dict[str, Any] = {
         "step": "2.6b_nma_dynamics",
         "step_name": f"{ctx['receptor']}-Vaccine Normal Mode Analysis & Dynamics Stability ({nma_mode} mode)",
-        "status": "PASS",
+        "status": qc_status,
         "qc_status": qc_status,
+        "identity_verification": identity_details,
         "nma_mode": nma_mode,
         "construct_id": ctx["construct_id"],
         "adjuvant_name": ctx["adjuvant_name"],
@@ -1419,7 +1633,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 ## 3. QC Assessment & Transparency Notes
 
-- **Status:** `PASS` (`qc_status`: `{qc_status}` | Analysis mode: `{mode_str}`).
+- **Status:** `{qc_status}` (`qc_status`: `{qc_status}` | Analysis mode: `{mode_str}`).
 - **PDB B-Factor Column Note:** On receptor chains (`4G8A`), the PDB B-factor column stores crystallographic thermal factors (used for scale calibration and `receptor_bfactor_pearson_r`); on the AlphaFold 3 vaccine chain, the B-factor column stores per-residue `pLDDT` confidence rather than experimental thermal B-factors.
 {nb_note}
 {warn_md}
@@ -1441,7 +1655,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         f"Mean NMA RMSF={summary['mean_nma_rmsf_angstrom']} Å.",
         flush=True,
     )
-    return 0
+    return exit_code_for_status(qc_status)
 
 
 if __name__ == "__main__":

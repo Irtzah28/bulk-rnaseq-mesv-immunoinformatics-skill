@@ -9,6 +9,14 @@ and prints a ready-to-display verified Markdown block for researcher approval ga
 Supported gates:
   step2_1c, step2_1d, step2_2a, step2_2b, step2_2c,
   step2_3, step2_4, step2_5, step2_7, step2_8, step2_9
+
+Exit codes (B-11; standardized with B-16):
+  0  gate rendered from decided step outputs
+  3  gate is awaiting external input / researcher action (e.g.
+     AWAITING_EXTERNAL_SCREENING with no result table yet); the gate state
+     and the required researcher action are rendered instead of crashing
+  2  real error (missing/corrupt outputs with no awaiting state, or an
+     arithmetic inconsistency in decided outputs)
 """
 
 from __future__ import annotations
@@ -75,6 +83,114 @@ def _cell(val: Any) -> str:
     return s.replace("|", "/").replace("\n", " ") if s else "-"
 
 
+from exit_codes import EXIT_AWAITING_EXTERNAL_GATE, EXIT_ERROR, EXIT_OK  # noqa: E402,F401
+
+_GATE_TITLES = {
+    "step2_1c": "Gate 2.1c: Parent Ectodomain Antigenicity, Allergenicity & Toxicity Screening",
+    "step2_1d": "Gate 2.1d: Target Selection Dossier Gate (Researcher Sign-Off Required)",
+    "step2_2a": "Gate 2.2a: Epitope Prediction Summary",
+    "step2_2b": "Gate 2.2b: 4-Gate Epitope Safety & Antigenicity Screening",
+    "step2_2c": "Gate 2.2c: Final Shortlisted Epitope Panel",
+    "step2_3": "Gate 2.3: Construct Assembly Summary",
+    "step2_4": "Gate 2.4: Construct Comparison Table",
+    "step2_5": "Gate 2.5: 3D Structure Validation & License Gate",
+    "step2_7": "Gate 2.7: Codon Optimization",
+    "step2_8": "Gate 2.8: In-Silico Cloning & Plasmid Verification",
+    "step2_9": "Gate 2.9: C-ImmSim Immune Simulation",
+}
+
+_GATE_ACTIONS = {
+    "step2_1c": (
+        "Submit `tables/step2_1c_for_external_servers.fasta` to the external "
+        "antigenicity/allergenicity/toxicity servers, fill in "
+        "`tables/step2_1c_external_template.csv`, then re-run "
+        "`08_antigen_screening.py --run-dir <run_dir> --ingest-screening <filled_csv>`. "
+        "For a preliminary (non-publication) local pre-screen only, re-run with "
+        "`--local-prescreen-only`."
+    ),
+    "step2_1d": "Run `08b_target_evidence_curation.py --run-dir <run_dir>` after Step 2.1c is decided, then re-render this gate for sign-off.",
+    "step2_2a": "Run `09_epitope_prediction.py` (IEDB) on the approved Step 2.1d targets, then re-render this gate.",
+    "step2_2b": (
+        "Submit the exported epitope FASTA to the external allergenicity/toxicity/antigenicity "
+        "servers, fill in the external template CSV, then re-run `10_epitope_screening.py` with "
+        "`--ingest-screening <filled_csv>` (or `--local-prescreen-only` for a preliminary pre-screen)."
+    ),
+    "step2_2c": "Run `11_epitope_shortlisting.py --run-dir <run_dir>` after Step 2.2b is decided, then re-render this gate.",
+    "step2_3": "Run `13_construct_assembly.py --run-dir <run_dir>` after Step 2.2c sign-off, then re-render this gate.",
+    "step2_4": (
+        "Submit the construct FASTA to the external evaluation servers, fill in the external "
+        "template CSV, then re-run `14_construct_evaluation.py` to ingest the scores."
+    ),
+    "step2_5": "Fold the construct with an external structure predictor and ingest the PDB via `15_structure_validation.py`, then re-render this gate.",
+    "step2_7": "Run `17_codon_optimization.py --run-dir <run_dir>`, then re-render this gate.",
+    "step2_8": "Run `18_insilico_cloning.py --run-dir <run_dir>`, then re-render this gate.",
+    "step2_9": "Submit the prepared bundle to C-ImmSim and ingest the results via `19_immune_simulation.py --ingest-results <results>`, then re-render this gate.",
+}
+
+
+def _gate_metrics(run_dir: Path, gate: str) -> Dict[str, Any]:
+    key = f"{gate}_metrics_json"
+    if key in STAGE2_FILES:
+        return _load_json_optional(run_dir / STAGE2_FILES[key])
+    return _load_json_optional(run_dir / "metrics" / f"{gate}_metrics.json")
+
+
+def _run_state_step(run_dir: Path, gate: str) -> Dict[str, Any]:
+    state = _load_json_optional(run_dir / "run_state.json")
+    return (state.get("steps") or {}).get(gate) or {}
+
+
+def _awaiting_status(run_dir: Path, gate: str) -> str | None:
+    """External-awaiting status from step metrics, if the step declared one."""
+    m = _gate_metrics(run_dir, gate)
+    for field in ("qc_status", "status"):
+        val = str(m.get(field) or "").strip().upper()
+        if val.startswith("AWAITING"):
+            return val
+    return None
+
+
+def render_awaiting_gate(run_dir: Path, gate: str, status: str,
+                         missing: str | None = None) -> str:
+    """Render an awaiting gate: state + what the researcher must do (B-11)."""
+    m = _gate_metrics(run_dir, gate)
+    step_state = _run_state_step(run_dir, gate)
+    lines = [
+        f"### {_GATE_TITLES.get(gate, gate)} — AWAITING",
+        "",
+        f"- **Gate state:** `{status}` (exit code {EXIT_AWAITING_EXTERNAL_GATE}: awaiting external gate)",
+        "- **Decision:** not yet decidable — no decided result table exists for this gate yet.",
+    ]
+    counts = m.get("counts") or {}
+    if counts:
+        lines.append("- **Counts so far:** " + ", ".join(
+            f"`{k}={v}`" for k, v in counts.items()))
+    if step_state.get("note"):
+        lines.append(f"- **Run-state note:** {step_state['note']}")
+    if missing:
+        lines.append(f"- **Missing decided output:** `{missing}`")
+    outputs = m.get("outputs") or {}
+    present = []
+    for key, val in outputs.items():
+        if isinstance(val, str) and val:
+            present.append(f"`{key}`: `{val}`")
+    # Also surface the standard export artefacts if they exist on disk.
+    for key in (f"{gate}_external_template_csv",):
+        if key in STAGE2_FILES and (run_dir / STAGE2_FILES[key]).exists():
+            present.append(f"`{STAGE2_FILES[key]}` (present)")
+    if present:
+        lines.append("- **Exported artefacts awaiting external results:**")
+        lines.extend(f"  - {item}" for item in present)
+    for warn in m.get("warnings") or []:
+        lines.append(f"- **Step warning:** {warn}")
+    lines.extend([
+        "",
+        "**Researcher action required:** " + _GATE_ACTIONS.get(
+            gate, "Complete the external step, ingest its results, then re-render this gate."),
+    ])
+    return "\n".join(lines)
+
+
 def render_step2_1c(run_dir: Path) -> str:
     m = _load_json(run_dir / STAGE2_FILES["step2_1c_metrics_json"])
     rows = _load_csv(run_dir / STAGE2_FILES["step2_1c_csv"])
@@ -103,91 +219,145 @@ def render_step2_1c(run_dir: Path) -> str:
     return "\n".join(lines)
 
 
+def _first(row: Dict[str, str], *keys: str) -> str:
+    for k in keys:
+        val = str(row.get(k) or "").strip()
+        if val:
+            return val
+    return "-"
+
+
+def _decision(row: Dict[str, str]) -> str:
+    return str(row.get("dossier_decision") or row.get("curation_decision")
+               or row.get("decision") or row.get("status") or "").strip().upper()
+
+
+def _count_fasta_segments(path: Path) -> int | None:
+    if not path.exists():
+        return None
+    return sum(1 for line in path.read_text(encoding="utf-8", errors="replace").splitlines()
+               if line.startswith(">"))
+
+
 def render_step2_1d(run_dir: Path) -> str:
+    """2.1d gate with counts derived from the decision column (B-11).
+
+    Single source of truth: the dossier CSV decision column over curated
+    (Step 2.1c PASS) targets, so recommended + cautioned + excluded sums to
+    the curated input count. Rows appended for Step 2.1c FAIL parents are
+    pre-gate exclusions and are reported separately, never folded into the
+    curated counts (the old renderer double-counted them). Exported segment
+    count is derived from the priority FASTA itself; a disagreeing metrics
+    value is flagged, not silently trusted.
+    """
     m = _load_json(run_dir / STAGE2_FILES["step2_1d_metrics_json"])
     dossier = _load_csv_optional(run_dir / STAGE2_FILES["step2_1d_dossier_csv"])
     if not dossier:
         dossier = _load_csv_optional(run_dir / "tables" / "step2_1d_target_dossier.csv")
     if not dossier:
-        dossier = _load_csv(run_dir / "tables" / "step2_1d_curated_targets.csv")
+        dossier = _load_csv(run_dir / STAGE2_FILES["step2_1d_curation_csv"])
+    # Merge curation CSV fields (rationale/log2FC/priority) by accession.
+    curation = _load_csv_optional(run_dir / STAGE2_FILES["step2_1d_curation_csv"])
+    cur_by_acc = {str(r.get("uniprot_id") or "").strip().upper(): r for r in curation}
+    for r in dossier:
+        extra = cur_by_acc.get(str(r.get("uniprot_id") or "").strip().upper()) or {}
+        for k, v in extra.items():
+            if not str(r.get(k) or "").strip() and str(v or "").strip():
+                r[k] = v
+
+    def _is_pre_gate(r: Dict[str, str]) -> bool:
+        return (str(r.get("evidence_tier") or "").strip() == "Excluded_Step2_1c"
+                or str(r.get("step2_1c_status") or "").strip().upper() == "FAIL")
+
+    curated = [r for r in dossier if not _is_pre_gate(r)]
+    pre_gate = [r for r in dossier if _is_pre_gate(r)]
+    rec_rows = [r for r in curated if _decision(r) in {"INCLUDE", "EXPORT_PRIORITY", "RECOMMENDED", "PASS"}]
+    caution_rows = [r for r in curated if _decision(r) in {"CAUTION", "WARN", "HOLD_CAUTION"}]
+    excl_rows = [r for r in curated if r not in rec_rows and r not in caution_rows]
+    _assert_equal("step2_1d recommended+cautioned+excluded vs curated input",
+                  len(rec_rows) + len(caution_rows) + len(excl_rows), len(curated))
 
     c = m.get("counts") or {}
-    rec_rows = [
-        r for r in dossier
-        if str(r.get("dossier_decision") or r.get("curation_decision") or r.get("status") or "").upper()
-        in {"EXPORT_PRIORITY", "PASS", "RECOMMENDED", "INCLUDE"}
-    ]
-    caution_rows = [
-        r for r in dossier
-        if r not in rec_rows
-        and str(r.get("dossier_decision") or r.get("curation_decision") or r.get("status") or "").upper()
-        in {"CAUTION", "WARN", "HOLD_CAUTION"}
-    ]
-    excl_rows = [r for r in dossier if r not in rec_rows]
-
-    inc_key = STAGE2_KEYS["include_caution"]
-    exp_key = STAGE2_KEYS["curated_priority_exported"]
-    include_caution = m.get(inc_key)
-    if include_caution is None:
-        include_caution = (m.get("parameters") or {}).get(inc_key)
-
-    if exp_key in c:
-        exported_val = int(c[exp_key])
-        if include_caution is True:
-            expected_exported = len(rec_rows) + len(caution_rows)
-            _assert_equal("step2_1d curated_priority_exported vs INCLUDE+CAUTION", expected_exported, exported_val)
-        elif include_caution is False:
-            _assert_equal("step2_1d curated_priority_exported vs dossier recommended", len(rec_rows), exported_val)
-        else:
-            valid_counts = {len(rec_rows), len(rec_rows) + len(caution_rows)}
-            if exported_val not in valid_counts:
-                raise AssertionError(
-                    f"ARITHMETIC MISMATCH [step2_1d curated_priority_exported vs dossier recommended]: "
-                    f"{len(rec_rows)} != {exported_val} (INCLUDE={len(rec_rows)}, INCLUDE+CAUTION={len(rec_rows) + len(caution_rows)})"
-                )
-    _assert_equal("step2_1d recommended + excluded vs dossier total", len(rec_rows) + len(excl_rows), len(dossier))
+    notes: List[str] = []
+    input_declared = c.get("input_screened_antigens")
+    if input_declared is not None and int(input_declared) != len(curated):
+        notes.append(
+            f"metrics input_screened_antigens={input_declared} disagrees with dossier "
+            f"curated rows={len(curated)}; dossier decision column is authoritative.")
+    fasta_segments = _count_fasta_segments(run_dir / STAGE2_FILES["step2_1d_priority_fasta"])
+    exported_declared = c.get(STAGE2_KEYS["curated_priority_exported"])
+    if fasta_segments is not None and exported_declared is not None \
+            and int(exported_declared) != fasta_segments:
+        notes.append(
+            f"metrics curated_priority_exported={exported_declared} disagrees with priority "
+            f"FASTA segment count={fasta_segments} (legacy metrics counted target proteins, "
+            f"not segments); FASTA is authoritative.")
+    top_n = (m.get("parameters") or {}).get("top_n")
 
     lines = [
         "### Gate 2.1d: Target Selection Dossier Gate (Researcher Sign-Off Required)",
         "",
-        f"- **Status:** `{m.get('qc_status', 'INFO')}` | **Recommended:** `{len(rec_rows)}` | **Excluded / Cautioned:** `{len(excl_rows)}`",
+        f"- **Status:** `{m.get('qc_status', 'INFO')}` | **Curated input:** `{len(curated)}` | "
+        f"**Recommended:** `{len(rec_rows)}` | **Cautioned:** `{len(caution_rows)}` | "
+        f"**Excluded:** `{len(excl_rows)}`",
+        f"- **Pre-gate excluded (failed Step 2.1c, not in curated input):** `{len(pre_gate)}`",
+    ]
+    if fasta_segments is not None:
+        lines.append(
+            f"- **Exported to priority FASTA:** `{fasta_segments}` segment(s) from "
+            f"`{len(rec_rows)}` recommended target(s)"
+            + (f" (--top-n {top_n} caps INCLUDE export)" if top_n is not None else ""))
+    for note in notes:
+        lines.append(f"- **Count discrepancy:** {note}")
+    lines.extend([
         "",
         "#### (A) Recommended Proteins for Stage 2",
         "",
         "| Gene | Tier / Role | log2FC | priority_score | Ectodomain aa | Tier-1 / Tier-2 max nTPM | Screening Status | Live Verified PMIDs | Selection Rationale |",
         "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- | :--- |",
-    ]
+    ])
     for r in rec_rows:
-        gene = r.get("gene") or r.get("parent_gene") or r.get("uniprot_accession")
-        tier = r.get("evidence_tier") or r.get("tier") or "-"
-        lfc = r.get("log2fc") or r.get("log2FC") or "-"
-        prio = r.get("priority_score") or r.get("combined_score") or "-"
-        elen = r.get("max_ectodomain_len") or r.get("ectodomain_len") or "-"
-        t1 = r.get("max_vital_ntpm") or "-"
-        t2 = r.get("tier2_max_ntpm") or "-"
-        scr = r.get("dossier_decision") or r.get("screening_status") or r.get("curation_decision") or "PASS"
-        pmids = r.get("top_pmids") or r.get("verified_pmids") or r.get("pmids") or "-"
-        rat = r.get("dossier_rationale") or r.get("selection_rationale") or r.get("curation_reason") or "-"
+        gene = _first(r, "gene", "parent_gene", "uniprot_id", "uniprot_accession")
+        tier = _first(r, "evidence_tier", "stage1_surface_tier", "tier")
+        lfc = _first(r, "stage1_log2fc", "log2fc", "log2FC", "log2FoldChange_shrunk", "log2FoldChange")
+        prio = _first(r, "stage1_priority_score", "priority_score", "combined_score")
+        elen = _first(r, "max_ectodomain_len", "ectodomain_len")
+        t1 = _first(r, "max_vital_ntpm")
+        t2 = _first(r, "tier2_max_ntpm")
+        scr = _decision(r) or "PASS"
+        pmids = _first(r, "top_pmids", "verified_pmids", "pmids")
+        rat = _first(r, "selection_rationale", "dossier_rationale", "curation_reason", "reason")
         lines.append(
-            f"| **{ _cell(gene) }** | {_cell(tier)} | {_cell(lfc)} | {_cell(prio)} | {_cell(elen)} | "
+            f"| **{_cell(gene)}** | {_cell(tier)} | {_cell(lfc)} | {_cell(prio)} | {_cell(elen)} | "
             f"{_cell(t1)} / {_cell(t2)} | `{_cell(scr)}` | {_cell(pmids)} | {_cell(rat)} |"
         )
+    if not rec_rows:
+        lines.append("| *None* | - | - | - | - | - | - | - | No target met INCLUDE criteria. |")
 
-    lines.extend([
-        "",
-        "#### (B) Excluded / Cautioned Proteins",
-        "",
-        "| Gene | Exact Exclusion / Caution Reason | Live Verified PMIDs |",
-        "| :--- | :--- | :--- |",
-    ])
-    if excl_rows:
-        for r in excl_rows:
-            gene = r.get("gene") or r.get("parent_gene") or r.get("uniprot_accession")
-            reason = r.get("dossier_rationale") or r.get("curation_reason") or r.get("exclusion_reason") or r.get("reason") or "-"
-            pmids = r.get("top_pmids") or r.get("verified_pmids") or r.get("pmids") or "-"
-            lines.append(f"| `{_cell(gene)}` | {_cell(reason)} | {_cell(pmids)} |")
-    else:
-        lines.append("| *None* | All evaluated targets met Stage 2 inclusion criteria. | - |")
+    def _excluded_table(title: str, rows: List[Dict[str, str]], empty_note: str) -> None:
+        lines.extend(["", f"#### {title}", "",
+                      "| Gene | Decision | log2FC | priority_score | Exact Exclusion / Caution Reason | Live Verified PMIDs |",
+                      "| :--- | :---: | :---: | :---: | :--- | :--- |"])
+        if rows:
+            for r in rows:
+                gene = _first(r, "gene", "parent_gene", "uniprot_id", "uniprot_accession")
+                lfc = _first(r, "stage1_log2fc", "log2fc", "log2FC", "log2FoldChange_shrunk")
+                prio = _first(r, "stage1_priority_score", "priority_score", "combined_score")
+                reason = _first(r, "selection_rationale", "dossier_rationale",
+                                "curation_reason", "exclusion_reason", "reason", "step2_1c_reason")
+                pmids = _first(r, "top_pmids", "verified_pmids", "pmids")
+                lines.append(
+                    f"| `{_cell(gene)}` | `{_cell(_decision(r))}` | {_cell(lfc)} | {_cell(prio)} | "
+                    f"{_cell(reason)} | {_cell(pmids)} |")
+        else:
+            lines.append(f"| *None* | - | - | - | {empty_note} | - |")
+
+    _excluded_table("(B) Cautioned / Excluded Curated Proteins",
+                    caution_rows + excl_rows,
+                    "All curated targets met Stage 2 inclusion criteria.")
+    if pre_gate:
+        _excluded_table("(C) Pre-Gate Excluded Proteins (failed Step 2.1c; not curated)",
+                        pre_gate, "None.")
 
     lines.extend([
         "",
@@ -488,20 +658,48 @@ def render_gate(run_dir: Path, gate: str) -> str:
     return dispatch[gate](run_dir)
 
 
+def render_gate_with_status(run_dir: Path, gate: str) -> tuple[str, int]:
+    """Render a gate, returning (markdown, exit_code).
+
+    Awaiting-external gates (metrics declare AWAITING_*, or decided outputs
+    are missing while run_state says AWAITING_USER_GATE) render their state
+    and required researcher action with exit code 3 instead of crashing
+    (B-11). Decided gates render with exit code 0 even if run_state still
+    records a pending sign-off.
+    """
+    awaiting = _awaiting_status(run_dir, gate)
+    if awaiting:
+        return render_awaiting_gate(run_dir, gate, awaiting), EXIT_AWAITING_EXTERNAL_GATE
+    try:
+        return render_gate(run_dir, gate), EXIT_OK
+    except FileNotFoundError as exc:
+        step_state = _run_state_step(run_dir, gate)
+        if str(step_state.get("status") or "").upper() == "AWAITING_USER_GATE":
+            return (render_awaiting_gate(run_dir, gate, "AWAITING_USER_GATE",
+                                         missing=str(exc)),
+                    EXIT_AWAITING_EXTERNAL_GATE)
+        raise
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Deterministic Stage 2 Gate Markdown Renderer")
+    parser = argparse.ArgumentParser(
+        description="Deterministic Stage 2 Gate Markdown Renderer",
+        epilog="Exit codes: 0 = gate rendered from decided outputs; "
+               "3 = awaiting external gate (state + researcher action rendered); "
+               "2 = real error.",
+    )
     parser.add_argument("--run-dir", required=True, help="Active run directory")
     parser.add_argument("--gate", required=True, choices=list(SUPPORTED_GATES), help="Stage 2 gate step ID")
     args = parser.parse_args(argv)
 
     try:
-        md_out = render_gate(Path(args.run_dir), args.gate)
+        md_out, exit_code = render_gate_with_status(Path(args.run_dir), args.gate)
     except (AssertionError, FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
         print(f"ERROR [stage2_gate_renderer --gate {args.gate}]: {exc}", file=sys.stderr)
-        return 2
+        return EXIT_ERROR
 
     print(md_out)
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":

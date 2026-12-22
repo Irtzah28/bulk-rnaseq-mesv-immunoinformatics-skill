@@ -9,9 +9,13 @@ Supports two zero-API-key, globally accessible workflows:
      - `--structure-file <path>`: Ingests a downloaded `.cif` / `.mmcif` / `.pdb` structure
        (e.g., AlphaFold 3 `fold_..._model_0.cif`), converts it to a clean docking-ready PDB
        (`structures/step2_5_final_vaccine.pdb`), and performs full stereochemical validation.
-  2. Option 2 — Automated Zero-Key ESMFold API (`--use-esmfold`, strictly for constructs <= 400 aa):
-     - Submits directly to `https://api.esmatlas.com/foldSequence/v1/pdb/` with zero API key.
-     - If construct length > 400 aa, automatically exports AlphaFold 3 inputs and guides to Option 1.
+  2. Option 2 — Legacy ESMFold API (`--use-esmfold`, <= 400 aa): the
+     `https://api.esmatlas.com/foldSequence/v1/pdb/` endpoint returned HTTP 410
+     (verified 2026-12-21); the flag fails fast and falls back to export.
+     ESMFold2 (Biohub, MIT; keyless trial endpoint, no PAE, pLDDT in the
+     B-factor column) PDBs ingest via --structure-file --structure-source
+     esmfold2. ColabFold's public API is MSA-only -- save MSAs and use the
+     notebook route for a PAE-bearing fold; Chai/Boltz hosted = account/key.
 
 Backbone Stereochemistry Validation (Laskowski et al., 1993):
   - Computes exact backbone dihedral angles (phi, psi) via Biopython.PDB (`PPBuilder`).
@@ -22,8 +26,15 @@ Backbone Stereochemistry Validation (Laskowski et al., 1993):
       * Additional Allowed [a, b, l, p]
       * Generously Allowed [~a, ~b, ~l, ~p]
       * Disallowed [XX]
-  - Extracts per-residue pLDDT confidence scores from CA B-factors and checks non-adjacent
-    CA-CA steric clashes (< 2.0 A).
+  - Extracts per-residue pLDDT confidence scores from CA B-factors ONLY when the declared /
+    unambiguously detected structure source is a predictor that encodes pLDDT in that column
+    (ESMFold / ColabFold-AlphaFold2 / AlphaFold3 / Boltz / Chai). For experimental, refined,
+    other, or unknown sources the B-factor column is a crystallographic displacement factor
+    (or arbitrary), NOT a confidence score, so pLDDT is reported as null/not_applicable.
+    Also checks non-adjacent CA-CA steric clashes (< 2.0 A).
+  - Fold gate is fail-closed (B-06): severe Ramachandran geometry FAILs regardless of pLDDT,
+    unknown source never auto-labels as AlphaFold3 and does not permit docking, and sequence
+    identity is verified before the previous final PDB is replaced.
   - Generates a 300 DPI two-panel figure (Ramachandran Plot + pLDDT Profile),
     updates `figures/captions.json`, and writes deterministic CSVs, `step2_5_metrics.json`,
     and `step2_5_summary.md`.
@@ -35,6 +46,7 @@ import argparse
 import csv
 import json
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -79,7 +91,8 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
-from stage2_schema import STAGE2_FILES, attach_stage2_telemetry, write_stage2_failure_metrics
+from stage2_schema import STAGE2_FILES, attach_stage2_telemetry, external_guidance_lines, write_stage2_failure_metrics
+from exit_codes import EXIT_AWAITING, EXIT_CODE_EPILOG, exit_code_for_status
 
 # ENG-V2-15: Ensure UTF-8 stdout on Windows consoles
 if hasattr(sys.stdout, "reconfigure"):
@@ -111,6 +124,62 @@ class ESMFoldDeprecatedError(RuntimeError):
 
 ESMFOLD_API_URL = "https://api.esmatlas.com/foldSequence/v1/pdb/"
 ESMFOLD_MAX_LEN = 400
+
+# =============================================================================
+# B-06 fail-closed fold gate: source provenance, pLDDT semantics, thresholds
+# =============================================================================
+# pLDDT is a per-residue confidence estimate (0-100) produced by specific
+# predictors, which conventionally store it in the PDB B-factor / mmCIF
+# B_iso column (AlphaFold2/ColabFold, AlphaFold3, ESMFold, Boltz, Chai).
+# In an experimental structure that column is a crystallographic B-factor
+# (atomic displacement, A^2; typical well-ordered values ~10-40, flexible
+# loops 60-100+), and in refined/other models it may be anything. Reading it
+# as pLDDT for those sources fabricates a confidence score (a floppy
+# experimental loop with B=80 would read as "confident pLDDT 80"), so pLDDT
+# is extracted ONLY for the predictor sources below; otherwise it is null
+# with plddt_status="not_applicable_...". Null pLDDT is never silently
+# treated as 0 or 100 downstream: it caps the fold at CONDITIONAL_REFINABLE
+# (never PASS), disables the pLDDT-filtered patch/disulfide scans
+# (NOT_EVALUATED_NO_PLDDT, never VALID), and leaves disordered_fraction null.
+PLDDT_BFACTOR_SOURCES = frozenset(
+    # esmfold2 (Biohub, MIT): pLDDT in the B-factor column, no PAE.
+    {"esmfold", "esmfold2", "colabfold", "boltz1", "chai1", "alphafold3_server"}
+)
+# Sources whose licence/provenance is known-open enough to permit docking
+# when explicitly declared or unambiguously detected. "other_open" and
+# "experimental" permit docking only as an explicit researcher declaration
+# (they assert provenance); "unknown" and "refined" (parent-model licence
+# unknown) never permit docking, and "alphafold3_server" is blocked by the
+# AlphaFold Server non-commercial terms.
+OPEN_DOCKING_SOURCES = frozenset({"esmfold", "esmfold2", "colabfold", "boltz1", "chai1"})
+EXPLICIT_DOCKING_SOURCES = frozenset({"other_open", "experimental"})
+STRUCTURE_SOURCES = (
+    "esmfold", "esmfold2", "colabfold", "boltz1", "chai1", "alphafold3_server",
+    "experimental", "refined", "other_open", "unknown",
+)
+
+# Ramachandran geometry thresholds (non-Gly/non-Pro denominator).
+# Reference norms: PROCHECK (Laskowski et al. 1993) rates >90% most-favoured
+# as a good-quality model, ~80-90% as acceptable/low-resolution, and <80% as
+# poor; a well-refined experimental structure typically has >90% favoured
+# and <2% disallowed (often <0.5%). MolProbity favoured/outlier contours are
+# stricter still (~98% favoured, <0.2% outliers for high-quality models).
+# This script's rectangular region grid is BROADER than the true PROCHECK /
+# MolProbity contours, so its favoured% is inflated and disallowed% is
+# understated relative to those tools -- thresholds must therefore not be
+# lax. A predicted chimera with flexible linkers may legitimately sit below
+# experimental norms, hence a conditional tier, but geometry far outside any
+# folded-protein distribution cannot be rescued by a high pLDDT (pLDDT is a
+# local-confidence estimate, not a stereochemistry check; the B-06 probe had
+# 0% favoured / ~50-100% disallowed at "pLDDT" 80 and was passed downstream).
+GEOMETRY_FAIL_MAX_FAVOURED_PCT = 50.0   # favoured < 50%  -> FAIL (absolute floor)
+GEOMETRY_FAIL_MAX_DISALLOWED_PCT = 10.0  # disallowed > 10% -> FAIL (absolute floor)
+CONDITIONAL_MIN_FAVOURED_PCT = 70.0     # conditional tier needs at least this
+CONDITIONAL_MAX_DISALLOWED_PCT = 5.0    # ... and at most this many outliers
+PASS_MAX_DISALLOWED_PCT = 2.0           # PASS needs disallowed <= 2%
+# --min-favoured-pct sets the PASS favoured threshold but is floored here so
+# it cannot be lowered into waiving stereochemistry (default flag value 85).
+PASS_MIN_FAVOURED_FLOOR_PCT = 80.0
 
 
 # =============================================================================
@@ -761,7 +830,7 @@ def export_af3_inputs(
 
 
 def fetch_esmfold_pdb(seq: str, dest_pdb: Path, timeout: int = 180, retries: int = 3) -> Path:
-    """Queries Meta ESMFold public zero-key API (strictly for sequences <= 400 aa).
+    """Queries the legacy Meta ESMFold API (<= 400 aa; endpoint returned HTTP 410 on 2026-12-21, so this fails fast to export).
     ENG-V2-16: Fails fast on HTTP 404/410 on attempt 1 with zero wasted retries.
     """
     if len(seq) > ESMFOLD_MAX_LEN:
@@ -1005,10 +1074,18 @@ def verify_structure_sequence_match(model: Any, expected_seq: str) -> str:
 
 def analyze_structure_ramachandran_and_plddt(
     model: Any,
+    structure_source: str = "unknown",
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """
     Computes exact (phi, psi) angles, 4-region Ramachandran classification, pLDDT confidence
     statistics, and non-adjacent CA-CA steric clash count.
+
+    B-06: the CA B-factor column is read as pLDDT only when `structure_source`
+    is a predictor that encodes pLDDT there (PLDDT_BFACTOR_SOURCES). For any
+    other source (experimental / refined / other_open / unknown) per-residue
+    pLDDT is None and the summary pLDDT statistics are null with an explicit
+    plddt_status -- a crystallographic B-factor is not a confidence score.
+    The raw B-factor is still reported per residue as `ca_bfactor`.
     """
     ppb = PPBuilder()
     peptides = ppb.build_peptides(model)
@@ -1061,15 +1138,33 @@ def analyze_structure_ramachandran_and_plddt(
                     "psi_deg": psi_deg if psi_deg is not None else "",
                     "ramachandran_region": region_name,
                     "region_code": region_code,
+                    "ca_bfactor": round(bfactor, 2),
                     "plddt_raw": bfactor,
                 }
             )
 
-    # Normalize pLDDT to 0-100 scale if model stored 0-1 (e.g., some ESMFold outputs)
-    max_b = max(raw_bfactors) if raw_bfactors else 0.0
-    scale_100 = 100.0 if (0.0 < max_b <= 1.05) else 1.0
-    for r in residue_rows:
-        r["plddt"] = round(float(r.pop("plddt_raw")) * scale_100, 2)
+    # B-06: B-factor -> pLDDT only for known pLDDT-encoding predictors.
+    if structure_source in PLDDT_BFACTOR_SOURCES:
+        # Normalize pLDDT to 0-100 scale if model stored 0-1 (e.g., some ESMFold outputs)
+        max_b = max(raw_bfactors) if raw_bfactors else 0.0
+        min_b = min(raw_bfactors) if raw_bfactors else 0.0
+        scale_100 = 100.0 if (0.0 < max_b <= 1.05) else 1.0
+        if min_b < 0.0 or max_b * scale_100 > 100.0:
+            # Out-of-range values cannot be pLDDT on either scale; fail closed
+            # to null rather than clamping/fabricating a confidence score.
+            plddt_status = "invalid_bfactor_range_for_declared_predictor"
+            for r in residue_rows:
+                r.pop("plddt_raw")
+                r["plddt"] = None
+        else:
+            plddt_status = "available"
+            for r in residue_rows:
+                r["plddt"] = round(float(r.pop("plddt_raw")) * scale_100, 2)
+    else:
+        plddt_status = f"not_applicable_source_{structure_source}"
+        for r in residue_rows:
+            r.pop("plddt_raw")
+            r["plddt"] = None
 
     # Use the standard internal Non-Gly, Non-Pro denominator.
     eval_rows = [r for r in residue_rows if r["residue_class"] == "Non-Gly/Non-Pro"]
@@ -1098,10 +1193,14 @@ def analyze_structure_ramachandran_and_plddt(
             if dist < 2.0:
                 clash_count += 1
 
-    plddt_vals = [float(r["plddt"]) for r in residue_rows]
-    mean_plddt = round(float(np.mean(plddt_vals)), 2) if plddt_vals else 0.0
-    median_plddt = round(float(np.median(plddt_vals)), 2) if plddt_vals else 0.0
-    pct_plddt_ge_70 = _pct(sum(1 for v in plddt_vals if v >= 70.0), len(plddt_vals))
+    # Null (not 0) when pLDDT is not applicable: downstream gates must see
+    # "no confidence evidence", not a fabricated low/high score.
+    plddt_vals = [float(r["plddt"]) for r in residue_rows if r["plddt"] is not None]
+    mean_plddt = round(float(np.mean(plddt_vals)), 2) if plddt_vals else None
+    median_plddt = round(float(np.median(plddt_vals)), 2) if plddt_vals else None
+    pct_plddt_ge_70 = (
+        _pct(sum(1 for v in plddt_vals if v >= 70.0), len(plddt_vals)) if plddt_vals else None
+    )
 
     # Secondary structure content from (phi, psi) backbone dihedral angles
     ss_counts = {"Helix": 0, "Sheet": 0, "Coil": 0}
@@ -1153,6 +1252,7 @@ def analyze_structure_ramachandran_and_plddt(
         "sheet_pct": sheet_pct,
         "coil_pct": coil_pct,
         "ca_steric_clashes": clash_count,
+        "plddt_status": plddt_status,
         "mean_plddt": mean_plddt,
         "median_plddt": median_plddt,
         "pct_residues_plddt_ge_70": pct_plddt_ge_70,
@@ -1209,13 +1309,14 @@ def predict_discontinuous_bcell_patches(
             )
             ca_coords.append(coord)
 
-    max_b = max(raw_bfacs) if raw_bfacs else 0.0
-    scale_100 = 100.0 if (0.0 < max_b <= 1.05) else 1.0
+    # B-06: never fall back to the raw B-factor column as pLDDT. When no
+    # pLDDT map is supplied (unknown/experimental/refined source) no residue
+    # passes the confidence filter, so no patch can be labelled VALID.
     for info in residues_info:
         if plddt_by_res is not None and info["resnum"] in plddt_by_res:
             info["plddt"] = float(plddt_by_res[info["resnum"]])
         else:
-            info["plddt"] = round(float(info["bfac_raw"]) * scale_100, 2)
+            info["plddt"] = None
 
     if len(ca_coords) < 4:
         return [], {
@@ -1224,6 +1325,7 @@ def predict_discontinuous_bcell_patches(
             "top_patch_score": 0.0,
             "top_patch_size": 0,
             "plddt_filter_threshold": min_plddt,
+            "plddt_filter_applied": plddt_by_res is not None,
             "pae_filter_applied": pae_matrix is not None,
         }
 
@@ -1244,7 +1346,12 @@ def predict_discontinuous_bcell_patches(
     for idx, info in enumerate(residues_info):
         pi_val = float(ranks[idx])
         info["pi"] = pi_val
-        if info["sasa"] >= min_sasa and pi_val >= min_pi and info["plddt"] >= min_plddt:
+        if (
+            info["sasa"] >= min_sasa
+            and pi_val >= min_pi
+            and info["plddt"] is not None
+            and info["plddt"] >= min_plddt
+        ):
             exposed.append(info)
 
     if not exposed:
@@ -1254,6 +1361,7 @@ def predict_discontinuous_bcell_patches(
             "top_patch_score": 0.0,
             "top_patch_size": 0,
             "plddt_filter_threshold": min_plddt,
+            "plddt_filter_applied": plddt_by_res is not None,
             "pae_filter_applied": pae_matrix is not None,
         }
 
@@ -1311,6 +1419,7 @@ def predict_discontinuous_bcell_patches(
         "top_patch_score": patch_rows[0]["mean_protrusion_index"] if patch_rows else 0.0,
         "top_patch_size": patch_rows[0]["residue_count"] if patch_rows else 0,
         "plddt_filter_threshold": min_plddt,
+        "plddt_filter_applied": plddt_by_res is not None,
         "pae_filter_applied": pae_valid,
     }
     return patch_rows, summary
@@ -1358,11 +1467,12 @@ def scan_disulfide_candidates(
                 }
             )
 
-    max_b = max(raw_bfacs) if raw_bfacs else 0.0
-    scale_100 = 100.0 if (0.0 < max_b <= 1.05) else 1.0
+    # B-06: no B-factor-as-pLDDT fallback (see predict_discontinuous_bcell_patches).
     confident_res: List[Dict[str, Any]] = []
     for r in res_list:
-        pl = float(plddt_by_res[r["resnum"]]) if (plddt_by_res is not None and r["resnum"] in plddt_by_res) else round(float(r["bfac_raw"]) * scale_100, 2)
+        if plddt_by_res is None or r["resnum"] not in plddt_by_res:
+            continue
+        pl = float(plddt_by_res[r["resnum"]])
         if pl >= min_plddt:
             r["plddt"] = pl
             confident_res.append(r)
@@ -1422,6 +1532,7 @@ def scan_disulfide_candidates(
         "candidate_pairs_count": len(candidates),
         "ideal_pairs_count": sum(1 for c in candidates if c["geometry_grade"] == "IDEAL"),
         "plddt_filter_threshold": min_plddt,
+        "plddt_filter_applied": plddt_by_res is not None,
         "pae_filter_applied": pae_valid,
     }
     return candidates, summary
@@ -1631,15 +1742,27 @@ def generate_structure_validation_figure(
     # --- Panel B: Per-Residue pLDDT Confidence Profile ---
     ax1 = axes[1]
     res_nums = [int(r["residue_number"]) for r in residue_rows]
-    plddts = [float(r["plddt"]) for r in residue_rows]
 
     ax1.axhspan(90, 100, color="#1d4ed8", alpha=0.10, label="Very High (>90)")
     ax1.axhspan(70, 90, color="#0ea5e9", alpha=0.10, label="Confident (70-90)")
     ax1.axhspan(50, 70, color="#facc15", alpha=0.12, label="Low (50-70)")
     ax1.axhspan(0, 50, color="#f97316", alpha=0.12, label="Very Low (<50)")
 
-    ax1.plot(res_nums, plddts, color="#0f766e", linewidth=1.35, zorder=3)
-    ax1.axhline(stats["mean_plddt"], color="#0f172a", linestyle="--", linewidth=1.1, label=f"Mean pLDDT ({stats['mean_plddt']:.1f})")
+    if stats.get("mean_plddt") is None:
+        # B-06: do not plot B-factors dressed as pLDDT for non-predictor sources.
+        ax1.text(
+            0.5, 0.5,
+            "pLDDT not applicable\n"
+            f"({stats.get('plddt_status', 'source does not encode pLDDT')})\n"
+            "B-factor column is not a confidence score for this source.",
+            transform=ax1.transAxes, ha="center", va="center", fontsize=10,
+            color="#991b1b", fontweight="bold",
+            bbox=dict(boxstyle="round,pad=0.5", fc="white", ec="#991b1b", alpha=0.95),
+        )
+    else:
+        plddts = [float(r["plddt"]) for r in residue_rows]
+        ax1.plot(res_nums, plddts, color="#0f766e", linewidth=1.35, zorder=3)
+        ax1.axhline(stats["mean_plddt"], color="#0f172a", linestyle="--", linewidth=1.1, label=f"Mean pLDDT ({stats['mean_plddt']:.1f})")
 
     ax1.set_xlim(min(res_nums), max(res_nums))
     ax1.set_ylim(0, 103)
@@ -1656,13 +1779,15 @@ def generate_structure_validation_figure(
 
 
 def classify_4tier_fold_status(
-    mean_plddt: float,
+    mean_plddt: Optional[float],
     ptm: Optional[float],
-    disordered_fraction: float,
+    disordered_fraction: Optional[float],
     ramachandran_favored: float,
     ca_clashes: int,
     construct_len: Optional[int] = None,
     assembly_mode: Optional[str] = None,
+    disallowed_pct: float = 0.0,
+    min_favoured_pct: float = 85.0,
 ) -> Tuple[str, str]:
     """
     Exhaustive 4-tier fold_status classification (zero dead zone):
@@ -1671,29 +1796,78 @@ def classify_4tier_fold_status(
       3. CONDITIONAL_REFINABLE
       4. WARN_FLEXIBLE_CHIMERA
     BIO-V2-25: Dynamic failure recommendation when construct is already <= 400 aa and merged_consensus.
+
+    B-06 fail-closed geometry gate: Ramachandran stereochemistry is a hard
+    gate, not a warning. Favoured < 50% or disallowed > 10% FAILs outright
+    (see threshold rationale at GEOMETRY_FAIL_* constants: a real folded
+    protein is typically >90% favoured / <2% disallowed by PROCHECK, and
+    this script's broad rectangular grid already flatters those numbers).
+    A high pLDDT cannot rescue impossible geometry, and --min-favoured-pct
+    (wired into PASS below, floored at PASS_MIN_FAVOURED_FLOOR_PCT) cannot
+    waive the absolute FAIL floor. The conditional tier is reserved for
+    genuinely borderline geometry (favoured >= 70%, disallowed <= 5%);
+    poorer geometry that is not outright FAIL is WARN_FLEXIBLE_CHIMERA,
+    which downstream docking blocks by default.
+
+    Null pLDDT (experimental/refined/unknown source, B-factor column is not
+    a confidence score) is treated as absent evidence: it neither FAILs
+    good geometry as if it were 0 nor PASSes as if it were 100 -- the fold
+    is capped at CONDITIONAL_REFINABLE until a pLDDT-encoding predictor
+    model (or equivalent confidence evidence) is supplied.
     """
     already_compact = (construct_len is not None and construct_len <= 400) and (
         str(assembly_mode or "").strip().lower() == "merged_consensus"
     )
-    if mean_plddt < 50.0 or (ptm is not None and ptm < 0.35) or disordered_fraction > 0.55:
+    geometry_fail = (
+        ramachandran_favored < GEOMETRY_FAIL_MAX_FAVOURED_PCT
+        or disallowed_pct > GEOMETRY_FAIL_MAX_DISALLOWED_PCT
+    )
+    confidence_fail = (
+        (mean_plddt is not None and mean_plddt < 50.0)
+        or (ptm is not None and ptm < 0.35)
+        or (disordered_fraction is not None and disordered_fraction > 0.55)
+    )
+    if geometry_fail or confidence_fail:
+        reasons = []
+        if geometry_fail:
+            reasons.append(
+                f"severe Ramachandran geometry violation (most-favoured "
+                f"{ramachandran_favored:.2f}%, disallowed {disallowed_pct:.2f}%; "
+                f"FAIL floor is favoured < {GEOMETRY_FAIL_MAX_FAVOURED_PCT:.0f}% or "
+                f"disallowed > {GEOMETRY_FAIL_MAX_DISALLOWED_PCT:.0f}%, vs >90% / <2% "
+                f"for a typical folded protein)"
+            )
+        if confidence_fail:
+            reasons.append(
+                f"low fold confidence (mean pLDDT={mean_plddt}, pTM={ptm}, "
+                f"disordered_fraction={disordered_fraction})"
+            )
+        reason_text = "; ".join(reasons)
         if already_compact:
             rec = (
-                "Do NOT run GalaxyRefine. Construct is already <= 400 aa and uses merged_consensus; "
-                "recommend folded carrier/scaffold grafting (e.g., ferritin/VLP/carrier display) or "
-                "adjuvant-domain-only docking rather than further sequence compaction. "
-                "Docking and both NMA modes are hard-blocked."
+                f"FAIL: {reason_text}. Do NOT run GalaxyRefine on this model. Construct is "
+                "already <= 400 aa and uses merged_consensus; recommend folded carrier/scaffold "
+                "grafting (e.g., ferritin/VLP/carrier display) or adjuvant-domain-only docking "
+                "rather than further sequence compaction. Docking and both NMA modes are hard-blocked."
             )
         else:
             rec = (
-                "Do NOT run GalaxyRefine. Shorten construct (<= 400 aa), use merged_consensus, "
-                "or redesign linkers/adjuvant. Docking and both NMA modes are hard-blocked."
+                f"FAIL: {reason_text}. Do NOT run GalaxyRefine on this model. Re-predict the "
+                "structure with a validated predictor, shorten construct (<= 400 aa), use "
+                "merged_consensus, or redesign linkers/adjuvant. Docking and both NMA modes "
+                "are hard-blocked."
             )
         return ("FAIL_LOW_CONFIDENCE_FOLD", rec)
+
+    # --min-favoured-pct gates PASS (floored so it cannot waive stereochemistry).
+    pass_favoured_threshold = max(float(min_favoured_pct), PASS_MIN_FAVOURED_FLOOR_PCT)
     if (
-        mean_plddt >= 70.0
+        mean_plddt is not None
+        and mean_plddt >= 70.0
         and (ptm is None or ptm >= 0.50)
-        and disordered_fraction <= 0.40
-        and ramachandran_favored >= 90.0
+        and (disordered_fraction is None or disordered_fraction <= 0.40)
+        and ramachandran_favored >= pass_favoured_threshold
+        and disallowed_pct <= PASS_MAX_DISALLOWED_PCT
         and ca_clashes == 0
     ):
         return (
@@ -1701,21 +1875,39 @@ def classify_4tier_fold_status(
             "High-confidence fold meeting all Ramachandran, pLDDT, pTM, and clash criteria; "
             "cleared for downstream docking and NMA.",
         )
-    if mean_plddt >= 60.0 and (ptm is None or ptm >= 0.40) and disordered_fraction <= 0.50:
-        return (
-            "CONDITIONAL_REFINABLE",
-            "CONDITIONAL_FOLD_WARNING: Permits local refinement (GalaxyRefine) and downstream "
-            "docking/NMA with explicit confidence caveat.",
-        )
+
+    borderline_geometry = (
+        ramachandran_favored >= CONDITIONAL_MIN_FAVOURED_PCT
+        and disallowed_pct <= CONDITIONAL_MAX_DISALLOWED_PCT
+    )
+    if borderline_geometry and (ptm is None or ptm >= 0.40) and (
+        disordered_fraction is None or disordered_fraction <= 0.50
+    ):
+        if mean_plddt is None:
+            return (
+                "CONDITIONAL_REFINABLE",
+                "CONDITIONAL_FOLD_WARNING: Geometry is acceptable but no pLDDT confidence "
+                "evidence is available for this structure source (B-factor column is not "
+                "pLDDT), so the fold is capped at conditional and cannot PASS. Permits "
+                "local refinement and downstream docking/NMA only with explicit caveat; "
+                "supply a pLDDT-encoding predictor model for a PASS-grade assessment.",
+            )
+        if mean_plddt >= 60.0:
+            return (
+                "CONDITIONAL_REFINABLE",
+                "CONDITIONAL_FOLD_WARNING: Borderline fold metrics; permits local refinement "
+                "(GalaxyRefine) and downstream docking/NMA with explicit confidence caveat.",
+            )
     if already_compact:
         flex_rec = (
-            "Flexible chimera (already <= 400 aa / merged_consensus); consider folded carrier/scaffold "
-            "grafting or adjuvant-domain-only docking. Docking is blocked by default unless --force-dock-flexible is passed."
+            "Flexible chimera / poor geometry (already <= 400 aa / merged_consensus); consider "
+            "folded carrier/scaffold grafting or adjuvant-domain-only docking. Docking is "
+            "blocked by default unless --force-dock-flexible is passed."
         )
     else:
         flex_rec = (
-            "Flexible chimera; recommend compaction / merged_consensus. Docking is blocked by default "
-            "unless --force-dock-flexible is passed."
+            "Flexible chimera / poor geometry; recommend compaction / merged_consensus or "
+            "re-prediction. Docking is blocked by default unless --force-dock-flexible is passed."
         )
     return ("WARN_FLEXIBLE_CHIMERA", flex_rec)
 
@@ -1724,8 +1916,16 @@ def compute_domain_plddt_breakdown(
     residue_rows: Sequence[Dict[str, Any]],
     components: Sequence[Dict[str, Any]],
 ) -> Dict[str, Any]:
-    """BIO-V2-25: Compute domain-split adjuvant_mean_plddt vs epitope_core_mean_plddt."""
-    plddt_by_pos = {int(r["residue_number"]): float(r["plddt"]) for r in residue_rows}
+    """BIO-V2-25: Compute domain-split adjuvant_mean_plddt vs epitope_core_mean_plddt.
+
+    B-06: residues with null pLDDT (non-predictor source) contribute nothing,
+    so both domain means are null rather than B-factor averages.
+    """
+    plddt_by_pos = {
+        int(r["residue_number"]): float(r["plddt"])
+        for r in residue_rows
+        if r.get("plddt") is not None
+    }
     adj_vals: List[float] = []
     core_vals: List[float] = []
     adj_span = ""
@@ -1772,22 +1972,65 @@ def infer_structure_source(
     af3_confidences: Optional[Dict[str, Any]],
     archive_hint_names: Sequence[str] = (),
 ) -> str:
+    """Resolve structure provenance, fail-closed (B-06).
+
+    Explicit --structure-source always wins. Auto-detection requires
+    unambiguous server artefacts: an AlphaFold3 `*_summary_confidences_0.json`
+    payload, the AF3 Server download naming `fold_<job>_model_<n>.cif`,
+    ColabFold `*_rank_001_alphafold2*` / `*_unrelaxed_rank_001*` naming, or
+    an explicit predictor token (colabfold/boltz/chai/esmfold) in the file or
+    archive name. A generic filename (``model.pdb``, ``fold_construct.pdb``,
+    ``structure.cif``) is NOT evidence of any predictor -- the previous
+    ``fold_`` prefix rule auto-labelled generic files alphafold3_server and
+    hard-blocked docking on a licence the user may never have used, while
+    the ``other_open`` default silently permitted docking for unknown
+    provenance. The default is therefore ``unknown``: pLDDT is not read from
+    B-factors and docking is not permitted until the researcher declares
+    --structure-source.
+    """
     if explicit_source:
         return explicit_source
     if used_esmfold:
         return "esmfold"
-    haystack = " ".join([structure_input.name.lower()] + [str(n).lower() for n in archive_hint_names])
-    if af3_confidences is not None or "af3" in haystack or "alphafold3" in haystack or "summary_confidences_0" in haystack or structure_input.name.lower().startswith("fold_"):
+    names = [structure_input.name.lower()] + [str(n).lower() for n in archive_hint_names]
+    haystack = " ".join(names)
+    if af3_confidences is not None or "summary_confidences_0" in haystack:
         return "alphafold3_server"
-    if "colabfold" in haystack or "rank_001_alphafold2" in haystack or "unrelaxed_rank_001" in haystack or "relaxed_rank_001" in haystack:
+    if any(re.search(r"^fold_.+_model_\d+\.(cif|mmcif)$", name) for name in names):
+        return "alphafold3_server"
+    if re.search(r"(?<![a-z0-9])alphafold3(?![a-z0-9])|(?<![a-z0-9])af3(?![a-z0-9])", haystack):
+        return "alphafold3_server"
+    if (
+        "colabfold" in haystack
+        or "rank_001_alphafold2" in haystack
+        or "unrelaxed_rank_001" in haystack
+        or "relaxed_rank_001" in haystack
+    ):
         return "colabfold"
-    if "boltz" in haystack:
+    if re.search(r"(?<![a-z0-9])boltz\d?(?![a-z0-9])", haystack):
         return "boltz1"
-    if "chai" in haystack:
+    if re.search(r"(?<![a-z0-9])chai[-_]?1(?![a-z0-9])", haystack):
         return "chai1"
+    if "esmfold2" in haystack:
+        return "esmfold2"
     if "esmfold" in haystack:
         return "esmfold"
-    return "other_open"
+    return "unknown"
+
+
+def docking_permitted_for_source(source: str, explicitly_declared: bool) -> bool:
+    """Licence/provenance component of docking permission (B-06).
+
+    Known open predictors permit docking; alphafold3_server never does
+    (non-commercial server terms); unknown/refined never do (provenance or
+    parent-model licence unverified); other_open/experimental permit docking
+    only when the researcher explicitly declared that provenance.
+    """
+    if source in OPEN_DOCKING_SOURCES:
+        return True
+    if explicitly_declared and source in EXPLICIT_DOCKING_SOURCES:
+        return True
+    return False
 
 
 def generate_3d_preview_figure(
@@ -1803,7 +2046,11 @@ def generate_3d_preview_figure(
     falling back cleanly to a 3D Matplotlib C-alpha trace colored by pLDDT.
     """
     out_png.parent.mkdir(parents=True, exist_ok=True)
-    pymol_exe = shutil.which("pymol")
+    # B-06: PyMOL `spectrum b` colours by the B-factor column; only use it
+    # when that column really is pLDDT for this source, else fall through to
+    # the neutral matplotlib trace below.
+    plddt_available = any(r.get("plddt") is not None for r in residue_rows)
+    pymol_exe = shutil.which("pymol") if plddt_available else None
     if pymol_exe:
         try:
             with tempfile.TemporaryDirectory(prefix="pymol_preview_") as tmpdir:
@@ -1836,7 +2083,11 @@ def generate_3d_preview_figure(
         return "skipped_no_matplotlib"
 
     ca_coords: List[Tuple[float, float, float, float]] = []
-    plddt_by_res = {int(r["residue_number"]): float(r["plddt"]) for r in residue_rows}
+    plddt_by_res = {
+        int(r["residue_number"]): float(r["plddt"])
+        for r in residue_rows
+        if r.get("plddt") is not None
+    }
     for line in pdb_path.read_text(encoding="utf-8", errors="replace").splitlines():
         if line.startswith("ATOM  ") and line[12:16].strip() == "CA":
             try:
@@ -1844,8 +2095,10 @@ def generate_3d_preview_figure(
                 x = float(line[30:38])
                 y = float(line[38:46])
                 z = float(line[46:54])
-                bfac = plddt_by_res.get(resnum, float(line[60:66]))
-                ca_coords.append((x, y, z, bfac))
+                # Neutral mid-scale colour when pLDDT is not applicable --
+                # never colour by raw B-factor as if it were confidence.
+                colour_val = plddt_by_res.get(resnum, 65.0)
+                ca_coords.append((x, y, z, colour_val))
             except ValueError:
                 continue
 
@@ -1861,8 +2114,14 @@ def generate_3d_preview_figure(
     ax = fig.add_subplot(111, projection="3d")
     ax.plot(xs, ys, zs, color="#94a3b8", linewidth=1.2, alpha=0.65, zorder=1)
     sc = ax.scatter(xs, ys, zs, c=cs, cmap="viridis", vmin=40.0, vmax=95.0, s=22, alpha=0.92, zorder=2)
-    cbar = fig.colorbar(sc, ax=ax, shrink=0.72, pad=0.08)
-    cbar.set_label("pLDDT Confidence (0-100)", fontsize=9, fontweight="bold")
+    if plddt_available:
+        cbar = fig.colorbar(sc, ax=ax, shrink=0.72, pad=0.08)
+        cbar.set_label("pLDDT Confidence (0-100)", fontsize=9, fontweight="bold")
+    else:
+        ax.text2D(
+            0.02, 0.02, "pLDDT not applicable for this structure source",
+            transform=ax.transAxes, fontsize=9, color="#991b1b", fontweight="bold",
+        )
     ax.set_xlabel("X (A)", fontsize=8.5, fontweight="bold")
     ax.set_ylabel("Y (A)", fontsize=8.5, fontweight="bold")
     ax.set_zlabel("Z (A)", fontsize=8.5, fontweight="bold")
@@ -1916,7 +2175,8 @@ def update_figure_captions_json(
         f"Generously Allowed = {s['generously_allowed_pct']}% ({s['generously_allowed_count']}), "
         f"Disallowed = {s['disallowed_pct']}% ({s['disallowed_count']}); "
         f"Glycine = {s['glycine_residues']}, Proline = {s['proline_residues']}, End-residues = {s['end_residues']}. "
-        f"Panel B displays the per-residue pLDDT confidence profile (Mean pLDDT = {s['mean_plddt']}, "
+        f"Panel B displays the per-residue pLDDT confidence profile (Mean pLDDT = "
+        f"{s['mean_plddt'] if s.get('mean_plddt') is not None else 'not applicable for this source'}, "
         f"CA steric clashes = {s['ca_steric_clashes']})."
     )
     architecture = metrics_payload.get("construct_architecture", {})
@@ -1967,7 +2227,7 @@ def write_step_summary_markdown(
 
 ## 2. Key Deterministic Findings
 
-- **Model Confidence (pLDDT):** Mean pLDDT = **`{s['mean_plddt']}`** | Median pLDDT = `{s['median_plddt']}` | Residues `>= 70`: `{s['pct_residues_plddt_ge_70']}%`.
+- **Model Confidence (pLDDT):** {f"Mean pLDDT = **`{s['mean_plddt']}`** | Median pLDDT = `{s['median_plddt']}` | Residues `>= 70`: `{s['pct_residues_plddt_ge_70']}%`." if s.get('mean_plddt') is not None else f"**not applicable** (`{s.get('plddt_status', 'unknown')}`) -- the B-factor column is not a confidence score for source `{p['structure_source']}`, so no pLDDT is reported and the fold is capped at conditional."}
 {af3_line}- **Secondary Structure Content:** Alpha-Helix **`{s.get('helix_pct', 0.0)}%`** | Beta-Sheet **`{s.get('sheet_pct', 0.0)}%`** | Coil/Loop **`{s.get('coil_pct', 0.0)}%`**.
 - **Discontinuous B-Cell Surface Patches (ElliPro-style):** **`{db_sum.get('patch_count', 0)}`** conformational patches covering `{db_sum.get('total_patch_residues', 0)}` exposed residues (Top patch mean PI = `{db_sum.get('top_patch_score', 0.0)}`, size = `{db_sum.get('top_patch_size', 0)}` residues).
 - **Disulfide Engineering Candidates:** **`{ds_sum.get('candidate_pairs_count', 0)}`** non-adjacent residue pairs (`{ds_sum.get('ideal_pairs_count', 0)}` `IDEAL` geometry).
@@ -2005,7 +2265,8 @@ def write_step_summary_markdown(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Step 2.5: Tertiary 3D Structure Prediction/Ingestion & Ramachandran Validation."
+        description="Step 2.5: Tertiary 3D Structure Prediction/Ingestion & Ramachandran Validation.",
+        epilog=EXIT_CODE_EPILOG,
     )
     parser.add_argument("--run-dir", required=True, help="Active run directory (e.g. results/GSE52778_run).")
     parser.add_argument(
@@ -2031,19 +2292,30 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--use-esmfold",
         action="store_true",
-        help="Option 2: Predict 3D structure automatically via zero-key Meta ESMFold API (only for <= 400 aa).",
+        help="Option 2: Legacy Meta ESMFold API (<= 400 aa; endpoint HTTP 410 since 2026-12-21 -- fails fast to export; use ESMFold2/ColabFold notebook).",
     )
     parser.add_argument(
         "--structure-source",
-        choices=["esmfold", "colabfold", "boltz1", "chai1", "alphafold3_server", "other_open"],
+        choices=list(STRUCTURE_SOURCES),
         default=None,
-        help="Structure predictor source for license provenance (default: auto-inferred, esmfold when --use-esmfold).",
+        help=(
+            "Structure source for license provenance and pLDDT semantics. Default: "
+            "auto-detected only from unambiguous server artefacts (AF3 summary_confidences / "
+            "fold_<job>_model_<n>.cif, ColabFold rank_001 naming, predictor token in filename; "
+            "esmfold when --use-esmfold), otherwise 'unknown'. Unknown source reads no pLDDT "
+            "from B-factors and does not permit docking -- declare the source explicitly. "
+            "alphafold3_server sets docking_permitted=False (non-commercial terms)."
+        ),
     )
     parser.add_argument(
         "--min-favoured-pct",
         type=float,
         default=85.0,
-        help="Minimum Ramachandran Most Favoured %% for PASS status (default: 85.0; >=90%% ideal).",
+        help=(
+            "Minimum Ramachandran Most Favoured %% for PASS status (default: 85.0; >=90%% ideal). "
+            "Wired into fold classification with an 80%% floor; favoured <50%% or disallowed "
+            ">10%% FAILs regardless of this value."
+        ),
     )
     parser.add_argument(
         "--timeout",
@@ -2096,13 +2368,14 @@ def _emit_external_folding_gate(
     print(f"[Step 2.5] Exported AlphaFold 3 JSON -> {af3_json}")
     print(f"[Step 2.5] Lead Construct FASTA ({cid}, {adj_name}, {len(seq)} aa):")
     print(fasta_out.read_text(encoding="utf-8").strip())
-    print("[Step 2.5] Open-License Zero-Key 3D Folding Servers (docking_permitted=True):")
-    print("  1. ColabFold (AlphaFold2, open-license): https://colab.research.google.com/github/sokrypton/ColabFold/blob/main/AlphaFold2.ipynb")
-    print("  2. Boltz-1 / Boltz-2 (MIT license): https://github.com/jwohlwend/boltz")
-    print("  3. Chai-1 (Apache-2.0 / Chai Lab Server): https://lab.chaidiscovery.com/")
-    print("  Note: AlphaFold 3 Server (https://alphafoldserver.com) is non-commercial and sets docking_permitted=False.")
+    print("[Step 2.5] External folding servers & options (authoritative; see SKILL.md):")
+    for _line in external_guidance_lines("step2_5"):
+        print(f"  * {_line}")
+    print("  ColabFold notebook: https://colab.research.google.com/github/sokrypton/ColabFold/blob/main/AlphaFold2.ipynb")
     print(f"[Step 2.5] Resume by passing the downloaded .zip / .pdb / .cif: python scripts/15_structure_validation.py --run-dir {run_dir} --structure-file <path>")
-    return 0
+    print("[Step 2.5] AWAITING_EXTERNAL_STRUCTURE: export complete; "
+          "researcher action required (exit 3, not success).")
+    return EXIT_AWAITING
 
 
 def main() -> int:
@@ -2185,17 +2458,60 @@ def main() -> int:
             if (orig_structure_arg is not None and orig_structure_arg.suffix.lower() == ".zip")
             else structure_input.parent
         )
-        if pae_search_root.exists():
+        # B-06: only files inside an extracted archive are provenance hints;
+        # unrelated files sitting next to a directly-passed structure are not.
+        if (
+            orig_structure_arg is not None
+            and orig_structure_arg.suffix.lower() == ".zip"
+            and pae_search_root.exists()
+        ):
             archive_hint_names.extend(p.name for p in pae_search_root.rglob("*") if p.is_file())
         pae_matrix = load_optional_pae_matrix(pae_search_root)
 
+        # Resolve provenance BEFORE analysis: it decides whether the B-factor
+        # column may be read as pLDDT at all.
+        resolved_structure_source = infer_structure_source(
+            explicit_source=args.structure_source,
+            used_esmfold=bool(args.use_esmfold and not args.structure_file),
+            structure_input=structure_input,
+            af3_confidences=af3_confidences,
+            archive_hint_names=archive_hint_names,
+        )
+        structure_source_explicit = args.structure_source is not None or bool(
+            args.use_esmfold and not args.structure_file
+        )
+
+        # B-06: parse/convert to a temp file and verify exact sequence
+        # identity BEFORE replacing any existing final PDB. A failed ingest
+        # (mismatch, parse error) must leave prior outputs untouched; the
+        # temp file is promoted with os.replace only after verification and
+        # analysis succeed (below, just before the preview figure).
         print(f"[Step 2.5] Parsing 3D structure & converting to docking-ready PDB -> {final_pdb_path} ...", flush=True)
-        model, src_fmt = parse_and_convert_structure(structure_input, final_pdb_path)
-        verify_structure_sequence_match(model, seq)
+        tmp_fd, tmp_name = tempfile.mkstemp(
+            prefix=".step2_5_ingest_", suffix=".pdb", dir=str(structures_dir)
+        )
+        os.close(tmp_fd)
+        tmp_pdb_path = Path(tmp_name)
+        try:
+            model, src_fmt = parse_and_convert_structure(structure_input, tmp_pdb_path)
+            verify_structure_sequence_match(model, seq)
+        except Exception:
+            tmp_pdb_path.unlink(missing_ok=True)
+            raise
 
         print("[Step 2.5] Running backbone dihedral Ramachandran, SASA patch & disulfide scans...", flush=True)
-        residue_rows, stats = analyze_structure_ramachandran_and_plddt(model)
-        plddt_by_res = {int(r["residue_number"]): float(r["plddt"]) for r in residue_rows}
+        residue_rows, stats = analyze_structure_ramachandran_and_plddt(
+            model, structure_source=resolved_structure_source
+        )
+        plddt_by_res: Optional[Dict[int, float]] = (
+            {
+                int(r["residue_number"]): float(r["plddt"])
+                for r in residue_rows
+                if r["plddt"] is not None
+            }
+            if stats["plddt_status"] == "available"
+            else None
+        )
         patch_rows, patch_summary = predict_discontinuous_bcell_patches(
             model,
             plddt_by_res=plddt_by_res,
@@ -2240,44 +2556,59 @@ def main() -> int:
         ptm_val: Optional[float] = None
         if af3_confidences and af3_confidences.get("ptm") is not None:
             ptm_val = float(af3_confidences["ptm"])
+        disordered_fraction: Optional[float]
         if af3_confidences and af3_confidences.get("fraction_disordered") is not None:
             disordered_fraction = round(float(af3_confidences["fraction_disordered"]), 4)
-        else:
+        elif plddt_by_res is not None:
             disordered_fraction = round(
                 sum(1 for r in residue_rows if float(r["plddt"]) < 50.0) / max(1, len(residue_rows)),
                 4,
             )
+        else:
+            # No pLDDT evidence: disordered fraction is unknown (null), not 0.
+            disordered_fraction = None
 
         fold_status, fold_recommendation = classify_4tier_fold_status(
-            mean_plddt=float(stats["mean_plddt"]),
+            mean_plddt=stats["mean_plddt"],
             ptm=ptm_val,
             disordered_fraction=disordered_fraction,
             ramachandran_favored=float(stats["most_favoured_pct"]),
             ca_clashes=int(stats["ca_steric_clashes"]),
             construct_len=len(seq),
             assembly_mode=step23_assembly_mode,
+            disallowed_pct=float(stats["disallowed_pct"]),
+            min_favoured_pct=float(args.min_favoured_pct),
         )
 
-        # BIO-V2-24: Flag discontinuous B-cell patches and disulfide pairs when fold fails confidence
+        # BIO-V2-24 + B-06: patches/disulfides are VALID only on a non-FAIL
+        # fold WITH pLDDT confidence filtering actually applied. A FAIL fold
+        # invalidates them; absent pLDDT leaves them NOT_EVALUATED.
         if fold_status == "FAIL_LOW_CONFIDENCE_FOLD":
             patch_summary["status"] = "INVALIDATED_BY_LOW_CONFIDENCE_FOLD"
             patch_summary["invalidated_by_low_confidence_fold"] = True
             disulfide_summary["status"] = "INVALIDATED_BY_LOW_CONFIDENCE_FOLD"
             disulfide_summary["invalidated_by_low_confidence_fold"] = True
+        elif plddt_by_res is None:
+            patch_summary["status"] = "NOT_EVALUATED_NO_PLDDT"
+            patch_summary["invalidated_by_low_confidence_fold"] = False
+            disulfide_summary["status"] = "NOT_EVALUATED_NO_PLDDT"
+            disulfide_summary["invalidated_by_low_confidence_fold"] = False
         else:
             patch_summary["status"] = "VALID"
             patch_summary["invalidated_by_low_confidence_fold"] = False
             disulfide_summary["status"] = "VALID"
             disulfide_summary["invalidated_by_low_confidence_fold"] = False
 
-        resolved_structure_source = infer_structure_source(
-            explicit_source=args.structure_source,
-            used_esmfold=bool(args.use_esmfold and not args.structure_file),
-            structure_input=structure_input,
-            af3_confidences=af3_confidences,
-            archive_hint_names=archive_hint_names,
-        )
-        docking_permitted = resolved_structure_source != "alphafold3_server"
+        # docking_permitted = licence/provenance permission AND fold not FAIL.
+        # (WARN_FLEXIBLE_CHIMERA keeps licence permission here; Step 2.6 blocks
+        # it via fold_status unless --force-dock-flexible is explicitly passed.)
+        docking_permitted = docking_permitted_for_source(
+            resolved_structure_source, structure_source_explicit
+        ) and fold_status != "FAIL_LOW_CONFIDENCE_FOLD"
+
+        # Sequence identity verified and analysis complete: now promote the
+        # ingested PDB over any previous final PDB (atomic same-dir replace).
+        os.replace(tmp_pdb_path, final_pdb_path)
         preview_renderer = generate_3d_preview_figure(
             pdb_path=final_pdb_path,
             out_png=preview_fig_path,
@@ -2329,7 +2660,14 @@ def main() -> int:
         )
 
         warnings_list: List[str] = []
-        if stats["mean_plddt"] < 70.0:
+        if stats["mean_plddt"] is None:
+            warnings_list.append(
+                f"PLDDT_NOT_APPLICABLE: structure_source='{resolved_structure_source}' does not "
+                f"encode pLDDT in the B-factor column ({stats['plddt_status']}); mean pLDDT is "
+                "null, the fold is capped at CONDITIONAL_REFINABLE, and pLDDT-filtered "
+                "patch/disulfide scans are NOT_EVALUATED_NO_PLDDT."
+            )
+        elif stats["mean_plddt"] < 70.0:
             warnings_list.append(
                 f"Low mean pLDDT ({stats['mean_plddt']} < 70.0; only {stats['pct_residues_plddt_ge_70']}% residues >= 70), "
                 "typical of flexible multi-epitope linker regions."
@@ -2357,10 +2695,28 @@ def main() -> int:
                 "INVALIDATED_BY_LOW_CONFIDENCE_FOLD: Discontinuous B-cell patches and disulfide-pair geometry "
                 "are invalidated due to low-confidence fold."
             )
-        if not docking_permitted:
+        if resolved_structure_source == "unknown":
             warnings_list.append(
-                "LICENSE_GATE: structure_source='alphafold3_server' sets docking_permitted=False (non-commercial server restriction)."
+                "UNKNOWN_STRUCTURE_SOURCE: provenance could not be determined from unambiguous "
+                "server artefacts, so docking_permitted=False and no pLDDT was read from "
+                "B-factors. Re-run with an explicit --structure-source "
+                f"({'|'.join(STRUCTURE_SOURCES)}) declaring where this model came from."
             )
+        if not docking_permitted:
+            if resolved_structure_source == "alphafold3_server":
+                warnings_list.append(
+                    "LICENSE_GATE: structure_source='alphafold3_server' sets docking_permitted=False (non-commercial server restriction)."
+                )
+            elif fold_status == "FAIL_LOW_CONFIDENCE_FOLD":
+                warnings_list.append(
+                    "FOLD_GATE: fold_status='FAIL_LOW_CONFIDENCE_FOLD' sets docking_permitted=False; "
+                    "downstream docking/NMA are hard-blocked."
+                )
+            elif resolved_structure_source != "unknown":
+                warnings_list.append(
+                    f"PROVENANCE_GATE: structure_source='{resolved_structure_source}' "
+                    f"(explicitly_declared={structure_source_explicit}) sets docking_permitted=False."
+                )
 
         run_status = "PASS" if fold_status == "PASS" else ("WARN" if fold_status != "FAIL_LOW_CONFIDENCE_FOLD" else "FAIL")
 
@@ -2376,6 +2732,7 @@ def main() -> int:
             "fold_status": fold_status,
             "fold_recommendation": fold_recommendation,
             "structure_source": resolved_structure_source,
+            "structure_source_explicitly_declared": structure_source_explicit,
             "docking_permitted": docking_permitted,
             "ptm": ptm_val,
             "disordered_fraction": disordered_fraction,
@@ -2394,6 +2751,16 @@ def main() -> int:
                     "(4-region non-Gly/non-Pro classification; Laskowski et al., 1993)"
                 ),
                 "min_favoured_pct": args.min_favoured_pct,
+                "structure_source_explicitly_declared": structure_source_explicit,
+                "plddt_status": stats["plddt_status"],
+                "geometry_gate_thresholds": {
+                    "fail_favoured_below_pct": GEOMETRY_FAIL_MAX_FAVOURED_PCT,
+                    "fail_disallowed_above_pct": GEOMETRY_FAIL_MAX_DISALLOWED_PCT,
+                    "conditional_min_favoured_pct": CONDITIONAL_MIN_FAVOURED_PCT,
+                    "conditional_max_disallowed_pct": CONDITIONAL_MAX_DISALLOWED_PCT,
+                    "pass_max_disallowed_pct": PASS_MAX_DISALLOWED_PCT,
+                    "pass_min_favoured_floor_pct": PASS_MIN_FAVOURED_FLOOR_PCT,
+                },
             },
             "ramachandran_stats": stats,
             "discontinuous_bcell_summary": patch_summary,
@@ -2458,14 +2825,30 @@ def main() -> int:
         update_figure_captions_json(figs_dir, fig_path.name, metrics_payload)
         write_step_summary_markdown(summary_md_path, metrics_payload)
 
+        mean_plddt_text = (
+            f"{stats['mean_plddt']}" if stats["mean_plddt"] is not None
+            else f"not applicable ({stats['plddt_status']})"
+        )
         print(
-            f"[Step 2.5] Completed ({run_status}). {cid}: Most Favoured = {stats['most_favoured_pct']}%, "
+            f"[Step 2.5] Completed ({run_status}). {cid}: fold_status={fold_status}, "
+            f"source={resolved_structure_source}, docking_permitted={docking_permitted}, "
+            f"Most Favoured = {stats['most_favoured_pct']}%, "
             f"Favoured+Allowed = {stats['favoured_plus_allowed_pct']}%, Disallowed = {stats['disallowed_pct']}%, "
-            f"Mean pLDDT = {stats['mean_plddt']} | PDB -> {final_pdb_path}",
+            f"Mean pLDDT = {mean_plddt_text} | PDB -> {final_pdb_path}",
             flush=True,
         )
-        return 0
+        # B-06/B-16: a FAIL fold must not exit 0 -- shell orchestration would
+        # otherwise proceed to docking/NMA on a rejected structure. Metrics
+        # and outputs above are already written for inspection.
+        # WARN/CONDITIONAL folds complete with exit 0.
+        return exit_code_for_status(run_status)
     except Exception as exc:
+        # Remove any unpromoted ingest temp file; prior final PDB untouched.
+        try:
+            for leftover in structures_dir.glob(".step2_5_ingest_*.pdb"):
+                leftover.unlink(missing_ok=True)
+        except Exception:
+            pass
         # ENG-V2-17: Write structured failure metrics before exiting non-zero
         write_stage2_failure_metrics(
             run_dir,

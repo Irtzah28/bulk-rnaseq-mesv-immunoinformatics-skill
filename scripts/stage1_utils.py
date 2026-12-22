@@ -21,9 +21,133 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Sequence
 
+import numpy as np
 import pandas as pd
 
 VALID_VACCINE_CONTEXTS: tuple[str, ...] = ("cancer_taa", "senolytic", "host_surfaceome")
+
+
+class CountValidationError(ValueError):
+    """Raised when a count matrix is not valid raw integer counts.
+
+    Carries the computed ``stats`` dict so callers can stamp the failure
+    into metrics/run_state instead of losing the evidence.
+    """
+
+    def __init__(self, message: str, stats: Dict[str, Any]):
+        super().__init__(message)
+        self.stats = stats
+
+
+def validate_raw_count_matrix(
+    counts_df: pd.DataFrame,
+    *,
+    allow_non_integer: bool = False,
+    context: str = "count matrix",
+) -> tuple[pd.DataFrame, Dict[str, Any]]:
+    """Validate that ``counts_df`` holds raw integer counts; fail closed.
+
+    DESeq2's negative-binomial mean-variance model, size factors and
+    dispersion shrinkage assume raw integer counts proportional to
+    sequencing depth. FPKM/TPM/normalized values have already divided out
+    library size (FPKM also gene length); silently rounding them destroys
+    low-expression signal and fabricates dispersion, invalidating every
+    downstream p-value. This gate therefore refuses non-integer input
+    unless the researcher explicitly opts in with ``allow_non_integer``
+    (for fractional estimated counts, e.g. Salmon/tximport), in which case
+    values are rounded and the returned stats stamp the run as
+    non-publication. Missing/non-numeric, infinite and negative cells are
+    fatal even with the override: a missing value is "not measured", not
+    a measured zero, and is never imputed.
+
+    Returns ``(int_counts_df, stats)``. Raises :class:`CountValidationError`.
+    """
+    numeric = counts_df.apply(pd.to_numeric, errors="coerce")
+    values = numeric.to_numpy(dtype=float)
+    finite = np.isfinite(values)
+    missing_cells = int(np.isnan(values).sum())
+    infinite_cells = int((~finite & ~np.isnan(values)).sum())
+    negative_cells = int((values[finite] < 0).sum()) if finite.any() else 0
+    deviation = np.zeros_like(values)
+    deviation[finite] = np.abs(values[finite] - np.round(values[finite]))
+    non_integer_mask = finite & (deviation > 1e-6)
+    non_integer_cells = int(non_integer_mask.sum())
+    nonzero_cells = int((finite & (values != 0)).sum())
+    col_sums = np.nansum(np.where(finite, values, 0.0), axis=0) if values.size else np.array([])
+    median_col_sum = float(np.median(col_sums)) if col_sums.size else 0.0
+    # Advisory only: TPM columns sum to ~1e6 by construction. Integer TPM
+    # rounded upstream is undetectable here, and shallow raw libraries can
+    # legitimately sum near 1e6, so this never fails a matrix by itself.
+    suspected_tpm = bool(
+        col_sums.size and np.all(np.abs(col_sums - 1e6) / 1e6 < 0.01)
+    )
+    examples: list[Dict[str, Any]] = []
+    if non_integer_cells:
+        rows, cols = np.nonzero(non_integer_mask)
+        for r, c in list(zip(rows, cols))[:5]:
+            examples.append(
+                {
+                    "gene": str(numeric.index[r]),
+                    "sample": str(numeric.columns[c]),
+                    "value": float(values[r, c]),
+                }
+            )
+    stats: Dict[str, Any] = {
+        "was_integer_matrix": non_integer_cells == 0,
+        "non_integer_cells": non_integer_cells,
+        "non_integer_fraction_nonzero": (
+            round(non_integer_cells / nonzero_cells, 6) if nonzero_cells else 0.0
+        ),
+        "missing_or_non_numeric_cells": missing_cells,
+        "infinite_cells": infinite_cells,
+        "negative_cells": negative_cells,
+        "nan_cells_filled": 0,
+        "allow_non_integer_counts": bool(allow_non_integer),
+        "counts_rounded": False,
+        "non_publication": False,
+        "suspected_tpm": suspected_tpm,
+        "median_column_sum": median_col_sum,
+        "max_fractional_deviation": (
+            float(deviation[non_integer_mask].max()) if non_integer_cells else 0.0
+        ),
+        "non_integer_examples": examples,
+    }
+    problems: list[str] = []
+    if missing_cells:
+        problems.append(
+            f"{missing_cells} missing/non-numeric cell(s) (never imputed to zero: "
+            "a missing value is not a measured zero)"
+        )
+    if infinite_cells:
+        problems.append(f"{infinite_cells} infinite cell(s)")
+    if negative_cells:
+        problems.append(f"{negative_cells} negative value(s)")
+    if problems:
+        raise CountValidationError(
+            f"Invalid {context}: " + "; ".join(problems)
+            + ". Raw non-negative integer counts are required.",
+            stats,
+        )
+    if non_integer_cells and not allow_non_integer:
+        hint = (
+            " Column sums are ~1e6, consistent with TPM."
+            if suspected_tpm
+            else " This pattern is consistent with FPKM/TPM/normalized values."
+        )
+        raise CountValidationError(
+            f"Invalid {context}: {non_integer_cells} non-integer cell(s) "
+            f"({stats['non_integer_fraction_nonzero']:.2%} of non-zero cells; "
+            f"examples: {examples}).{hint} DESeq2 requires raw integer counts; "
+            "normalized values must not be rounded and analysed as counts. "
+            "Provide raw counts, or pass --allow-non-integer-counts to round "
+            "fractional estimated counts with outputs stamped non-publication.",
+            stats,
+        )
+    if non_integer_cells:
+        stats["counts_rounded"] = True
+        stats["non_publication"] = True
+        return numeric.round().astype(int), stats
+    return numeric.astype(int), stats
 
 
 def utc_now_iso() -> str:
@@ -121,6 +245,8 @@ def write_failure_metrics(
     cli_args: Dict[str, Any],
     error_url: str = "",
     extra: Dict[str, Any] | None = None,
+    error_class: str = "",
+    phase: str = "",
 ) -> Path:
     """
     Write structured failure metrics JSON (`qc_status: "FAILED"`) and mark `run_state.json`
@@ -143,6 +269,8 @@ def write_failure_metrics(
         "step": step_name,
         "qc_status": "FAILED",
         "error_message": str(error_message),
+        "error_class": str(error_class or (extra or {}).get("error_class") or "code"),
+        "phase": str(phase or (extra or {}).get("phase") or ""),
         "error_url": str(error_url),
         "elapsed_seconds": round(float(elapsed_seconds), 4),
         "warnings": [str(error_message)],
@@ -235,6 +363,36 @@ def collect_reproducibility_manifest(
     return manifest
 
 
+# Columns that describe the experimental condition itself (or a deterministic
+# relabelling of it) can never be a donor/pairing/blocking variable: using
+# one as a pairing column or covariate is collinear with condition (B-10/B-12).
+_CONDITION_DESCRIPTOR_NAMES = {
+    "condition", "group", "treatment", "tissue", "source_name", "source",
+    "diagnosis", "disease", "disease_status", "phenotype", "sample_type",
+    "cell_type", "organ", "genotype", "status", "arm", "cohort_group",
+}
+_CONDITION_LIKE_PAT = re.compile(
+    r"^(condition|group|treatment|diagnosis|disease|phenotype|sample_type|arm)(_|$)", re.I
+)
+
+
+def _is_deterministic_alias(a: pd.Series, b: pd.Series) -> bool:
+    """True when columns a and b induce the identical sample partition.
+
+    Each level of a co-occurs with exactly one level of b and vice versa,
+    so a is a relabelling of b (e.g. tissue tumor/normal vs condition
+    cancer/normal) and carries no independent pairing information.
+    """
+    pairs = pd.DataFrame({"a": a.astype(str).str.strip(), "b": b.astype(str).str.strip()})
+    pairs = pairs[(pairs["a"] != "") & (pairs["b"] != "")]
+    if pairs.empty or pairs["a"].nunique() < 2:
+        return False
+    return bool(
+        (pairs.groupby("a")["b"].nunique() == 1).all()
+        and (pairs.groupby("b")["a"].nunique() == 1).all()
+    )
+
+
 def detect_candidate_pairing_columns(
     meta_df: pd.DataFrame,
     sample_col: str,
@@ -243,16 +401,41 @@ def detect_candidate_pairing_columns(
     """
     Inspect metadata columns for candidate donor/patient/batch pairing variables.
     Returns structured summary with paired_donors vs singleton_donors counts.
+
+    Condition-descriptor columns (tissue, source_name, diagnosis, ...) and
+    columns that are deterministic aliases (identical partition) of the
+    condition/group column are excluded: they are the condition under
+    another name, not a pairing variable (B-10 evidence, Step 0.0).
     """
     n_samples = len(meta_df)
     if n_samples < 4:
         return []
 
+    # Resolve the condition column: explicit, else a condition-like name.
+    cond_col = condition_col if condition_col in meta_df.columns else None
+    if cond_col is None:
+        for col in meta_df.columns:
+            if str(col).lower() in {"condition", "group", "treatment"}:
+                cond_col = col
+                break
+    # Reference partitions a candidate must not merely relabel: the
+    # condition column plus any condition-descriptor column present.
+    alias_refs = [
+        c for c in meta_df.columns
+        if c == cond_col or str(c).lower() in _CONDITION_DESCRIPTOR_NAMES
+        or _CONDITION_LIKE_PAT.search(str(c))
+    ]
+
     candidates: List[Dict[str, Any]] = []
     name_pat = re.compile(r"(patient|donor|subject|pair|individual|case_id|batch|replicate)", re.I)
 
     for col in meta_df.columns:
-        if col == sample_col or col == condition_col or col.lower() in {"title", "sample_id"}:
+        if col == sample_col or col == cond_col or col.lower() in {"title", "sample_id"}:
+            continue
+        if str(col).lower() in _CONDITION_DESCRIPTOR_NAMES or _CONDITION_LIKE_PAT.search(str(col)):
+            continue
+        if any(ref != col and _is_deterministic_alias(meta_df[col], meta_df[ref])
+               for ref in alias_refs):
             continue
         vals = meta_df[col].dropna().astype(str).str.strip()
         vals = vals[vals != ""]
@@ -265,8 +448,8 @@ def detect_candidate_pairing_columns(
         if n_uniq < 2 or n_uniq == n_samples:
             continue
 
-        if condition_col and condition_col in meta_df.columns:
-            ct = pd.crosstab(vals, meta_df.loc[vals.index, condition_col].astype(str).str.strip())
+        if cond_col and cond_col in meta_df.columns:
+            ct = pd.crosstab(vals, meta_df.loc[vals.index, cond_col].astype(str).str.strip())
             paired = int((ct.gt(0).sum(axis=1) >= 2).sum())
             singleton = int(n_uniq - paired)
         else:
