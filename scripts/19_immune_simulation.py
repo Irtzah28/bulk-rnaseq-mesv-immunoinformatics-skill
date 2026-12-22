@@ -40,7 +40,8 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
-from stage2_schema import STAGE2_FILES, attach_stage2_telemetry
+from stage2_schema import STAGE2_FILES, attach_stage2_telemetry, external_guidance_lines
+from exit_codes import EXIT_AWAITING, EXIT_CODE_EPILOG, exit_code_for_status
 
 
 CIMMSIM_URL = "https://cimmsim.iac.rm.cnr.it/"
@@ -246,6 +247,11 @@ def run_phase1_prepare(
 3. Click **Duplicate Injection** twice to create **Injection N. 2** (change Time step to `84`) and **Injection N. 3** (change Time step to `168`), confirming the same vaccine sequence is present in all 3 injections.
 4. Submit the job, download the results (`.zip`/`.tar.gz`, folder of `.png`/`.dat` files, or `.pdf`), and run Phase 2 with `--cimmsim-results <path>` (passing `--sim-volume {sim_volume}`).
 
+## Automation Status (authoritative; see SKILL.md)
+C-ImmSim is account-gated with no headless API: this bundle is prepare-only.
+Sign in yourself (never share credentials in chat; no guest sessions), run the
+parameters above, download the archive, then ingest it. Never fabricate curves.
+
 ## Phase 2 Ingestion Command
 After downloading your C-ImmSim results (`.zip`, `.tar.gz`, folder, or `.pdf`), run:
 ```bash
@@ -303,6 +309,10 @@ python scripts/19_immune_simulation.py --run-dir {run_dir} --sim-volume {sim_vol
             status="AWAITING_USER_GATE",
             summary=f"Phase 1 ready for {cid}; awaiting C-ImmSim results",
         )
+        # B-16: awaiting metrics must exist on disk like every other
+        # awaiting gate (previously gate_meta was built but never written).
+        (metrics_dir / "step2_9_metrics.json").write_text(
+            json.dumps(gate_meta, indent=2), encoding="utf-8")
 
     print(f"[Step 2.9 - Phase 1] C-ImmSim inputs ready for {cid} ({adj_name}, {len(seq)} aa):")
     print(f"  - FASTA:  {fasta_path}")
@@ -311,8 +321,12 @@ python scripts/19_immune_simulation.py --run-dir {run_dir} --sim-volume {sim_vol
     print(f"  - Server: {CIMMSIM_URL}")
     print(f"  - Host HLA: HLA-A={hla['HLA-A']} | HLA-B={hla['HLA-B']} | HLA-DR={hla['HLA-DR']}")
     print(f"  - Params: doses={dose_steps}, steps={sim_steps}, vol={sim_volume}uL, seed={random_seed}, Ag={ag_inject}, Adj={adjuvant_qty} (Vaccine no LPS)")
+    for _line in external_guidance_lines("step2_9"):
+        print(f"  * {_line}")
     print("[Step 2.9 - Phase 1] PAUSED: Submit on C-ImmSim and re-run with --ingest-results <path>.")
-    return 0
+    print("[Step 2.9] AWAITING_CIMMSIM_RESULTS: prepare complete; "
+          "researcher action required (exit 3, not success).")
+    return EXIT_AWAITING
 
 
 def collect_cimmsim_files(src: Path, extract_dir: Path) -> Tuple[List[Path], List[Path], List[Path]]:
@@ -1379,7 +1393,7 @@ def run_phase2_ingest(
     metrics: Dict[str, Any] = {
         "step": "2.9_immune_simulation",
         "step_name": "C-ImmSim Immune Simulation",
-        "status": "PASS",
+        "status": qc_status,
         "qc_status": qc_status,
         "construct_id": cid,
         "adjuvant_name": adj_name,
@@ -1449,7 +1463,7 @@ def run_phase2_ingest(
 
 ## 3. QC Assessment & Transparency Notes
 
-- **Status:** `PASS` (`qc_status`: `PASS` | `{len(all_ingested_panels)}` panels: `A–F` adaptive/cytokines, `G–J` innate/epithelial).
+- **Status:** `{qc_status}` (`qc_status`: `{qc_status}` | `{len(all_ingested_panels)}` panels: `A–F` adaptive/cytokines, `G–J` innate/epithelial).
 - **Warnings:**
 {warnings_md}
 - **Central-Tolerance Caveat:** {CIMMSIM_CENTRAL_TOLERANCE_CAVEAT}
@@ -1463,13 +1477,14 @@ def run_phase2_ingest(
 """,
         encoding="utf-8",
     )
-    print(f"[Step 2.9 — Phase 2] Completed (PASS | {ingestion_mode}): {len(all_ingested_panels)} panels -> {fig_png}")
-    return 0
+    print(f"[Step 2.9 — Phase 2] Completed ({qc_status} | {ingestion_mode}): {len(all_ingested_panels)} panels -> {fig_png}")
+    # WARN (e.g. horizon mismatch) completes with exit 0; never PASS-styled.
+    return exit_code_for_status(qc_status)
 
 
 def main() -> int:
     start_time = time.perf_counter()
-    parser = argparse.ArgumentParser(description="Step 2.9: C-ImmSim Immune Simulation (2-Phase Interactive Workflow).")
+    parser = argparse.ArgumentParser(description="Step 2.9: C-ImmSim Immune Simulation (2-Phase Interactive Workflow).", epilog=EXIT_CODE_EPILOG)
     parser.add_argument("--run-dir", required=True, help="Active run directory (e.g. results/GSE52778_run).")
     parser.add_argument("--construct-id", default=None, help="Optional construct ID override.")
     parser.add_argument("--prepare-simulation", action="store_true", help="Phase 1: Export mature FASTA, parameter sheet, and submission bundle.")

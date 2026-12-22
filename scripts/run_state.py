@@ -22,6 +22,7 @@ from stage1_utils import (
     write_json_atomic,
     write_text_atomic,
 )
+from exit_codes import EXIT_AWAITING, EXIT_CODE_EPILOG, EXIT_FAIL, EXIT_OK
 
 ALLOWED_STATUSES: tuple[str, ...] = (
     "PENDING",
@@ -512,7 +513,12 @@ def write_stage1_handoff(run_dir: Path) -> Dict[str, Any]:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Manage persistent Stage 1 run_state.json & RUN_PROGRESS.md")
+    parser = argparse.ArgumentParser(
+        description="Manage persistent Stage 1 run_state.json & RUN_PROGRESS.md",
+        epilog=EXIT_CODE_EPILOG + " For --status: 1 if any step is "
+        "STALE/FAILED (BLOCKED_STALE_OR_FAILED), else 3 if any step is "
+        "AWAITING_USER_GATE, else 0.",
+    )
     parser.add_argument("--run-dir", required=True, help="Root run directory")
     parser.add_argument("--status", action="store_true", help="Print concise ~15-25 line run status snapshot")
     parser.add_argument("--set-mode", choices=["guided", "autopilot"], help="Set orchestration mode")
@@ -554,6 +560,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         [args.set_mode, args.set_context, args.update_step, args.mark_workaround, args.record_decision, args.write_handoff]
     ):
         print(format_status_snapshot(run_dir))
+        # B-16: --status exit code reflects pipeline state so set -e
+        # orchestration cannot proceed past a blocked/awaiting run.
+        # BLOCKED (STALE/FAILED) = 1 takes precedence over AWAITING = 3.
+        state = load_run_state(run_dir)
+        statuses = [str((v or {}).get("status") or "") for v in state["steps"].values()]
+        if any(s in ("STALE", "FAILED") for s in statuses):
+            return EXIT_FAIL
+        if any(s == "AWAITING_USER_GATE" for s in statuses):
+            return EXIT_AWAITING
+        return EXIT_OK
     return 0
 
 

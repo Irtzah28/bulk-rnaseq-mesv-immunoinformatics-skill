@@ -15,9 +15,14 @@ Supports Two Peer-Reviewed Modes (2-Option Hybrid Architecture):
 
   Option 2 — Researcher-Assisted External Web Servers:
     - Run with --export-template to create step2_1c_external_template.csv and display
-      official server URLs (VaxiJen v2.0, AllerTOP v2.0, ToxinPred).
+      official server guidance (see stage2_schema.EXTERNAL_SERVER_GUIDANCE):
+      VaxiJen v2.0 tumour >=0.4 is manual-browser only (Cloudflare-blocked to
+      automation); ANTIGENpro (SCRATCH, email-delivered) probability >=0.5 is the
+      documented alternative -- a different model, never mix score scales;
+      AllerCatPro 2.0 allergenicity is programmatic-batch OK; ToxinPred2 hybrid
+      toxicity is Non-Toxin at <=0.6.
     - Run with --external-scores <csv> to deterministically ingest user-supplied
-      VaxiJen/AllerTOP/ToxinPred scores with zero fabrication.
+      external scores with zero fabrication (fail-closed identity/verdict checks).
 """
 
 import argparse
@@ -42,7 +47,16 @@ from Bio.Align import PairwiseAligner
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
-from stage2_schema import attach_stage2_telemetry
+from stage2_schema import (
+    attach_stage2_telemetry,
+    derive_gate_status,
+    external_guidance_lines,
+    resolve_antigenicity_threshold,
+    resolve_toxin_threshold,
+    sequence_sha256,
+    validate_exact_id_set,
+)
+from exit_codes import EXIT_AWAITING, EXIT_CODE_EPILOG, exit_code_for_status
 
 # Official Kolaskar & Tongaonkar (1990) FEBS Letters 276:172-174 (IEDB Scale)
 KT_PROPENSITY: dict[str, float] = {
@@ -62,9 +76,10 @@ UNIPROT_TOXIN_STREAM_URL = (
 )
 
 EXTERNAL_SERVERS = {
-    "VaxiJen v2.0 (Antigenicity, Doytchinova & Flower 2007)": "https://www.ddg-pharmfac.net/vaxijen/VaxiJen/VaxiJen.html",
-    "AllerTOP v2.0 (Allergenicity, Dimitrov et al. 2014)": "https://www.ddg-pharmfac.net/AllerTOP/",
-    "ToxinPred (Optional Peptide Toxicity, Gupta et al. 2013)": "https://webs.iiitd.edu.in/raghava/toxinpred/",
+    "VaxiJen v2.0 tumour >=0.4 (antigenicity; MANUAL BROWSER ONLY, Cloudflare-blocked to automation)": "https://www.ddg-pharmfac.net/vaxijen/VaxiJen/VaxiJen.html",
+    "ANTIGENpro via SCRATCH, probability >=0.5 (antigenicity alternative; email-delivered, tick ONLY ANTIGENpro)": "https://scratch.proteomics.igb.uci.edu/",
+    "AllerCatPro 2.0 (allergenicity; programmatic batch OK)": "https://allercatpro.bii.a-star.edu.sg/",
+    "ToxinPred2 hybrid <=0.6 Non-Toxin (toxicity)": "https://webs.iiitd.edu.in/raghava/toxinpred2/",
 }
 
 
@@ -98,14 +113,30 @@ def find_algpred2_exe() -> str | None:
 
 def run_algpred2_batch(
     fasta_entries: list[tuple[str, str]], threshold: float
-) -> dict[str, tuple[float, str]] | None:
+) -> tuple[dict[str, tuple[float, str]] | None, dict[str, Any]]:
     """
-    Run official AlgPred 2.0 (Model 1: Random Forest, pure-Python) as 1st priority.
-    Returns {uid: (score, 'Allergen' | 'Non-Allergen')} or None if unavailable.
+    Run official AlgPred 2.0 (Model 1: Random Forest) as 1st priority.
+
+    AlgPred2 is an OPTIONAL extra (not in requirements.txt): algpred2 1.4's
+    pickled RF model does not load under the pinned scikit-learn 1.10
+    (B-15). Returns (results_or_None, status) where status always records
+    whether it was attempted, its return code, and the tail of its stderr,
+    so a broken/absent tool can never silently masquerade as a completed
+    AlgPred2 screen -- callers stamp the FAO/WHO fallback in the outputs.
     """
+    status: dict[str, Any] = {
+        "tool": "AlgPred 2.0 (optional)", "attempted": False, "ok": False,
+        "returncode": None, "stderr_tail": "", "error": "",
+        "fallback": "FAO/WHO & Codex Alimentarius allergen screen",
+    }
     exe = find_algpred2_exe()
     if not exe:
-        return None
+        status["error"] = "algpred2 CLI not installed (optional extra; see requirements.txt)"
+        print(f"[Step 2.1c] WARNING: {status['error']}; falling back to FAO/WHO. "
+              "This is NOT an AlgPred2 screen.")
+        return None, status
+    status["attempted"] = True
+    status["exe"] = exe
 
     with tempfile.TemporaryDirectory(prefix="algpred2_") as tmpdir:
         tmp = Path(tmpdir)
@@ -118,9 +149,16 @@ def run_algpred2_batch(
         cmd = [exe, "-i", str(in_fa), "-o", str(out_csv), "-m", "1", "-t", str(threshold)]
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+            status["returncode"] = proc.returncode
+            status["stderr_tail"] = (proc.stderr or "").strip()[-2000:]
             if proc.returncode != 0 or not out_csv.exists():
-                print(f"[Step 2.1c] AlgPred 2.0 CLI returned code {proc.returncode}; falling back to FAO/WHO.")
-                return None
+                status["error"] = (f"algpred2 CLI failed (rc={proc.returncode}, "
+                                   f"output_exists={out_csv.exists()})")
+                print(f"[Step 2.1c] WARNING: {status['error']}; falling back to FAO/WHO. "
+                      "This is NOT an AlgPred2 screen.")
+                if status["stderr_tail"]:
+                    print(f"[Step 2.1c] algpred2 stderr (tail):\n{status['stderr_tail']}")
+                return None, status
 
             res_df = pd.read_csv(out_csv)
             cols_lower = {c.lower().strip(): c for c in res_df.columns}
@@ -129,7 +167,11 @@ def run_algpred2_batch(
             pred_col = cols_lower.get("prediction")
 
             if not score_col or not pred_col:
-                return None
+                status["error"] = f"algpred2 output missing score/prediction columns: {list(res_df.columns)}"
+                print(f"[Step 2.1c] WARNING: {status['error']}; falling back to FAO/WHO.")
+                if status["stderr_tail"]:
+                    print(f"[Step 2.1c] algpred2 stderr (tail):\n{status['stderr_tail']}")
+                return None, status
 
             results: dict[str, tuple[float, str]] = {}
             for _, row in res_df.iterrows():
@@ -138,10 +180,20 @@ def run_algpred2_batch(
                 pred_raw = str(row[pred_col]).strip().lower()
                 verdict = "Allergen" if ("allergen" in pred_raw and "non" not in pred_raw) else "Non-Allergen"
                 results[sid] = (round(sc, 4), verdict)
-            return results if results else None
+            if not results:
+                status["error"] = "algpred2 produced zero parseable result rows"
+                print(f"[Step 2.1c] WARNING: {status['error']}; falling back to FAO/WHO.")
+                return None, status
+            status["ok"] = True
+            status["fallback"] = ""
+            return results, status
         except Exception as exc:
-            print(f"[Step 2.1c] AlgPred 2.0 execution error ({exc}); falling back to FAO/WHO.")
-            return None
+            status["error"] = f"algpred2 execution error: {type(exc).__name__}: {exc}"
+            print(f"[Step 2.1c] WARNING: {status['error']}; falling back to FAO/WHO. "
+                  "This is NOT an AlgPred2 screen.")
+            if status["stderr_tail"]:
+                print(f"[Step 2.1c] algpred2 stderr (tail):\n{status['stderr_tail']}")
+            return None, status
 
 
 def download_uniprot_fasta(
@@ -284,6 +336,7 @@ def export_external_template(
         if "parent_gene" in passed_df.columns
         else passed_df["gene"].fillna("").astype(str).str.strip()
     )
+    seq_by_seg = {sid: seq for sid, seq in (fasta_entries or [])}
     tmpl = pd.DataFrame({
         "candidate_id": seg_col,
         "segment_id": seg_col,
@@ -291,10 +344,22 @@ def export_external_template(
         "uniprot_id": passed_df["uniprot_id"].astype(str).str.strip(),
         "gene": passed_df["gene"].fillna("").astype(str).str.strip(),
         "ectodomain_len": passed_df["ectodomain_len"].astype(int),
+        # Identity binding (B-02): ingest verifies these against the exact
+        # segment sequence exported here, so scores from another segment,
+        # protein or stale run cannot clear the gates.
+        "sequence_len": [len(seq_by_seg.get(s, "")) for s in seg_col],
+        "sequence_sha256": [
+            sequence_sha256(seq_by_seg[s]) if s in seq_by_seg else "" for s in seg_col
+        ],
         "antigenicity_score": "",
         "antigen_verdict": "",
+        "antigenicity_method": "",
+        "allergen_score": "",
         "allergen_verdict": "",
+        "allergenicity_method": "",
+        "toxin_score": "",
         "toxin_verdict": "",
+        "toxicity_method": "",
         "tools_used": "",
     })
     tmpl.to_csv(template_path, index=False)
@@ -314,11 +379,17 @@ def export_external_template(
         print(f"     - {name}: {url}")
     print(f"  3. Fill results into:   {template_path}")
     print("     - candidate_id:       pre-filled segment_id key")
-    print("     - antigenicity_score: numeric (e.g., 0.5421; threshold >= 0.4)")
-    print("     - antigen_verdict:    'Antigen' or 'Non-Antigen'")
-    print("     - allergen_verdict:   'Non-Allergen' or 'Allergen'")
-    print("     - toxin_verdict:      'Non-Toxin' or 'Toxin'")
-    print("     - tools_used:         e.g. 'ANTIGENpro;AlgPred2;ToxinPred2'")
+    print("     - antigenicity_score: numeric (VaxiJen tumour >= 0.4, or ANTIGENpro probability >= 0.5; name the model in antigenicity_method, never mix scales)")
+    print("     - antigen_verdict:    'Antigen' or 'Non-Antigen' (must agree with score)")
+    print("     - allergen_score:     AlgPred2 score if used (threshold >= 0.3 = Allergen); AllerCatPro verdict-only rows leave it blank")
+    print("     - allergen_verdict:   'Non-Allergen' or 'Allergen' (must agree with score)")
+    print("     - toxin_score:        ToxinPred2 hybrid score (threshold > 0.6 = Toxin; name it in toxicity_method)")
+    print("     - toxin_verdict:      'Non-Toxin' or 'Toxin' (must agree with score)")
+    print("     - tools_used:         e.g. 'ANTIGENpro;AlgPred2;ToxinPred2' (required for verdict-only rows)")
+    print("     - Do not edit candidate_id/segment_id/sequence_len/sequence_sha256;")
+    print("       ingest rejects duplicate, extra, missing or identity-mismatched rows.")
+    for _line in external_guidance_lines("step2_1c"):
+        print(f"     * {_line}")
     print(
         f"  4. Re-run Step 2.1c:\n"
         f"     python scripts/08_antigen_screening.py --run-dir {template_path.parent.parent} "
@@ -401,10 +472,11 @@ def plot_screening_overview(
     return True
 
 
-def main():
+def main() -> int:
     start_time = time.perf_counter()
     parser = argparse.ArgumentParser(
-        description="Step 2.1c: Parent Ectodomain Antigenicity & Allergenicity Screening (External Export-and-Ingest Engine)."
+        description="Step 2.1c: Parent Ectodomain Antigenicity & Allergenicity Screening (External Export-and-Ingest Engine).",
+        epilog=EXIT_CODE_EPILOG,
     )
     parser.add_argument("--run-dir", required=True, help="Root run directory (5-folder standard)")
     parser.add_argument("--safety-csv", default=None, help="Input CSV from Step 2.1b (auto-detected if omitted)")
@@ -436,7 +508,7 @@ def main():
     )
     parser.add_argument("--kt-threshold", type=float, default=1.0, help="Option 1: Kolaskar-Tongaonkar (1990) antigenicity cutoff (default: 1.0)")
     parser.add_argument("--algpred-threshold", type=float, default=0.3, help="Option 1: AlgPred 2.0 RF allergenicity cutoff (default: 0.3)")
-    parser.add_argument("--vaxijen-threshold", type=float, default=0.4, help="Option 2: VaxiJen v2.0 antigenicity cutoff (default: 0.4)")
+    parser.add_argument("--vaxijen-threshold", type=float, default=0.4, help="Option 2: VaxiJen v2.0 tumour antigenicity cutoff (default: 0.4; ANTIGENpro rows named in antigenicity_method use probability >= 0.5 instead)")
     args = parser.parse_args()
 
     run_dir = Path(args.run_dir)
@@ -509,7 +581,9 @@ def main():
             status="AWAITING_USER_GATE",
         )
         (metrics_dir / "step2_1c_metrics.json").write_text(json.dumps(await_metrics, indent=2), encoding="utf-8")
-        return
+        print("[Step 2.1c] AWAITING_EXTERNAL_SCREENING: export complete; "
+              "researcher action required (exit 3, not success).")
+        return EXIT_AWAITING
 
     # Resolve FASTA keyed by segment_id first (<GENE>_EC1, <GENE>_EC2, ...) with uniprot_id fallback
     fasta_map: dict[str, tuple[str, str]] = {}
@@ -557,14 +631,28 @@ def main():
     ext_verification_summary: dict[str, Any] | None = None
     tools_used_set: set[str] = set()
     fallbacks_used: list[str] = []
+    algpred_status: dict[str, Any] = {"tool": "AlgPred 2.0 (optional)", "attempted": False,
+                                      "ok": False, "error": "not run in this mode"}
 
     def _run_local_safety_dbs():
-        algpred_res_local = run_algpred2_batch(fasta_entries, args.algpred_threshold)
+        nonlocal algpred_status
+        algpred_res_local, algpred_status = run_algpred2_batch(fasta_entries, args.algpred_threshold)
         if algpred_res_local is not None:
             allergen_eng_local = "AlgPred 2.0 Model 1 RF (Sharma et al., Brief Bioinform 2021)"
             fao_res_local = None
         else:
-            allergen_eng_local = "FAO/WHO & Codex Alimentarius (2001/2003) vs UniProtKB Reviewed Allergens (KW-0020)"
+            # Stamp the fallback loudly: log (in run_algpred2_batch), warnings,
+            # fallbacks_used telemetry, metrics algpred2_status, and engine name.
+            reason = algpred_status.get("error") or "unavailable"
+            stderr_tail = (algpred_status.get("stderr_tail") or "").strip().splitlines()
+            stamp = f"FALLBACK (AlgPred2 not used: {reason}"
+            if stderr_tail:
+                stamp += f"; stderr tail: {stderr_tail[-1][:300]}"
+            stamp += ")"
+            warnings_list.append(f"AlgPred2 {stamp}; allergenicity screened by FAO/WHO instead.")
+            fallbacks_used.append(f"algpred2_unavailable_fao_who ({reason})")
+            allergen_eng_local = ("FAO/WHO & Codex Alimentarius (2001/2003) vs UniProtKB "
+                                  f"Reviewed Allergens (KW-0020) [{stamp}]")
             allergen_fasta_local = download_uniprot_allergens(data_dir / "uniprot_reviewed_allergens.fasta")
             fao_res_local = run_fao_who_allergen_screen(fasta_entries, allergen_fasta_local)
 
@@ -577,42 +665,152 @@ def main():
         tox_res_local = run_fao_who_allergen_screen(fasta_entries, toxin_fasta_local)
         return algpred_res_local, fao_res_local, tox_res_local, allergen_eng_local, toxin_eng_local
 
-    def _pick_ext(ext_row: dict[str, Any], keys: tuple[str, ...]) -> str:
-        lower_map = {str(k).strip().lower(): v for k, v in ext_row.items()}
-        for k in keys:
-            v = lower_map.get(k.lower())
-            if v is not None and pd.notna(v):
-                s = str(v).strip()
-                if s and s.lower() not in {"nan", "none", "null", "na", "-"}:
-                    return s
-        return ""
-
     if args.external_scores:
         # ── OPTION 2: Researcher-Supplied External Web-Server Scores ──
         ext_path = Path(args.external_scores)
         if not ext_path.exists():
             sys.exit(f"ERROR: External scores CSV not found: {ext_path}")
         ext_csv_path_str = str(ext_path)
-        ext_df = pd.read_csv(ext_path)
-        ext_lookup_seg: dict[str, dict[str, Any]] = {}
-        for key_col in ("candidate_id", "segment_id"):
-            if key_col in ext_df.columns:
-                ext_df["_seg_k"] = ext_df[key_col].fillna("").astype(str).str.strip().str.upper()
-                for k_val, grp in ext_df[ext_df["_seg_k"] != ""].drop_duplicates(subset=["_seg_k"]).set_index("_seg_k").to_dict(orient="index").items():
-                    ext_lookup_seg.setdefault(k_val, grp)
-        if "uniprot_id" in ext_df.columns:
-            ext_df["uniprot_id"] = ext_df["uniprot_id"].astype(str).str.strip().str.upper()
-            ext_lookup = ext_df.drop_duplicates(subset=["uniprot_id"]).set_index("uniprot_id").to_dict(orient="index")
-        else:
-            ext_lookup = {}
+        ext_df = pd.read_csv(ext_path, dtype=str, keep_default_na=False)
+        ext_df.columns = [str(c).strip() for c in ext_df.columns]
+        lower_cols = {c.lower(): c for c in ext_df.columns}
+
+        def _col(row: dict[str, Any], keys: tuple[str, ...]) -> str:
+            for k in keys:
+                actual = lower_cols.get(k.lower())
+                if actual is not None:
+                    v = str(row.get(actual, "")).strip()
+                    if v and v.lower() not in {"nan", "none", "null", "na", "-"}:
+                        return v
+            return ""
+
+        # Expected identity set: exact segment IDs + sequence hashes (B-02).
+        expected: dict[str, dict[str, Any]] = {}
+        for _, r in passed_df.iterrows():
+            seg_id, parent_gene, gene, uid, fkey = _row_keys(r)
+            seq = fasta_map[fkey][1] if fkey is not None else ""
+            expected[seg_id] = {
+                "row": r, "parent_gene": parent_gene, "gene": gene,
+                "uid": uid, "fkey": fkey, "seq": seq,
+            }
+
+        ingest_errors: list[str] = []
+        ext_by_seg: dict[str, dict[str, Any]] = {}
+        received_ids: list[str] = []
+        for _, erow in ext_df.iterrows():
+            row_d = erow.to_dict()
+            seg = _col(row_d, ("segment_id",))
+            cand = _col(row_d, ("candidate_id",))
+            key = seg or cand
+            if seg and cand and seg != cand:
+                ingest_errors.append(
+                    f"candidate_id '{cand}' != segment_id '{seg}' (identity conflict)"
+                )
+            received_ids.append(key)
+            if key and key not in ext_by_seg:
+                ext_by_seg[key] = row_d
+        ingest_errors += validate_exact_id_set(
+            list(expected), received_ids,
+            label=f"external screening CSV {ext_path.name}",
+            allow_missing=bool(args.fill_missing_local),
+        )
+        hash_col_present = "sequence_sha256" in lower_cols
+        if not hash_col_present:
+            warnings_list.append(
+                "External screening CSV has no sequence_sha256 column; sequence "
+                "identity could not be verified (legacy template). Re-export "
+                "the template to bind scores to exact segment sequences."
+            )
+
+        # Per-gate validated evidence. Verdict/score contradictions, blank
+        # required evidence (without --fill-missing-local), unrecognized
+        # verdicts and identity mismatches are aggregated and fatal: no
+        # output is written on validation failure.
+        gate_specs = {
+            "antigenicity": (
+                ("antigenicity_score", "vaxijen_score", "vaxigen_score"),
+                ("antigenicity_verdict", "antigen_verdict", "vaxijen_verdict", "vaxigen_verdict"),
+                ("antigenicity_method",), args.vaxijen_threshold, "ge",
+            ),
+            "allergenicity": (
+                ("allergen_score", "algpred_score", "allergenicity_score"),
+                ("allergen_verdict", "allergenicity_verdict", "allertop_verdict", "allergenicity_status"),
+                ("allergenicity_method",), args.algpred_threshold, "lt",
+            ),
+            "toxicity": (
+                ("toxin_score", "toxicity_score", "toxinpred_score"),
+                ("toxin_verdict", "toxicity_verdict", "toxicity_status"),
+                ("toxicity_method",), 0.0, "lt",
+            ),
+        }
+        parsed: dict[str, dict[str, Any]] = {}
+        for seg_id, exp in expected.items():
+            ext = ext_by_seg.get(seg_id)
+            if ext is None:
+                continue  # missing row: error above, or local fill below
+            if hash_col_present:
+                got_hash = _col(ext, ("sequence_sha256",)).lower()
+                want_hash = sequence_sha256(exp["seq"]) if exp["seq"] else ""
+                if not got_hash or got_hash != want_hash:
+                    ingest_errors.append(
+                        f"{seg_id}: sequence_sha256 mismatch (scores do not "
+                        "belong to the exported segment sequence)"
+                    )
+            got_len = _col(ext, ("sequence_len",))
+            if got_len:
+                try:
+                    if int(float(got_len)) != len(exp["seq"]):
+                        ingest_errors.append(
+                            f"{seg_id}: sequence_len {got_len} != exported "
+                            f"sequence length {len(exp['seq'])}"
+                        )
+                except ValueError:
+                    ingest_errors.append(f"{seg_id}: non-numeric sequence_len '{got_len}'")
+            tools = _col(ext, ("tools_used",))
+            entry: dict[str, Any] = {"tools_used": tools}
+            for gate, (score_keys, verdict_keys, method_keys, thr, direction) in gate_specs.items():
+                score_raw = _col(ext, score_keys)
+                verdict_raw = _col(ext, verdict_keys)
+                method = _col(ext, method_keys)
+                if gate == "toxicity":
+                    thr = resolve_toxin_threshold(f"{method} {tools}")
+                elif gate == "antigenicity":
+                    thr = resolve_antigenicity_threshold(
+                        method, tools,
+                        vaxijen_threshold=args.vaxijen_threshold)
+                status_g, score_g, err = derive_gate_status(
+                    gate, score_raw=score_raw, verdict_raw=verdict_raw,
+                    threshold=thr, score_passes_when=direction,
+                )
+                if err:
+                    ingest_errors.append(f"{seg_id}: {err}")
+                elif status_g is None and not args.fill_missing_local:
+                    ingest_errors.append(
+                        f"{seg_id}: missing {gate} evidence (blank score and "
+                        "verdict); supply external results or use "
+                        "--fill-missing-local for a labelled local fill"
+                    )
+                elif status_g is not None and score_g is None and not (method or tools):
+                    ingest_errors.append(
+                        f"{seg_id}: {gate} verdict without score requires "
+                        "tools_used/method provenance"
+                    )
+                entry[gate] = {
+                    "status": status_g, "score": score_g,
+                    "verdict_raw": verdict_raw, "method": method,
+                }
+            parsed[seg_id] = entry
+        if ingest_errors:
+            sys.exit(
+                "ERROR: External screening ingest validation failed (fail-closed, "
+                "no outputs written):\n  - " + "\n  - ".join(ingest_errors)
+            )
 
         mode_name = "external_web_servers"
         used_ant_methods: set[str] = set()
         used_alg_methods: set[str] = set()
         used_tox_methods: set[str] = set()
-        ext_ant_count = 0
-        ext_alg_count = 0
-        ext_tox_count = 0
+        ext_ant_count = ext_alg_count = ext_tox_count = 0
 
         algpred_res = fao_res = tox_raw_res = None
         local_alg_eng = "FAO/WHO & Codex Alimentarius (2001/2003) vs UniProtKB Reviewed Allergens (KW-0020)"
@@ -624,79 +822,51 @@ def main():
         active_cutoff = args.vaxijen_threshold
         plot_score_label = "External / Hybrid Antigenicity Score"
 
-        for _, r in passed_df.iterrows():
-            seg_id, parent_gene, gene, uid, fkey = _row_keys(r)
-            seq = fasta_map[fkey][1] if fkey is not None else ""
+        for seg_id, exp in expected.items():
+            r = exp["row"]
+            parent_gene, gene, uid, fkey, seq = (
+                exp["parent_gene"], exp["gene"], exp["uid"], exp["fkey"], exp["seq"],
+            )
             kt_mean, kt_peak = compute_kolaskar_tongaonkar(seq)
+            entry = parsed.get(seg_id)
+            if entry and entry["tools_used"]:
+                for t_tok in [t.strip() for t in entry["tools_used"].replace(",", ";").split(";") if t.strip()]:
+                    tools_used_set.add(t_tok)
 
-            ext = ext_lookup_seg.get(seg_id.upper()) or ext_lookup.get(uid.upper())
-            v_score = np.nan
-            ant_verdict = "UNVERIFIED"
-            all_score = np.nan
-            all_verdict = "UNVERIFIED"
-            all_detail = "External web server"
-            tox_score_val = ""
-            tox_verdict = "NOT_EVALUATED"
-            tox_detail = ""
-            ant_from_ext = False
+            def _gate(gate: str):
+                return entry[gate] if entry else {"status": None, "score": None, "method": ""}
 
-            if ext:
-                raw_tools = _pick_ext(ext, ("tools_used",))
-                if raw_tools:
-                    for t_tok in [t.strip() for t in raw_tools.replace(",", ";").split(";") if t.strip()]:
-                        tools_used_set.add(t_tok)
-                raw_v = _pick_ext(ext, ("antigenicity_score", "vaxijen_score", "vaxigen_score"))
-                raw_av = _pick_ext(ext, ("antigenicity_verdict", "antigen_verdict", "vaxijen_verdict", "vaxigen_verdict"))
-                raw_am = _pick_ext(ext, ("antigenicity_method",))
-                if raw_v:
-                    try:
-                        v_score = round(float(raw_v), 4)
-                        ant_from_ext = True
-                        ext_ant_count += 1
-                        used_ant_methods.add(raw_am or "External Antigenicity Server")
-                        if raw_av:
-                            av_l = raw_av.lower()
-                            ant_verdict = "Non-Antigen" if "non" in av_l else ("Antigen" if "antigen" in av_l else ("Antigen" if v_score >= args.vaxijen_threshold else "Non-Antigen"))
-                        else:
-                            ant_verdict = "Antigen" if v_score >= args.vaxijen_threshold else "Non-Antigen"
-                    except ValueError:
-                        warnings_list.append(f"{gene or uid}: Invalid external antigenicity_score '{raw_v}'.")
+            ant_g, alg_g, tox_g = _gate("antigenicity"), _gate("allergenicity"), _gate("toxicity")
+            ant_from_ext = ant_g["status"] is not None
+            v_score = round(ant_g["score"], 4) if ant_g["score"] is not None else np.nan
+            ant_verdict = (
+                "Antigen" if ant_g["status"] == "PASS"
+                else "Non-Antigen" if ant_g["status"] == "FAIL" else "UNVERIFIED"
+            )
+            if ant_from_ext:
+                ext_ant_count += 1
+                used_ant_methods.add(ant_g["method"] or "External Antigenicity Server")
+            all_score = round(alg_g["score"], 4) if alg_g["score"] is not None else np.nan
+            all_verdict = (
+                "Non-Allergen" if alg_g["status"] == "PASS"
+                else "Allergen" if alg_g["status"] == "FAIL" else "UNVERIFIED"
+            )
+            all_detail = alg_g["method"] or "External web server"
+            if alg_g["status"] is not None:
+                ext_alg_count += 1
+                used_alg_methods.add(alg_g["method"] or "External Allergenicity Server")
+            tox_score_val = tox_g["score"] if tox_g["score"] is not None else ""
+            tox_verdict = (
+                "Non-Toxin" if tox_g["status"] == "PASS"
+                else "Toxin" if tox_g["status"] == "FAIL" else "NOT_EVALUATED"
+            )
+            tox_detail = tox_g["method"] or ""
+            if tox_g["status"] is not None:
+                ext_tox_count += 1
+                used_tox_methods.add(tox_g["method"] or "External Toxicity Server")
 
-                raw_a = _pick_ext(ext, ("allergen_verdict", "allergenicity_verdict", "allertop_verdict", "allergenicity_status"))
-                raw_as = _pick_ext(ext, ("allergen_score", "algpred_score", "allergenicity_score"))
-                raw_alm = _pick_ext(ext, ("allergenicity_method",))
-                if raw_as:
-                    try:
-                        all_score = round(float(raw_as), 4)
-                    except ValueError:
-                        all_score = np.nan
-                if raw_a:
-                    a_str = raw_a.lower()
-                    all_verdict = "Non-Allergen" if "non" in a_str else ("Allergen" if ("allergen" in a_str or "fail" in a_str) else "UNVERIFIED")
-                    if all_verdict != "UNVERIFIED":
-                        ext_alg_count += 1
-                        used_alg_methods.add(raw_alm or "External Allergenicity Server")
-                        all_detail = f"{raw_alm or 'External server'}" + (f" (score={all_score})" if not pd.isna(all_score) else "")
-                elif not pd.isna(all_score):
-                    all_verdict = "Allergen" if float(all_score) >= args.algpred_threshold else "Non-Allergen"
-                    ext_alg_count += 1
-                    used_alg_methods.add(raw_alm or "AlgPred 2.0 (External)")
-                    all_detail = f"{raw_alm or 'AlgPred 2.0'} (score={all_score}, cutoff<{args.algpred_threshold})"
-
-                raw_t = _pick_ext(ext, ("toxicity_verdict", "toxin_verdict", "toxicity_status"))
-                raw_ts = _pick_ext(ext, ("toxicity_score", "toxinpred_score"))
-                raw_tm = _pick_ext(ext, ("toxicity_method",))
-                if raw_ts:
-                    tox_score_val = raw_ts
-                if raw_t:
-                    t_str = raw_t.lower()
-                    tox_verdict = "Non-Toxin" if "non" in t_str else ("Toxin" if ("tox" in t_str or "fail" in t_str) else "UNVERIFIED")
-                    if tox_verdict != "UNVERIFIED":
-                        ext_tox_count += 1
-                        used_tox_methods.add(raw_tm or "External Toxicity Server")
-                        tox_detail = f"{raw_tm or 'External server'}" + (f" (score={raw_ts})" if raw_ts else "")
-
-            # Deterministic local fallback for missing rows or timed-out metrics when --fill-missing-local is set
+            # Explicit local fill for missing rows/cells only; duplicates,
+            # extras, contradictions and identity mismatches already failed.
             if args.fill_missing_local:
                 if ant_verdict == "UNVERIFIED":
                     v_score = kt_mean
@@ -718,8 +888,6 @@ def main():
                         tox_verdict = "Toxin" if tox_hit["allergen_verdict"] == "Allergen" else "Non-Toxin"
                         tox_detail = f"{tox_hit['allergen_match_detail']} [Local Fallback]"
                     used_tox_methods.add(local_tox_eng)
-            elif not ext:
-                warnings_list.append(f"{gene or uid}: Missing from external scores CSV ({ext_path.name}).")
 
             reasons = []
             ant_cutoff_used = args.vaxijen_threshold if ant_from_ext else args.kt_threshold
@@ -727,8 +895,9 @@ def main():
                 reasons.append(f"Antigenicity={ant_verdict} (score={v_score}, cutoff>={ant_cutoff_used})")
             if all_verdict != "Non-Allergen":
                 reasons.append(f"Allergenicity={all_verdict}")
-            if tox_verdict == "Toxin":
-                reasons.append("Toxicity=Toxin")
+            # Fail closed (B-02): unevaluated toxicity can never PASS.
+            if tox_verdict != "Non-Toxin":
+                reasons.append(f"Toxicity={tox_verdict}")
 
             status = "PASS" if not reasons else "FAIL"
             row_dict = {
@@ -739,6 +908,7 @@ def main():
                 "ensembl_gene_id": str(r.get("ensembl_gene_id", "")),
                 "ectodomain_len": int(r.get("ectodomain_len", len(seq))),
                 "safety_tier": str(r.get("safety_tier", "")) if pd.notna(r.get("safety_tier")) else "",
+                "caution_override": bool(r.get("caution_override")) if "caution_override" in passed_df.columns and pd.notna(r.get("caution_override")) else False,
                 "max_vital_ntpm": float(r["max_vital_ntpm"]) if pd.notna(r.get("max_vital_ntpm")) else np.nan,
                 "tier2_max_ntpm": float(r["tier2_max_ntpm"]) if pd.notna(r.get("tier2_max_ntpm")) else np.nan,
                 "priority_score": float(r["priority_score"]) if pd.notna(r.get("priority_score")) else np.nan,
@@ -754,7 +924,11 @@ def main():
                 "toxicity_verdict": tox_verdict,
                 "toxicity_detail": tox_detail,
                 "status": status,
-                "reason": "Passed external/hybrid antigenicity, allergenicity & toxicity screening" if status == "PASS" else "; ".join(reasons),
+                "reason": (
+                    "Passed antigenicity, allergenicity & toxicity screening "
+                    "(all three gates evaluated; external/hybrid evidence)"
+                    if status == "PASS" else "; ".join(reasons)
+                ),
             }
             if has_glyc_shield:
                 row_dict["glyc_shield_flag"] = r.get("glyc_shield_flag")
@@ -770,10 +944,12 @@ def main():
 
         antigen_engine = " + ".join(sorted(used_ant_methods)) if used_ant_methods else "External Antigenicity Server"
         allergen_engine = " + ".join(sorted(used_alg_methods)) if used_alg_methods else "External Allergenicity Server"
-        toxicity_engine = " + ".join(sorted(used_tox_methods)) if used_tox_methods else "External Toxicity Server"
+        toxicity_engine = " + ".join(sorted(used_tox_methods)) if used_tox_methods else "NOT_EVALUATED"
         ext_verification_summary = {
             "external_scores_csv": ext_csv_path_str,
-            "rows_in_external_csv": len(ext_lookup_seg) or len(ext_lookup),
+            "rows_in_external_csv": int(len(ext_df)),
+            "expected_candidates": len(expected),
+            "sequence_identity_verified": bool(hash_col_present),
             "external_antigenicity_applied": ext_ant_count,
             "external_allergenicity_applied": ext_alg_count,
             "external_toxicity_applied": ext_tox_count,
@@ -842,6 +1018,7 @@ def main():
                 "ensembl_gene_id": str(r.get("ensembl_gene_id", "")),
                 "ectodomain_len": int(r.get("ectodomain_len", len(seq))),
                 "safety_tier": str(r.get("safety_tier", "")) if pd.notna(r.get("safety_tier")) else "",
+                "caution_override": bool(r.get("caution_override")) if "caution_override" in passed_df.columns and pd.notna(r.get("caution_override")) else False,
                 "max_vital_ntpm": float(r["max_vital_ntpm"]) if pd.notna(r.get("max_vital_ntpm")) else np.nan,
                 "tier2_max_ntpm": float(r["tier2_max_ntpm"]) if pd.notna(r.get("tier2_max_ntpm")) else np.nan,
                 "priority_score": float(r["priority_score"]) if pd.notna(r.get("priority_score")) else np.nan,
@@ -912,9 +1089,12 @@ def main():
 
     # Export Deterministic step2_1c_metrics.json
     n_passed = len(passed_fasta_entries)
-    qc_status = "PASS" if n_passed >= 1 else "WARN"
+    # B-16: zero candidates passing screening is a progression FAIL (exit 1).
+    qc_status = "PASS" if n_passed >= 1 else "FAIL"
     if n_passed == 0:
-        warnings_list.append("0 ectodomains passed Step 2.1c antigenicity & allergenicity screening.")
+        warnings_list.append(
+            "FAIL: 0 ectodomains passed Step 2.1c antigenicity & allergenicity "
+            "screening; downstream curation has no input.")
 
     params_dict: dict[str, Any] = {
         "kt_threshold": args.kt_threshold,
@@ -954,6 +1134,9 @@ def main():
             "figures": fig_list,
         },
         "warnings": warnings_list,
+        # B-15: AlgPred2 attempted/ok/rc/stderr always recorded, so a broken
+        # optional tool cannot masquerade as a completed AlgPred2 screen.
+        "algpred2_status": algpred_status,
     }
     if ext_verification_summary is not None:
         metrics["external_server_verification"] = ext_verification_summary
@@ -977,7 +1160,8 @@ def main():
     print(f"  - FASTA:   {fasta_out}")
     print(f"  - Metrics: {metrics_path}")
     print(f"[NEXT] Refresh Stage 2 Dashboard: python scripts/stage2_report_builder.py --run-dir {run_dir}")
+    return exit_code_for_status(qc_status)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

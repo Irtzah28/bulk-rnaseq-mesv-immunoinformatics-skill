@@ -52,6 +52,7 @@ if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
 from stage2_schema import STAGE2_FILES, attach_stage2_telemetry, write_stage2_failure_metrics
+from exit_codes import EXIT_CODE_EPILOG, exit_code_for_status
 
 
 UNIPROT_ENTRY_URL = "https://rest.uniprot.org/uniprotkb/{accession}.json"
@@ -1406,7 +1407,8 @@ def write_step_summary_markdown(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Step 2.3: Dynamic Multi-Epitope Subunit Vaccine (MESV) Construct Assembly."
+        description="Step 2.3: Dynamic Multi-Epitope Subunit Vaccine (MESV) Construct Assembly.",
+        epilog=EXIT_CODE_EPILOG,
     )
     parser.add_argument(
         "--run-dir",
@@ -1737,9 +1739,10 @@ def main() -> int:
                 f"and {js['junction_toxin_hits']} toxin window hit(s)."
             )
 
-    run_status = "PASS" if len(arch_rows) >= 1 else "WARN"
+    # B-16: zero constructs assembled = progression FAIL (exit 1).
+    run_status = "PASS" if len(arch_rows) >= 1 else "FAIL"
     if len(arch_rows) == 0:
-        warnings_list.append("0 MESV constructs assembled.")
+        warnings_list.append("FAIL: 0 MESV constructs assembled; evaluation has no input.")
     metrics_payload = {
         "step": "2.3_construct_assembly",
         "step_name": "MESV Construct Assembly & Domain Architecture",
@@ -1823,7 +1826,7 @@ def main() -> int:
         f"| FASTA -> {fasta_path}",
         flush=True,
     )
-    return 0
+    return exit_code_for_status(run_status)
 
 
 if __name__ == "__main__":

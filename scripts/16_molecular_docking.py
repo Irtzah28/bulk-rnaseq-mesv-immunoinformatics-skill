@@ -86,7 +86,8 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
-from stage2_schema import STAGE2_FILES, attach_stage2_telemetry, write_stage2_failure_metrics
+from stage2_schema import STAGE2_FILES, attach_stage2_telemetry, external_guidance_lines, write_stage2_failure_metrics
+from exit_codes import EXIT_AWAITING, EXIT_CODE_EPILOG
 
 
 RCSB_PDB_URL = "https://files.rcsb.org/download/{pdb_id}.pdb"
@@ -274,7 +275,9 @@ def match_sequence_to_step23_fasta(
     _flush()
 
     for cid, adj, s in records:
-        if q == s or (len(q) >= 30 and (q in s or s in q)):
+        # Exact identity only (B-05): substring containment previously let a
+        # truncated/embedded sequence claim a construct identity.
+        if q == s:
             return cid, adj, s
     return None
 
@@ -471,6 +474,7 @@ AA3TO1: Dict[str, str] = {
     "GLN": "Q", "GLU": "E", "GLY": "G", "HIS": "H", "ILE": "I",
     "LEU": "L", "LYS": "K", "MET": "M", "PHE": "F", "PRO": "P",
     "SER": "S", "THR": "T", "TRP": "W", "TYR": "Y", "VAL": "V",
+    "MSE": "M", "SEC": "U",
 }
 
 
@@ -482,6 +486,184 @@ def _chain_sequence(chain: Any) -> str:
     )
 
 
+class IdentityMismatchError(ValueError):
+    """Raised when a docked complex cannot be verified against expected sequences (B-05)."""
+
+
+def protein_chain_sequences(model: Any) -> Dict[str, str]:
+    """Map chain ID -> one-letter sequence for protein chains in a model."""
+    out: Dict[str, str] = {}
+    for chain in model.get_chains():
+        seq = _chain_sequence(chain)
+        if seq:
+            cid = str(chain.id).strip()
+            if cid in out:
+                raise IdentityMismatchError(
+                    f"FAIL_IDENTITY_MISMATCH: duplicate protein chain ID '{cid}' in docked complex"
+                )
+            out[cid] = seq
+    return out
+
+
+def validate_pdb_not_concatenated(path: Path) -> None:
+    """Reject concatenated PDB files (B-05).
+
+    A file made by concatenating receptor + ligand PDBs contains more than
+    one ``END`` record; Biopython stops at the first ``END``, silently
+    dropping every later chain. That is exactly how MD-2 was once
+    misassigned as the vaccine. Fail closed instead of parsing a prefix.
+    """
+    end_count = 0
+    atom_after_end = False
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        rec = line[:6].strip()
+        if rec == "END":
+            end_count += 1
+        elif rec in {"ATOM", "HETATM"} and end_count > 0:
+            atom_after_end = True
+    if end_count > 1 or atom_after_end:
+        raise IdentityMismatchError(
+            f"FAIL_IDENTITY_MISMATCH: {path.name} looks like concatenated PDB files "
+            f"({end_count} END record(s), atoms after END: {atom_after_end}). "
+            "Parsers stop at the first END and would silently drop chains. "
+            "Provide a single docked-complex PDB with one END record."
+        )
+
+
+def pdb_chain_sequences(path: Path) -> Dict[str, str]:
+    """Parse a PDB/CIF file and return {chain_id: sequence} for protein chains."""
+    if PDBParser is None or MMCIFParser is None:
+        raise ImportError(f"Biopython.PDB is required for Step 2.6: {BIOPYTHON_PDB_ERR}")
+    if path.suffix.lower() in {".pdb", ".ent"}:
+        validate_pdb_not_concatenated(path)
+    parser = MMCIFParser(QUIET=True) if path.suffix.lower() in {".cif", ".mmcif"} else PDBParser(QUIET=True)
+    structure = parser.get_structure("IDENTITY", str(path))
+    model = next(structure.get_models())
+    return protein_chain_sequences(model)
+
+
+def _parse_chain_arg(raw: Optional[str]) -> List[str]:
+    return [c.strip() for c in (raw or "").split(",") if c.strip()]
+
+
+def verify_complex_identity(
+    model: Any,
+    expected_vaccine_seq: str,
+    expected_receptor_seqs: Optional[Sequence[str]] = None,
+    receptor_chains_arg: Optional[str] = None,
+    ligand_chains_arg: Optional[str] = None,
+) -> Tuple[List[str], List[str], Dict[str, Any]]:
+    """Verify docked-complex chain identity by exact sequence (B-05).
+
+    The vaccine must be exactly one chain whose sequence equals the expected
+    construct sequence (adjuvant/linkers/tags included, as exported in
+    Step 2.3). Remaining chains must match the prepared receptor chain
+    sequences as a multiset (server relabelling allowed; extra, missing, or
+    substituted chains are not). Explicit --receptor-chains/--ligand-chains
+    are labels to validate, never a bypass. No length-proximity or
+    8-mer-overlap guessing: identity is exact or it fails.
+    """
+    chain_seqs = protein_chain_sequences(model)
+    if len(chain_seqs) < 2:
+        raise IdentityMismatchError(
+            "FAIL_IDENTITY_MISMATCH: docked complex must contain at least 2 protein "
+            f"chains (receptor + vaccine); found {sorted(chain_seqs)} with lengths "
+            f"{ {c: len(s) for c, s in chain_seqs.items()} }."
+        )
+    if not expected_vaccine_seq:
+        raise IdentityMismatchError(
+            "FAIL_IDENTITY_MISMATCH: expected vaccine construct sequence is unavailable; "
+            "cannot verify docked-complex identity."
+        )
+    expected_vaccine_seq = re.sub(r"\s+", "", expected_vaccine_seq).upper()
+    all_ids = sorted(chain_seqs)
+    rec_arg = _parse_chain_arg(receptor_chains_arg)
+    lig_arg = _parse_chain_arg(ligand_chains_arg)
+
+    if rec_arg or lig_arg:
+        for label, ids in (("receptor", rec_arg), ("ligand", lig_arg)):
+            unknown = [c for c in ids if c not in chain_seqs]
+            if unknown:
+                raise IdentityMismatchError(
+                    f"FAIL_IDENTITY_MISMATCH: --{label}-chains names chain(s) {unknown} "
+                    f"not present in complex (present: {all_ids})."
+                )
+            if len(set(ids)) != len(ids):
+                raise IdentityMismatchError(
+                    f"FAIL_IDENTITY_MISMATCH: --{label}-chains contains duplicates: {ids}."
+                )
+        if rec_arg and lig_arg:
+            if set(rec_arg) & set(lig_arg):
+                raise IdentityMismatchError(
+                    "FAIL_IDENTITY_MISMATCH: --receptor-chains and --ligand-chains overlap: "
+                    f"{sorted(set(rec_arg) & set(lig_arg))}."
+                )
+            if set(rec_arg) | set(lig_arg) != set(all_ids):
+                raise IdentityMismatchError(
+                    "FAIL_IDENTITY_MISMATCH: --receptor-chains + --ligand-chains must cover "
+                    f"all protein chains {all_ids}; got receptor={rec_arg}, ligand={lig_arg}."
+                )
+            rec_chains, lig_chains = rec_arg, lig_arg
+        elif lig_arg:
+            lig_chains = lig_arg
+            rec_chains = [c for c in all_ids if c not in lig_chains]
+        else:
+            rec_chains = rec_arg
+            lig_chains = [c for c in all_ids if c not in rec_chains]
+    else:
+        exact = [c for c in all_ids if chain_seqs[c] == expected_vaccine_seq]
+        if len(exact) != 1:
+            raise IdentityMismatchError(
+                "FAIL_IDENTITY_MISMATCH: expected exactly one chain exactly matching the "
+                f"vaccine construct sequence ({len(expected_vaccine_seq)} aa); found "
+                f"{len(exact)} exact match(es) among chains "
+                f"{ {c: len(chain_seqs[c]) for c in all_ids} }. Refusing to guess chain "
+                "identity by length or partial overlap."
+            )
+        lig_chains = exact
+        rec_chains = [c for c in all_ids if c != exact[0]]
+
+    if len(lig_chains) != 1:
+        raise IdentityMismatchError(
+            f"FAIL_IDENTITY_MISMATCH: vaccine must be exactly one chain; got {lig_chains}."
+        )
+    if not rec_chains:
+        raise IdentityMismatchError(
+            "FAIL_IDENTITY_MISMATCH: no receptor chains remain after assigning the vaccine chain."
+        )
+    lig_seq = chain_seqs[lig_chains[0]]
+    if lig_seq != expected_vaccine_seq:
+        raise IdentityMismatchError(
+            f"FAIL_IDENTITY_MISMATCH: chain {lig_chains[0]} labelled as vaccine does not "
+            f"match the expected construct sequence (chain length {len(lig_seq)} aa vs "
+            f"expected {len(expected_vaccine_seq)} aa). Refusing to compute interface "
+            "metrics or binding affinity for a misidentified chain."
+        )
+    receptor_verified = False
+    if expected_receptor_seqs is not None:
+        got = Counter(chain_seqs[c] for c in rec_chains)
+        want = Counter(re.sub(r"\s+", "", s).upper() for s in expected_receptor_seqs)
+        if got != want:
+            raise IdentityMismatchError(
+                "FAIL_IDENTITY_MISMATCH: receptor chain sequences do not match the prepared "
+                f"receptor (complex receptor chain lengths "
+                f"{sorted(len(chain_seqs[c]) for c in rec_chains)} vs prepared receptor "
+                f"chain lengths {sorted(len(s) for s in want.elements())}). Extra, missing, "
+                "or substituted receptor chains are not allowed."
+            )
+        receptor_verified = True
+    details: Dict[str, Any] = {
+        "identity_verified": True,
+        "vaccine_identity_verified": True,
+        "receptor_identity_verified": receptor_verified,
+        "vaccine_chain": lig_chains[0],
+        "receptor_chains_verified": list(rec_chains),
+        "chain_lengths": {c: len(chain_seqs[c]) for c in all_ids},
+        "expected_vaccine_length_aa": len(expected_vaccine_seq),
+    }
+    return list(rec_chains), list(lig_chains), details
+
+
 def detect_receptor_and_ligand_chains(
     model: Any,
     expected_vaccine_len: int,
@@ -490,70 +672,125 @@ def detect_receptor_and_ligand_chains(
     hinted_ligand_chains: Optional[Sequence[str]] = None,
     expected_vaccine_seq: Optional[str] = None,
 ) -> Tuple[List[str], List[str]]:
-    """Determines which chains belong to the TLR4 receptor vs. the MESV vaccine construct."""
-    protein_chains: List[Tuple[str, int]] = []
-    chain_seqs: Dict[str, str] = {}
-    for chain in model.get_chains():
-        n_res = sum(1 for r in chain.get_residues() if r.id[0] == " ")
-        if n_res > 0:
-            cid = str(chain.id).strip()
-            protein_chains.append((cid, n_res))
-            chain_seqs[cid] = _chain_sequence(chain)
+    """Backward-compatible wrapper: exact-sequence identity or fail (B-05).
 
-    if len(protein_chains) < 2:
-        raise RuntimeError(
-            f"Docked complex must contain at least 2 protein chains (Receptor + Vaccine); "
-            f"found {len(protein_chains)}: {protein_chains}."
+    Length-proximity, 8-mer-overlap, HDOCK-hint, and last-chain fallbacks were
+    removed; they misassigned receptor chains as the vaccine.
+    """
+    if not expected_vaccine_seq:
+        raise IdentityMismatchError(
+            "FAIL_IDENTITY_MISMATCH: expected vaccine sequence required for chain "
+            "assignment; length/hint-based guessing is disabled."
         )
+    rec, lig, _ = verify_complex_identity(
+        model,
+        expected_vaccine_seq,
+        expected_receptor_seqs=None,
+        receptor_chains_arg=receptor_chains_arg,
+        ligand_chains_arg=ligand_chains_arg,
+    )
+    return rec, lig
 
-    all_ids = [cid for cid, _ in protein_chains]
 
-    if receptor_chains_arg and ligand_chains_arg:
-        rec = [c.strip() for c in receptor_chains_arg.split(",") if c.strip()]
-        lig = [c.strip() for c in ligand_chains_arg.split(",") if c.strip()]
-        return rec, lig
-    if ligand_chains_arg:
-        lig = [c.strip() for c in ligand_chains_arg.split(",") if c.strip()]
-        rec = [c for c in all_ids if c not in lig]
-        return rec, lig
-    if receptor_chains_arg:
-        rec = [c.strip() for c in receptor_chains_arg.split(",") if c.strip()]
-        lig = [c for c in all_ids if c not in rec]
-        return rec, lig
+def read_fasta_records(fasta_path: Path) -> List[Tuple[str, str, str]]:
+    """Return [(construct_id, adjuvant_name, sequence)] from a Step 2.3 FASTA."""
+    if not fasta_path.exists():
+        return []
+    records: List[Tuple[str, str, str]] = []
+    cur_header: Optional[str] = None
+    cur_seq: List[str] = []
 
-    # 1. Explicit HDOCK HEADER lig_ / TER-split ligand chain hint
-    if hinted_ligand_chains:
-        lig = [c for c in hinted_ligand_chains if c in all_ids]
-        rec = [c for c in all_ids if c not in lig]
-        if lig and rec:
-            return rec, lig
+    def _flush() -> None:
+        if cur_header is None:
+            return
+        seq = re.sub(r"\s+", "", "".join(cur_seq)).upper()
+        if not seq:
+            return
+        parts = cur_header.split("|")
+        cid = parts[0].strip()
+        adj = "Unknown"
+        for tok in parts[1:]:
+            if tok.startswith("adjuvant="):
+                adj = tok.split("=", 1)[1].strip()
+        records.append((cid, adj, seq))
 
-    # 2. Sequence 8-mer overlap match against expected vaccine construct sequence
-    if expected_vaccine_seq and len(expected_vaccine_seq) >= 12:
-        vac_8mers = {expected_vaccine_seq[i : i + 8] for i in range(len(expected_vaccine_seq) - 7)}
-        best_cid = ""
-        best_hits = 0
-        for cid in all_ids:
-            cseq = chain_seqs.get(cid, "")
-            if len(cseq) < 8:
-                continue
-            hits = sum(1 for i in range(len(cseq) - 7) if cseq[i : i + 8] in vac_8mers)
-            if hits > best_hits:
-                best_hits = hits
-                best_cid = cid
-        if best_cid and best_hits >= 10:
-            rec = [c for c in all_ids if c != best_cid]
-            return rec, [best_cid]
+    for line in fasta_path.read_text(encoding="utf-8-sig").splitlines():
+        st = line.strip()
+        if not st:
+            continue
+        if st.startswith(">"):
+            _flush()
+            cur_header = st[1:]
+            cur_seq = []
+        else:
+            cur_seq.append(st)
+    _flush()
+    return records
 
-    # 3. Fallback: pick the chain whose residue count is closest to expected_vaccine_len
-    if expected_vaccine_len > 0:
-        best_lig = min(protein_chains, key=lambda item: abs(item[1] - expected_vaccine_len))[0]
-        rec = [c for c in all_ids if c != best_lig]
-        return rec, [best_lig]
 
-    # 4. Last chain convention
-    return all_ids[:-1], [all_ids[-1]]
+def resolve_expected_vaccine_sequence(
+    cid: Optional[str],
+    tables_dir: Path,
+    seqs_dir: Path,
+    structures_dir: Path,
+    vaccine_pdb_arg: Optional[str] = None,
+) -> Tuple[Optional[str], Dict[str, str]]:
+    """Cross-check expected construct sequence across independent sources (B-05).
 
+    Sources: Step 2.3 components CSV (for ``cid``), Step 2.3 constructs FASTA
+    (for ``cid``), and the prepared ligand PDB. Any disagreement fails closed.
+    Returns (sequence_or_None, {source: sequence}); None only when ``cid`` is
+    unknown and no ligand PDB exists, so the caller can try exact chain
+    matching against the FASTA.
+    """
+    sources: Dict[str, str] = {}
+    if cid:
+        comp_csv = tables_dir / "step2_3_construct_components.csv"
+        if comp_csv.exists():
+            with comp_csv.open("r", newline="", encoding="utf-8-sig") as fh:
+                rows = [
+                    r for r in csv.DictReader(fh)
+                    if str(r.get("construct_id") or "").strip() == cid
+                ]
+            if rows:
+                rows.sort(key=lambda r: int(r["segment_index"]))
+                sources["step2_3_components_csv"] = "".join(
+                    str(r["sequence"]).strip().upper() for r in rows
+                )
+        for rec_cid, _adj, seq in read_fasta_records(seqs_dir / "step2_3_mesv_constructs.fasta"):
+            if rec_cid == cid:
+                sources["step2_3_constructs_fasta"] = seq
+                break
+    ligand_pdb: Optional[Path] = None
+    prepared = structures_dir / "step2_6_ligand_vaccine.pdb"
+    if prepared.exists():
+        ligand_pdb = prepared
+    elif vaccine_pdb_arg:
+        ligand_pdb = Path(vaccine_pdb_arg)
+    if ligand_pdb is not None and ligand_pdb.exists():
+        lig_chains = pdb_chain_sequences(ligand_pdb)
+        if len(lig_chains) != 1:
+            raise IdentityMismatchError(
+                f"FAIL_IDENTITY_MISMATCH: prepared ligand PDB {ligand_pdb} must contain "
+                f"exactly one protein chain; found {sorted(lig_chains)}."
+            )
+        sources["prepared_ligand_pdb"] = next(iter(lig_chains.values()))
+    uniq = set(sources.values())
+    if len(uniq) > 1:
+        desc = ", ".join(f"{k}={len(v)}aa" for k, v in sorted(sources.items()))
+        raise IdentityMismatchError(
+            "FAIL_IDENTITY_MISMATCH: expected vaccine sequence sources disagree "
+            f"({desc}); refusing to dock against an ambiguous construct identity."
+        )
+    if not sources:
+        if cid:
+            raise IdentityMismatchError(
+                f"FAIL_IDENTITY_MISMATCH: no expected sequence found for construct "
+                f"'{cid}' in Step 2.3 components/FASTA or prepared ligand PDB; "
+                "cannot verify docked-complex identity."
+            )
+        return None, sources
+    return next(iter(uniq)), sources
 
 def _atom_element(atom: Any) -> str:
     elem = str(getattr(atom, "element", "") or "").strip().upper()
@@ -2231,7 +2468,8 @@ def write_csv(path: Path, rows: Sequence[Dict[str, Any]]) -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Step 2.6: TLR4-Vaccine Molecular Docking Preparation & Interface Bond Analysis."
+        description="Step 2.6: TLR4-Vaccine Molecular Docking Preparation & Interface Bond Analysis.",
+        epilog=EXIT_CODE_EPILOG,
     )
     parser.add_argument("--run-dir", required=True, help="Active run directory (e.g. results/GSE52778_run).")
     parser.add_argument(
@@ -2272,12 +2510,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--receptor-chains",
         default=None,
-        help="Optional comma-separated receptor chain IDs in the docked complex (auto-detected if omitted).",
+        help="Optional comma-separated receptor chain IDs in the docked complex (validated against prepared receptor sequences; auto-detected by exact sequence identity if omitted).",
     )
     parser.add_argument(
         "--ligand-chains",
         default=None,
-        help="Optional comma-separated vaccine/ligand chain IDs in the docked complex (auto-detected if omitted).",
+        help="Optional comma-separated vaccine/ligand chain IDs in the docked complex (validated against the expected construct sequence; auto-detected by exact sequence identity if omitted).",
     )
     parser.add_argument(
         "--construct-id",
@@ -2498,16 +2736,37 @@ def main() -> int:
         print(f"[Step 2.6] Docking Inputs Ready:")
         print(f"  - Receptor PDB ({receptor_label}, chains {rec_info['chains']}, {rec_info['total_residues']} aa): {rec_out}")
         print(f"  - Ligand PDB   ({cid} / {vac_label}, chain {assigned_lig_chain}, {vac_len} aa): {vac_out}")
-        # BIO-V2-26: Open-license / academic docking servers only (AlphaFold 3 removed)
-        print("\n[Step 2.6] Choose a free, open-license / academic protein-protein docking server:")
-        print("  1. ClusPro 2.0 (Most Cited):      https://cluspro.bu.edu/")
-        print("  2. HDOCK Server (Fast, No Login): http://hdock.phys.hust.edu.cn/")
-        print("  3. HADDOCK 2.4 (Refinement):      https://wenmr.science.uu.nl/haddock2.4/")
-        print("  4. Boltz-1 / Boltz-2 (MIT):       https://github.com/jwohlwend/boltz")
-        print("  5. Chai-1 (Apache-2.0):           https://lab.chaidiscovery.com/")
+        print("\n[Step 2.6] External docking servers & options (authoritative; see SKILL.md):")
+        for _line in external_guidance_lines("step2_6"):
+            print(f"  * {_line}")
+        print("  ClusPro 2.0: https://cluspro.bu.edu/ | HDOCK: http://hdock.phys.hust.edu.cn/ | HADDOCK 2.4: https://wenmr.science.uu.nl/haddock2.4/")
         print("\n[Step 2.6] Upload the Receptor PDB as Receptor and Ligand PDB as Ligand.")
         print("  Once docking finishes, download the top complex (.pdb / .cif / .zip) and provide its path.")
-        return 0
+        # B-16: prepare-docking is an awaiting external gate (exit 3).
+        gate_meta = {
+            "step": "2.6_molecular_docking",
+            "status": "AWAITING_EXTERNAL_DOCKING",
+            "qc_status": "AWAITING_EXTERNAL_DOCKING",
+            "construct_id": cid,
+            "adjuvant_name": adj_name,
+            "receptor_label": receptor_label,
+            "warnings": [],
+            "outputs": {
+                "receptor_pdb": str(rec_out),
+                "ligand_vaccine_pdb": str(vac_out),
+                "tables": [],
+                "figures": [],
+            },
+        }
+        attach_stage2_telemetry(
+            gate_meta, start_time=start_time, step_id="step2_6",
+            run_dir=run_dir, status="AWAITING_USER_GATE",
+            summary=f"Docking inputs ready for {cid}; awaiting external docking")
+        (metrics_dir / "step2_6_metrics.json").write_text(
+            json.dumps(gate_meta, indent=2), encoding="utf-8")
+        print("[Step 2.6] AWAITING_EXTERNAL_DOCKING: prepare complete; "
+              "researcher action required (exit 3, not success).")
+        return EXIT_AWAITING
 
     # --- Phase 2: Ingest Docked Complex & Analyze Bonds/Interface ---
     if not args.docked_complex:
@@ -2520,89 +2779,140 @@ def main() -> int:
     complex_src = resolve_docked_complex_input(Path(args.docked_complex), structures_dir)
     complex_out = structures_dir / "step2_6_docked_complex.pdb"
 
-    parse_target = complex_src
-    hdock_autofixed = False
-    hinted_lig_chains: List[str] = []
-    if complex_src.suffix.lower() in {".pdb", ".ent"}:
-        parse_target, hdock_autofixed, hinted_lig_chains = normalize_hdock_pdb_chains(complex_src)
-        if hdock_autofixed:
-            print(f"[Step 2.6] HDOCK duplicate chain IDs detected -> auto-relabeled ligand chain {hinted_lig_chains} -> {parse_target.name}", flush=True)
+    # --- Identity verification BEFORE writing any outputs (B-05) ---
+    # A misidentified complex must not overwrite a previous good complex,
+    # and no interface metrics / delta-G may be computed for it.
+    identity_details: Dict[str, Any] = {}
+    identity_warnings: List[str] = []
+    try:
+        parse_target = complex_src
+        hdock_autofixed = False
+        hinted_lig_chains: List[str] = []
+        if complex_src.suffix.lower() in {".pdb", ".ent"}:
+            validate_pdb_not_concatenated(complex_src)
+            parse_target, hdock_autofixed, hinted_lig_chains = normalize_hdock_pdb_chains(complex_src)
+            if hdock_autofixed:
+                print(f"[Step 2.6] HDOCK duplicate chain IDs detected -> auto-relabeled ligand chain {hinted_lig_chains} -> {parse_target.name}", flush=True)
 
-    parser = MMCIFParser(QUIET=True) if parse_target.suffix.lower() in {".cif", ".mmcif"} else PDBParser(QUIET=True)
-    structure = parser.get_structure("DOCKED", str(parse_target))
-    model = next(structure.get_models())
+        parser = MMCIFParser(QUIET=True) if parse_target.suffix.lower() in {".cif", ".mmcif"} else PDBParser(QUIET=True)
+        structure = parser.get_structure("DOCKED", str(parse_target))
+        model = next(structure.get_models())
 
-    # Normalize single-char chain IDs and save clean complex PDB
-    for idx, chain in enumerate(model.get_chains()):
-        if len(str(chain.id).strip()) != 1:
-            chain.id = chr(ord("A") + (idx % 26))
+        # Normalize multi-char chain IDs (mmCIF) to single chars, checking
+        # the rename cannot collide two distinct chains into one.
+        used_ids = {str(c.id).strip() for c in model.get_chains() if len(str(c.id).strip()) == 1}
+        for chain in model.get_chains():
+            if len(str(chain.id).strip()) != 1:
+                for cand in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789":
+                    if cand not in used_ids:
+                        chain.id = cand
+                        used_ids.add(cand)
+                        break
+                else:
+                    raise IdentityMismatchError(
+                        "FAIL_IDENTITY_MISMATCH: too many chains to normalize to single-char IDs."
+                    )
+
+        chain_seqs = protein_chain_sequences(model)
+
+        expected_vac_seq, vac_seq_sources = resolve_expected_vaccine_sequence(
+            cid, tables_dir, seqs_dir, structures_dir, args.vaccine_pdb
+        )
+        if expected_vac_seq is None:
+            # No construct ID and no ligand PDB: identify only by an exact
+            # chain-sequence match against Step 2.3 constructs.
+            exact_records = [
+                (rec_cid, adj, seq)
+                for rec_cid, adj, seq in read_fasta_records(step23_fasta)
+                if seq in set(chain_seqs.values())
+            ]
+            if len(exact_records) != 1:
+                raise IdentityMismatchError(
+                    "FAIL_IDENTITY_MISMATCH: construct identity unresolved and no "
+                    "prepared ligand PDB; expected exactly one Step 2.3 construct "
+                    f"exactly matching a complex chain, found {len(exact_records)}."
+                )
+            cid, adj_name, expected_vac_seq = exact_records[0]
+            construct_id_source = "step2_3_fasta_exact_chain_match"
+            vac_seq_sources = {"step2_3_constructs_fasta": expected_vac_seq}
+        elif not cid:
+            matched = match_sequence_to_step23_fasta(expected_vac_seq, step23_fasta)
+            if matched:
+                cid, adj_name, _matched_seq = matched
+                construct_id_source = "step2_3_fasta_exact_match"
+            else:
+                cid = "UNKNOWN_CONSTRUCT"
+                adj_name = "Unknown"
+                construct_id_source = "unresolved"
+        expected_vac_len = len(expected_vac_seq)
+
+        # Prepared receptor sequences (Phase 1 output) are the receptor
+        # identity reference. Missing reference fails closed unless the
+        # researcher explicitly opted into exploratory mode.
+        pdb_id_upper = args.receptor_pdb_id.strip().upper()
+        prepared_receptor = structures_dir / f"step2_6_receptor_{pdb_id_upper}.pdb"
+        expected_receptor_seqs: Optional[List[str]] = None
+        if prepared_receptor.exists():
+            expected_receptor_seqs = list(pdb_chain_sequences(prepared_receptor).values())
+            if not expected_receptor_seqs:
+                raise IdentityMismatchError(
+                    f"FAIL_IDENTITY_MISMATCH: prepared receptor {prepared_receptor} "
+                    "contains no protein chains."
+                )
+        elif args.exploratory_override:
+            identity_warnings.append(
+                "EXPLORATORY_NOT_FOR_PUBLICATION: prepared receptor PDB not found; "
+                "receptor chain identity could not be sequence-verified."
+            )
+        else:
+            raise IdentityMismatchError(
+                f"FAIL_IDENTITY_MISMATCH: prepared receptor PDB {prepared_receptor} not "
+                "found; run Phase 1 (--prepare-docking) first so receptor identity can "
+                "be verified, or pass --exploratory-override."
+            )
+
+        rec_chains, lig_chains, identity_details = verify_complex_identity(
+            model,
+            expected_vac_seq,
+            expected_receptor_seqs=expected_receptor_seqs,
+            receptor_chains_arg=args.receptor_chains,
+            ligand_chains_arg=args.ligand_chains,
+        )
+        identity_details["expected_vaccine_sequence_sources"] = sorted(vac_seq_sources)
+        identity_details["prepared_receptor_pdb"] = (
+            str(prepared_receptor) if prepared_receptor.exists() else ""
+        )
+        if hinted_lig_chains and set(hinted_lig_chains) != set(lig_chains):
+            identity_warnings.append(
+                f"HDOCK ligand-chain hint {hinted_lig_chains} disagreed with exact "
+                f"sequence identity {lig_chains}; sequence identity was used."
+            )
+    except IdentityMismatchError as exc:
+        print(f"[Step 2.6] {exc}", file=sys.stderr, flush=True)
+        write_stage2_failure_metrics(
+            run_dir,
+            "step2_6",
+            str(exc),
+            start_time=start_time,
+            extra={
+                "status": "FAIL_IDENTITY_MISMATCH",
+                "qc_status": "FAIL",
+                "construct_id": cid or "UNKNOWN_CONSTRUCT",
+                "identity_verified": False,
+                "input_docked_complex": str(complex_src),
+            },
+        )
+        return 2
+
+    # Identity verified: only now promote the complex to the canonical path
+    # (via a temp file so a failed write cannot corrupt a previous complex).
+    tmp_complex = complex_out.with_suffix(".tmp.pdb")
     io = PDBIO()
     io.set_structure(model)
-    io.save(str(complex_out))
-    ensure_hdock_pdb_format(complex_out)
-
-    # Re-parse saved PDB for consistent chain IDs
+    io.save(str(tmp_complex))
+    ensure_hdock_pdb_format(tmp_complex)
+    tmp_complex.replace(complex_out)
     model = next(PDBParser(QUIET=True).get_structure("DOCKED_CLEAN", str(complex_out)).get_models())
-
-    # Resolve expected vaccine construct length & sequence
-    expected_vac_len = 0
-    expected_vac_seq: Optional[str] = None
-    if m25:
-        expected_vac_len = int(
-            (m25.get("ramachandran_stats") or {}).get("total_residues")
-            or (m25.get("construct_architecture") or {}).get("length_aa")
-            or 0
-        )
-    comp_csv = tables_dir / "step2_3_construct_components.csv"
-    if cid and comp_csv.exists():
-        with comp_csv.open("r", newline="", encoding="utf-8-sig") as fh:
-            comp_rows = [
-                r for r in csv.DictReader(fh)
-                if str(r.get("construct_id") or "").strip().lower() == cid.lower()
-            ]
-            if comp_rows:
-                comp_rows.sort(key=lambda r: int(r["segment_index"]))
-                expected_vac_seq = "".join(str(r["sequence"]).strip().upper() for r in comp_rows)
-                if expected_vac_len == 0:
-                    expected_vac_len = max(int(r["end_pos"]) for r in comp_rows)
-
-    vac_pdb_ref = structures_dir / "step2_6_ligand_vaccine.pdb"
-    if not vac_pdb_ref.exists():
-        try:
-            vac_pdb_ref, _ = resolve_vaccine_pdb(structures_dir, args.vaccine_pdb)
-        except Exception:
-            pass
-    if expected_vac_len == 0 and vac_pdb_ref.exists():
-        expected_vac_len = count_pdb_residues(vac_pdb_ref)
-    if not expected_vac_seq and vac_pdb_ref.exists():
-        expected_vac_seq = extract_pdb_sequence(vac_pdb_ref)
-
-    rec_chains, lig_chains = detect_receptor_and_ligand_chains(
-        model,
-        expected_vac_len,
-        args.receptor_chains,
-        args.ligand_chains,
-        hinted_ligand_chains=hinted_lig_chains,
-        expected_vaccine_seq=expected_vac_seq,
-    )
-
-    # ENG-V2-21: Tier-3 exact sequence alignment of ligand chain against step2_3_mesv_constructs.fasta
-    if not cid:
-        docked_lig_seq = "".join(
-            _chain_sequence(ch) for ch in model.get_chains() if str(ch.id).strip() in set(lig_chains)
-        )
-        matched = match_sequence_to_step23_fasta(docked_lig_seq, step23_fasta)
-        if matched is None and expected_vac_seq:
-            matched = match_sequence_to_step23_fasta(expected_vac_seq, step23_fasta)
-        if matched:
-            cid, adj_name, matched_seq = matched
-            construct_id_source = "step2_3_fasta_alignment"
-            if expected_vac_len == 0:
-                expected_vac_len = len(matched_seq)
-        else:
-            cid = "UNKNOWN_CONSTRUCT"
-            adj_name = "Unknown"
-            construct_id_source = "unresolved"
 
     print(f"[Step 2.6] Analyzing interface: Receptor chains {rec_chains} <-> Vaccine chains {lig_chains} (construct={cid}) ...", flush=True)
 
@@ -2662,6 +2972,12 @@ def main() -> int:
     heavy_clashes = int(stats["interchain_heavy_atom_clashes"])
     affinity_reliability = "UNREFINED_CLASH_ESTIMATE" if heavy_clashes > 0 else "STANDARD_ESTIMATE"
     stats["affinity_reliability"] = affinity_reliability
+    # PRODIGY delta-G is a statistical estimate on an unrefined pose, never a
+    # measured affinity; stamp it exploratory even on PASS (B-05).
+    stats["delta_g_exploratory"] = True
+    stats["identity_verified"] = True
+    stats["vaccine_identity_verified"] = True
+    stats["receptor_identity_verified"] = bool(identity_details.get("receptor_identity_verified"))
 
     analysis_seconds = round(time.perf_counter() - analysis_t0, 3)
 
@@ -2737,7 +3053,7 @@ def main() -> int:
         renderer_used = "matplotlib_smooth_ribbon_fallback"
     render_seconds = round(time.perf_counter() - render_t0, 3)
 
-    warnings_list: List[str] = []
+    warnings_list: List[str] = list(identity_warnings)
     if cid == "UNKNOWN_CONSTRUCT":
         warnings_list.append(
             "UNRESOLVED_CONSTRUCT_ID: Construct identity could not be resolved from --construct-id, "
@@ -2835,6 +3151,8 @@ def main() -> int:
         "exploratory_override": bool(args.exploratory_override),
         "exploratory_caveat": "EXPLORATORY_NOT_FOR_PUBLICATION" if args.exploratory_override else "",
         "affinity_reliability": affinity_reliability,
+        "delta_g_exploratory": True,
+        "identity_verification": identity_details,
         "adjuvant_engaged": adjuvant_engaged,
         "adjuvant_contacts": adjuvant_contacts,
         "tlr4_chain_a_contacts": tlr4_chain_a_contacts,
@@ -2991,7 +3309,11 @@ def main() -> int:
         f"ΔG={stats['delta_g_kcal_mol']} kcal/mol.",
         flush=True,
     )
-    return 0
+    # FAIL outcomes must exit non-zero (B-05/B-16): a truncated complex
+    # previously reported FAIL_TRUNCATED_COMPLEX with exit code 0.
+    # B-16: docking FAIL keeps the existing validation-style exit 2;
+    # PASS/WARN complete with exit 0.
+    return 2 if str(run_status).startswith("FAIL") else 0
 
 
 if __name__ == "__main__":

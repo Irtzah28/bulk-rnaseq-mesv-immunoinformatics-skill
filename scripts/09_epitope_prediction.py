@@ -37,9 +37,11 @@ import csv
 import hashlib
 import json
 import math
+import os
 import re
 import socket
 import sys
+import threading
 import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -52,7 +54,12 @@ from urllib.request import Request, urlopen
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
-from stage2_schema import attach_stage2_telemetry
+from stage2_schema import (
+    attach_stage2_telemetry,
+    classify_failure_error,
+    write_stage2_failure_metrics,
+)
+from exit_codes import EXIT_CODE_EPILOG, exit_code_for_status
 
 try:
     import matplotlib
@@ -66,6 +73,16 @@ except Exception:  # pragma: no cover
 IEDB_NG_PIPELINE_URL = "https://api-nextgen-tools.iedb.org/api/v1/pipeline"
 IEDB_NG_RESULTS_URL = "https://api-nextgen-tools.iedb.org/api/v1/results/{result_id}"
 CANARY_FASTA = ">canary_preflight\nACDEFGHIKLMNPQRSTVWY\n"
+
+
+class IEDBNetworkError(RuntimeError):
+    """IEDB unreachable / transient HTTP failure (retry later). B-13."""
+    error_class = "network"
+
+
+class IEDBSchemaError(RuntimeError):
+    """IEDB response/payload schema mismatch (fix parser/payload). B-13."""
+    error_class = "schema"
 
 # Standard 27-allele IEDB Global Reference Panel for MHC-I (>97% global population coverage)
 DEFAULT_MHC_I_ALLELES: List[str] = [
@@ -309,20 +326,32 @@ def _cache_key(prefix: str, rec: FastaRecord, params_sig: Dict[str, Any]) -> str
     return f"{prefix}_{digest}.json"
 
 
-def _load_cached_hits(cache_file: Path) -> Optional[List[RawPredictionHit]]:
+def _load_cached_hits(cache_file: Path,
+                      parent: Optional[FastaRecord] = None) -> Optional[List[RawPredictionHit]]:
+    """Load cached hits. Cache is keyed by sequence+params (see _cache_key),
+    so the same sequence under a different parent legitimately hits; hits
+    are rebound to the current parent identity on load (B-13 resume)."""
     if not cache_file.exists():
         return None
     try:
         payload = json.loads(cache_file.read_text(encoding="utf-8"))
         raw_list = payload.get("hits", [])
-        return [RawPredictionHit(**item) for item in raw_list]
+        hits = [RawPredictionHit(**item) for item in raw_list]
     except Exception:
         return None
+    if parent is not None:
+        for h in hits:
+            h.parent_id = parent.seq_id
+            h.parent_header = parent.header
+            h.segment_id = parent.segment_id or _parse_parent_metadata(parent.seq_id, parent.header)[0]
+            h.parent_gene = parent.parent_gene or _parse_parent_metadata(parent.seq_id, parent.header)[1]
+    return hits
 
 
 def _save_cached_hits(cache_file: Path, hits: Sequence[RawPredictionHit]) -> None:
     cache_file.parent.mkdir(parents=True, exist_ok=True)
-    tmp_file = cache_file.with_suffix(".tmp")
+    tmp_file = cache_file.with_name(
+        f".{cache_file.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     payload = {"hits": [asdict(h) for h in hits]}
     tmp_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     tmp_file.replace(cache_file)
@@ -331,10 +360,18 @@ def _save_cached_hits(cache_file: Path, hits: Sequence[RawPredictionHit]) -> Non
 def http_json_request(
     url: str,
     payload: Optional[Dict[str, Any]] = None,
-    timeout: int = 180,
-    max_retries: int = 8,
-    backoff_base: float = 5.0,
+    timeout: float = 180,
+    max_retries: int = 3,
+    backoff_base: float = 2.0,
+    deadline: Optional[float] = None,
 ) -> Dict[str, Any]:
+    """Bounded-retry JSON request (B-13).
+
+    Previously 8 attempts x 180 s timeouts burned ~19 min on an unreachable
+    API. Defaults are now 3 attempts; the canary passes far tighter values
+    plus an overall ``deadline`` (monotonic) that caps every attempt.
+    Failures raise typed errors carrying ``error_class``.
+    """
     headers = {
         "Accept": "application/json",
         "Content-Type": "application/json",
@@ -342,12 +379,19 @@ def http_json_request(
     }
     data_bytes = json.dumps(payload).encode("utf-8") if payload is not None else None
     method = "POST" if payload is not None else "GET"
+    max_retries = max(1, int(max_retries))
 
-    last_err: Optional[Exception] = None
     for attempt in range(1, max_retries + 1):
+        eff_timeout = timeout
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise IEDBNetworkError(
+                    f"IEDB request budget exhausted before attempt {attempt} for {url}")
+            eff_timeout = min(float(timeout), remaining)
         try:
             req = Request(url=url, data=data_bytes, headers=headers, method=method)
-            with urlopen(req, timeout=timeout) as resp:
+            with urlopen(req, timeout=eff_timeout) as resp:
                 raw_body = resp.read().decode("utf-8")
                 return json.loads(raw_body)
         except HTTPError as exc:
@@ -356,59 +400,73 @@ def http_json_request(
                 err_body = exc.read().decode("utf-8", errors="replace")[:500]
             except Exception:
                 pass
-            last_err = RuntimeError(f"HTTP {exc.code} from {url}: {err_body}")
-            if exc.code in {408, 429, 500, 502, 503, 504} and attempt < max_retries:
-                wait_s = min(60.0, backoff_base * attempt)
-                time.sleep(wait_s)
-                continue
-            raise last_err
-        except (URLError, TimeoutError, socket.timeout, OSError, json.JSONDecodeError) as exc:
-            last_err = exc
+            if exc.code in {408, 429, 500, 502, 503, 504}:
+                if attempt < max_retries:
+                    time.sleep(min(30.0, backoff_base * attempt))
+                    continue
+                raise IEDBNetworkError(
+                    f"HTTP {exc.code} from {url} after {max_retries} attempts: {err_body}") from exc
+            raise IEDBSchemaError(f"HTTP {exc.code} from {url}: {err_body}") from exc
+        except json.JSONDecodeError as exc:
             if attempt < max_retries:
-                wait_s = min(60.0, backoff_base * attempt)
+                time.sleep(min(30.0, backoff_base * attempt))
+                continue
+            raise IEDBSchemaError(f"Non-JSON response from {url}: {exc}") from exc
+        except (URLError, TimeoutError, socket.timeout, OSError) as exc:
+            if attempt < max_retries:
+                wait_s = min(30.0, backoff_base * attempt)
                 print(
                     f"[Step 2.2a] Network retry {attempt}/{max_retries} after {wait_s:.0f}s ({exc})...",
                     flush=True,
                 )
                 time.sleep(wait_s)
                 continue
-            raise RuntimeError(f"Request failed after {max_retries} attempts for {url}: {exc}") from exc
-
-    raise RuntimeError(f"Unexpected HTTP failure for {url}: {last_err}")
+            raise IEDBNetworkError(
+                f"Request failed after {max_retries} attempts for {url}: {exc}") from exc
+    raise IEDBNetworkError(f"Unexpected HTTP failure for {url}")  # pragma: no cover
 
 
 def run_iedb_pipeline_and_poll(
     pipeline_payload: Dict[str, Any],
     poll_interval: float = 4.0,
-    max_wait_seconds: int = 2400,
-    timeout: int = 180,
+    max_wait_seconds: float = 2400,
+    timeout: float = 180,
+    max_retries: int = 3,
+    backoff_base: float = 2.0,
+    deadline: Optional[float] = None,
 ) -> Dict[str, Any]:
     submit_resp = http_json_request(
         url=IEDB_NG_PIPELINE_URL,
         payload=pipeline_payload,
         timeout=timeout,
+        max_retries=max_retries,
+        backoff_base=backoff_base,
+        deadline=deadline,
     )
     result_id = submit_resp.get("result_id") or submit_resp.get("id")
     if not result_id:
         if "results" in submit_resp or "data" in submit_resp:
             return submit_resp
-        raise RuntimeError(f"IEDB API did not return a result_id: {submit_resp}")
+        raise IEDBSchemaError(f"IEDB API did not return a result_id: {submit_resp}")
 
     poll_url = IEDB_NG_RESULTS_URL.format(result_id=result_id)
-    start_ts = time.time()
+    poll_deadline = time.monotonic() + max_wait_seconds
+    if deadline is not None:
+        poll_deadline = min(poll_deadline, deadline)
     while True:
-        elapsed = time.time() - start_ts
-        if elapsed > max_wait_seconds:
-            raise TimeoutError(
-                f"IEDB job {result_id} timed out after {max_wait_seconds}s"
-            )
-        res = http_json_request(url=poll_url, payload=None, timeout=timeout)
+        remaining = poll_deadline - time.monotonic()
+        if remaining <= 0:
+            raise IEDBNetworkError(
+                f"IEDB job {result_id} timed out after {max_wait_seconds}s")
+        res = http_json_request(url=poll_url, payload=None, timeout=timeout,
+                                max_retries=max_retries, backoff_base=backoff_base,
+                                deadline=poll_deadline)
         status = str(res.get("status", "")).lower()
         if status in {"done", "completed", "complete", "finished", "success"}:
             return res
         if status in {"error", "failed", "failure"}:
-            raise RuntimeError(f"IEDB job {result_id} failed: {res}")
-        time.sleep(poll_interval)
+            raise IEDBSchemaError(f"IEDB job {result_id} failed: {res}")
+        time.sleep(min(poll_interval, max(0.0, poll_deadline - time.monotonic())))
 
 
 def _normalize_col_key(raw_col: str) -> str:
@@ -629,55 +687,63 @@ def run_api_preflight_canary(
     mhc_i_predictor: str,
     mhc_ii_predictor: str,
     bcell_window_size: int,
-    timeout: int,
+    timeout: float = 10,
+    max_retries: int = 2,
+    budget_seconds: float = 45,
+    backoff_base: float = 1.0,
 ) -> None:
     """
-    Executes a fast 20-aa dummy sequence (`>canary_preflight\nACDEFGHIKLMNPQRSTVWY`)
-    against `mhci`, `mhcii`, and `bcell_sequence` to verify official request schemas
-    and table column parsing before submitting full protein datasets.
+    Fail-fast 20-aa dummy canary across `mhci`, `mhcii`, `bcell_sequence`
+    (B-13). Defaults: 10 s per-request timeout, 2 attempts, 45 s TOTAL
+    budget across all three groups -- an unreachable API fails in well
+    under a minute instead of ~19 min, and the first failing group stops
+    the canary (no point probing the other two on a dead endpoint).
+    Configurable via --canary-timeout/--canary-attempts/
+    --canary-budget-seconds (env IEDB_CANARY_*).
     """
     print("[Step 2.2a] Running IEDB Next-Gen API preflight canary check (20-aa dummy sequence)...", flush=True)
+    deadline = time.monotonic() + max(1.0, float(budget_seconds))
+
+    def _group(payload: Dict[str, Any]) -> Dict[str, Any]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise IEDBNetworkError(
+                f"IEDB canary budget of {budget_seconds}s exhausted; API unreachable or too slow")
+        return run_iedb_pipeline_and_poll(
+            payload,
+            poll_interval=2.0,
+            max_wait_seconds=remaining,
+            timeout=min(float(timeout), remaining),
+            max_retries=max_retries,
+            backoff_base=backoff_base,
+            deadline=deadline,
+        )
 
     # 1. Canary MHC-I
-    resp_i = run_iedb_pipeline_and_poll(
-        _build_mhci_payload(CANARY_FASTA, ["HLA-A*02:01"], 9, 9, mhc_i_predictor),
-        poll_interval=2.0,
-        max_wait_seconds=180,
-        timeout=timeout,
-    )
+    resp_i = _group(_build_mhci_payload(CANARY_FASTA, ["HLA-A*02:01"], 9, 9, mhc_i_predictor))
     tables_i = _extract_tables_from_iedb_response(resp_i)
     if not tables_i:
-        raise RuntimeError(f"Preflight canary failed for MHC-I: no output tables parsed from {resp_i}")
+        raise IEDBSchemaError(f"Preflight canary failed for MHC-I: no output tables parsed from {resp_i}")
     sample_row_i = _row_to_dict(next(iter(tables_i.values()))["columns"], next(iter(tables_i.values()))["data"][0])
     pct_i, _ = _extract_percentile_and_score(sample_row_i, mhc_i_predictor)
     if "peptide" not in sample_row_i or pct_i is None:
-        raise RuntimeError(f"Preflight canary failed for MHC-I: missing peptide/percentile in {sample_row_i}")
+        raise IEDBSchemaError(f"Preflight canary failed for MHC-I: missing peptide/percentile in {sample_row_i}")
 
     # 2. Canary MHC-II
-    resp_ii = run_iedb_pipeline_and_poll(
-        _build_mhcii_payload(CANARY_FASTA, ["HLA-DRB1*01:01"], 15, 15, 1, mhc_ii_predictor),
-        poll_interval=2.0,
-        max_wait_seconds=180,
-        timeout=timeout,
-    )
+    resp_ii = _group(_build_mhcii_payload(CANARY_FASTA, ["HLA-DRB1*01:01"], 15, 15, 1, mhc_ii_predictor))
     tables_ii = _extract_tables_from_iedb_response(resp_ii)
     if not tables_ii:
-        raise RuntimeError(f"Preflight canary failed for MHC-II: no output tables parsed from {resp_ii}")
+        raise IEDBSchemaError(f"Preflight canary failed for MHC-II: no output tables parsed from {resp_ii}")
     sample_row_ii = _row_to_dict(next(iter(tables_ii.values()))["columns"], next(iter(tables_ii.values()))["data"][0])
     pct_ii, _ = _extract_percentile_and_score(sample_row_ii, mhc_ii_predictor)
     if "peptide" not in sample_row_ii or pct_ii is None:
-        raise RuntimeError(f"Preflight canary failed for MHC-II: missing peptide/percentile in {sample_row_ii}")
+        raise IEDBSchemaError(f"Preflight canary failed for MHC-II: missing peptide/percentile in {sample_row_ii}")
 
     # 3. Canary Linear B-Cell (`bcell_sequence` / `bepipred-3.0`)
-    resp_b = run_iedb_pipeline_and_poll(
-        _build_bcell_payload(CANARY_FASTA, window_size=bcell_window_size),
-        poll_interval=2.0,
-        max_wait_seconds=180,
-        timeout=timeout,
-    )
+    resp_b = _group(_build_bcell_payload(CANARY_FASTA, window_size=bcell_window_size))
     tables_b = _extract_tables_from_iedb_response(resp_b)
     if not tables_b:
-        raise RuntimeError(f"Preflight canary failed for B-cell: no output tables parsed from {resp_b}")
+        raise IEDBSchemaError(f"Preflight canary failed for B-cell: no output tables parsed from {resp_b}")
     has_residue_score = False
     for t_obj in tables_b.values():
         sample_b = _row_to_dict(t_obj["columns"], t_obj["data"][0])
@@ -685,7 +751,7 @@ def run_api_preflight_canary(
             has_residue_score = True
             break
     if not has_residue_score:
-        raise RuntimeError(f"Preflight canary failed for B-cell: residue score column not resolved in {tables_b.keys()}")
+        raise IEDBSchemaError(f"Preflight canary failed for B-cell: residue score column not resolved in {tables_b.keys()}")
 
     print("[Step 2.2a] Preflight canary check PASSED across mhci, mhcii, and bcell_sequence.", flush=True)
 
@@ -713,7 +779,7 @@ def _predict_single_mhc_i(
     }
     cache_file = cache_dir / _cache_key("mhci", parent, params_sig)
     if not no_cache:
-        cached = _load_cached_hits(cache_file)
+        cached = _load_cached_hits(cache_file, parent)
         if cached is not None:
             print(
                 f"[Step 2.2a] MHC-I [{idx}/{total}] {parent.seq_id}: {len(cached)} hits (cached)",
@@ -784,7 +850,8 @@ def predict_mhc_class_i(
 ) -> List[RawPredictionHit]:
     total = len(records)
     ordered_results: Dict[int, List[RawPredictionHit]] = {}
-    with ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
+    executor = ThreadPoolExecutor(max_workers=max(1, workers))
+    try:
         futures = [
             executor.submit(
                 _predict_single_mhc_i,
@@ -805,6 +872,14 @@ def predict_mhc_class_i(
         for fut in as_completed(futures):
             idx, seq_hits = fut.result()
             ordered_results[idx] = seq_hits
+    except BaseException:
+        # Completed proteins are already checkpointed to cache; cancel
+        # pending submissions instead of burning retries on a dead API.
+        for fut in futures:
+            fut.cancel()
+        raise
+    finally:
+        executor.shutdown(wait=True, cancel_futures=True)
 
     merged: List[RawPredictionHit] = []
     for idx in range(1, total + 1):
@@ -837,7 +912,7 @@ def _predict_single_mhc_ii(
     }
     cache_file = cache_dir / _cache_key("mhcii", parent, params_sig)
     if not no_cache:
-        cached = _load_cached_hits(cache_file)
+        cached = _load_cached_hits(cache_file, parent)
         if cached is not None:
             print(
                 f"[Step 2.2a] MHC-II [{idx}/{total}] {parent.seq_id}: {len(cached)} hits (cached)",
@@ -909,7 +984,8 @@ def predict_mhc_class_ii(
 ) -> List[RawPredictionHit]:
     total = len(records)
     ordered_results: Dict[int, List[RawPredictionHit]] = {}
-    with ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
+    executor = ThreadPoolExecutor(max_workers=max(1, workers))
+    try:
         futures = [
             executor.submit(
                 _predict_single_mhc_ii,
@@ -931,6 +1007,14 @@ def predict_mhc_class_ii(
         for fut in as_completed(futures):
             idx, seq_hits = fut.result()
             ordered_results[idx] = seq_hits
+    except BaseException:
+        # Completed proteins are already checkpointed to cache; cancel
+        # pending submissions instead of burning retries on a dead API.
+        for fut in futures:
+            fut.cancel()
+        raise
+    finally:
+        executor.shutdown(wait=True, cancel_futures=True)
 
     merged: List[RawPredictionHit] = []
     for idx in range(1, total + 1):
@@ -1061,7 +1145,17 @@ def _predict_single_bcell(
         try:
             payload = json.loads(cache_file.read_text(encoding="utf-8"))
             cached_hits = [RawPredictionHit(**item) for item in payload.get("hits", [])]
-            cached_regions = payload.get("regions", [])
+            for h in cached_hits:  # seq+params cache key: rebind parent (B-13)
+                h.parent_id = parent.seq_id
+                h.parent_header = parent.header
+                h.segment_id = parent.segment_id or _parse_parent_metadata(parent.seq_id, parent.header)[0]
+                h.parent_gene = parent.parent_gene or _parse_parent_metadata(parent.seq_id, parent.header)[1]
+            cached_regions = [
+                {**reg, "parent_id": parent.seq_id,
+                 "segment_id": parent.segment_id or _parse_parent_metadata(parent.seq_id, parent.header)[0],
+                 "parent_gene": parent.parent_gene or _parse_parent_metadata(parent.seq_id, parent.header)[1]}
+                for reg in payload.get("regions", [])
+            ]
             cached_thresh = float(payload.get("effective_threshold", effective_threshold))
             print(
                 f"[Step 2.2a] B-Cell [{idx}/{total}] {parent.seq_id}: {len(cached_hits)} hits (cached)",
@@ -1131,7 +1225,8 @@ def _predict_single_bcell(
     )
 
     cache_file.parent.mkdir(parents=True, exist_ok=True)
-    tmp_file = cache_file.with_suffix(".tmp")
+    tmp_file = cache_file.with_name(
+        f".{cache_file.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     tmp_file.write_text(
         json.dumps(
             {
@@ -1165,7 +1260,8 @@ def predict_linear_bcell(
     ordered_regions: Dict[int, List[Dict[str, Any]]] = {}
     effective_threshold = user_min_score if user_min_score is not None else 0.1512
 
-    with ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
+    executor = ThreadPoolExecutor(max_workers=max(1, workers))
+    try:
         futures = [
             executor.submit(
                 _predict_single_bcell,
@@ -1189,6 +1285,12 @@ def predict_linear_bcell(
             ordered_regions[idx] = seq_regions
             if user_min_score is None:
                 effective_threshold = seq_thresh
+    except BaseException:
+        for fut in futures:
+            fut.cancel()
+        raise
+    finally:
+        executor.shutdown(wait=True, cancel_futures=True)
 
     merged_hits: List[RawPredictionHit] = []
     merged_regions: List[Dict[str, Any]] = []
@@ -1667,7 +1769,10 @@ def run_refresh_metadata_only(
     seqs_dir: Path,
     metrics_dir: Path,
     figs_dir: Path,
+    start_time: Optional[float] = None,
 ) -> int:
+    if start_time is None:
+        start_time = time.perf_counter()
     raw_csv_path = tables_dir / "step2_2a_predictions_raw.csv"
     unique_csv_path = tables_dir / "step2_2a_unique_epitopes.csv"
     per_protein_csv_path = tables_dir / "step2_2a_per_protein_summary.csv"
@@ -1747,7 +1852,8 @@ def run_refresh_metadata_only(
         "top_n_truncation": existing_params.get("top_n_truncation", "Disabled (all unique epitopes passed to Step 2.2b)"),
     }
 
-    run_status = "PASS" if total_unique > 0 else "WARN"
+    # B-16: zero epitopes = progression FAIL (exit 1), not WARN.
+    run_status = "PASS" if total_unique > 0 else "FAIL"
     warnings_list: List[str] = []
     if total_unique == 0:
         warnings_list.append("0 unique epitopes found in step2_2a_unique_epitopes.csv.")
@@ -1797,8 +1903,8 @@ def run_refresh_metadata_only(
         start_time,
         fallbacks_used=[],
         step_id="step2_2a",
-        run_dir=run_dir,
-        summary=f"{len(aggregated_epitopes)} unique epitopes (I={unique_counts['MHC-I']}, II={unique_counts['MHC-II']}, B={unique_counts['Linear-B-cell']})",
+        run_dir=out_base,
+        summary=f"{total_unique} unique epitopes (I={unique_counts['MHC-I']}, II={unique_counts['MHC-II']}, B={unique_counts['Linear-B-cell']})",
     )
     metrics_path.write_text(json.dumps(metrics_payload, indent=2), encoding="utf-8")
     update_figure_captions_json(figs_dir, fig_path.name, fig_caption)
@@ -1809,12 +1915,13 @@ def run_refresh_metadata_only(
         f"B-cell={unique_counts['Linear-B-cell']:,}) -> {metrics_path}",
         flush=True,
     )
-    return 0
+    return exit_code_for_status(run_status)
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv=None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Step 2.2a: Predict & deduplicate all MHC-I, MHC-II, and Linear B-cell epitopes via IEDB Next-Gen API."
+        description="Step 2.2a: Predict & deduplicate all MHC-I, MHC-II, and Linear B-cell epitopes via IEDB Next-Gen API.",
+        epilog=EXIT_CODE_EPILOG,
     )
     parser.add_argument(
         "--input-fasta",
@@ -1926,16 +2033,30 @@ def parse_args() -> argparse.Namespace:
         help="HTTP socket timeout in seconds per API request (default: 180).",
     )
     parser.add_argument(
+        "--canary-timeout", type=float,
+        default=float(os.environ.get("IEDB_CANARY_TIMEOUT", "20")),
+        help="Per-request timeout for the fail-fast preflight canary (default: 20s, env IEDB_CANARY_TIMEOUT).",
+    )
+    parser.add_argument(
+        "--canary-attempts", type=int,
+        default=int(os.environ.get("IEDB_CANARY_ATTEMPTS", "2")),
+        help="Max attempts per canary request (default: 2, env IEDB_CANARY_ATTEMPTS).",
+    )
+    parser.add_argument(
+        "--canary-budget-seconds", type=float,
+        default=float(os.environ.get("IEDB_CANARY_BUDGET_SECONDS", "90")),
+        help="Total canary budget across mhci/mhcii/bcell groups (default: 90s, env IEDB_CANARY_BUDGET_SECONDS).",
+    )
+    parser.add_argument(
         "--refresh-metadata-only",
         action="store_true",
         help="Update step2_2a_metrics.json, step2_2a_summary.md, and figure captions from existing step2_2a_*.csv files without calling remote APIs.",
     )
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
-def main() -> int:
-    start_time = time.perf_counter()
-    args = parse_args()
+def _run_main(args, state: Dict[str, Any]) -> int:
+    start_time = state["start_time"]
     out_base = Path(args.output_dir)
 
     tables_dir = out_base / "tables"
@@ -1948,6 +2069,7 @@ def main() -> int:
         d.mkdir(parents=True, exist_ok=True)
 
     if args.refresh_metadata_only:
+        state["phase"] = "refresh_metadata_only"
         return run_refresh_metadata_only(
             args=args,
             out_base=out_base,
@@ -1955,6 +2077,7 @@ def main() -> int:
             seqs_dir=seqs_dir,
             metrics_dir=metrics_dir,
             figs_dir=figs_dir,
+            start_time=start_time,
         )
 
     if not args.input_fasta:
@@ -1975,12 +2098,16 @@ def main() -> int:
     bcell_len_range = parse_length_range(args.bcell_lengths)
 
     if not args.skip_preflight:
+        state["phase"] = "preflight_canary"
         run_api_preflight_canary(
             mhc_i_predictor=args.mhc_i_predictor,
             mhc_ii_predictor=args.mhc_ii_predictor,
             bcell_window_size=args.bcell_window_size,
-            timeout=args.timeout,
+            timeout=args.canary_timeout,
+            max_retries=args.canary_attempts,
+            budget_seconds=args.canary_budget_seconds,
         )
+        state["completed_sections"].append("preflight_canary")
 
     print(
         f"[Step 2.2a] Loaded {len(records)} input sequences from {input_fasta} "
@@ -1992,6 +2119,7 @@ def main() -> int:
         f"len={mhc_i_len_range[0]}-{mhc_i_len_range[1]}, rank<={args.mhc_i_max_percentile_rank}%)...",
         flush=True,
     )
+    state["phase"] = "mhc_i"
     mhc_i_hits = predict_mhc_class_i(
         records=records,
         alleles=mhc_i_alleles,
@@ -2004,6 +2132,8 @@ def main() -> int:
         cache_dir=cache_dir,
         no_cache=args.no_cache,
     )
+    state["completed_sections"].append("mhc_i")
+    state["partial_hits"] = list(mhc_i_hits)
     print(f"[Step 2.2a] MHC-I total raw allele-epitope hits passing cutoff: {len(mhc_i_hits)}", flush=True)
 
     print(
@@ -2012,6 +2142,7 @@ def main() -> int:
         f"rank<={args.mhc_ii_max_percentile_rank}%)...",
         flush=True,
     )
+    state["phase"] = "mhc_ii"
     mhc_ii_hits = predict_mhc_class_ii(
         records=records,
         alleles=mhc_ii_alleles,
@@ -2025,6 +2156,8 @@ def main() -> int:
         cache_dir=cache_dir,
         no_cache=args.no_cache,
     )
+    state["completed_sections"].append("mhc_ii")
+    state["partial_hits"] = [*mhc_i_hits, *mhc_ii_hits]
     print(f"[Step 2.2a] MHC-II total raw allele-epitope hits passing cutoff: {len(mhc_ii_hits)}", flush=True)
 
     print(
@@ -2032,6 +2165,7 @@ def main() -> int:
         f"method=bepipred-3.0/vt_pred, len={bcell_len_range[0]}-{bcell_len_range[1]})...",
         flush=True,
     )
+    state["phase"] = "bcell"
     bcell_hits, bcell_raw_regions, bcell_eff_thresh = predict_linear_bcell(
         records=records,
         bcell_length_range=bcell_len_range,
@@ -2049,6 +2183,9 @@ def main() -> int:
         flush=True,
     )
 
+    state["completed_sections"].append("bcell")
+    state["partial_hits"] = [*mhc_i_hits, *mhc_ii_hits, *bcell_hits]
+    state["phase"] = "aggregation_and_outputs"
     all_raw_hits: List[RawPredictionHit] = [*mhc_i_hits, *mhc_ii_hits, *bcell_hits]
 
     aggregated_epitopes = aggregate_and_rank_epitopes(
@@ -2109,7 +2246,8 @@ def main() -> int:
         "Linear-B-cell": sum(1 for a in aggregated_epitopes if a.epitope_type == "Linear-B-cell"),
     }
 
-    run_status = "PASS" if len(aggregated_epitopes) > 0 else "WARN"
+    # B-16: zero epitopes = progression FAIL (exit 1), not WARN.
+    run_status = "PASS" if len(aggregated_epitopes) > 0 else "FAIL"
     warnings_list: List[str] = []
     if len(aggregated_epitopes) == 0:
         warnings_list.append("0 unique epitopes predicted above threshold.")
@@ -2180,7 +2318,7 @@ def main() -> int:
         start_time,
         fallbacks_used=[],
         step_id="step2_2a",
-        run_dir=run_dir,
+        run_dir=out_base,
         summary=f"{len(aggregated_epitopes)} unique epitopes (I={unique_counts['MHC-I']}, II={unique_counts['MHC-II']}, B={unique_counts['Linear-B-cell']})",
     )
     metrics_path.write_text(json.dumps(metrics_payload, indent=2), encoding="utf-8")
@@ -2192,7 +2330,66 @@ def main() -> int:
         f"Per-protein summary written to {per_protein_csv_path}",
         flush=True,
     )
-    return 0
+    return exit_code_for_status(run_status)
+
+
+def main(argv=None) -> int:
+    """Failure-disciplined entry point (B-13): any failure writes structured
+    step2_2a failure metrics (error_class network/schema/code + phase),
+    marks run_state FAILED, preserves completed sections (per-protein
+    cache + partial raw CSV), prints a one-line error -- no traceback as
+    primary output -- and exits non-zero."""
+    args = parse_args(argv)
+    out_base = Path(args.output_dir)
+    state: Dict[str, Any] = {
+        "start_time": time.perf_counter(),
+        "phase": "input_validation",
+        "completed_sections": [],
+        "partial_hits": [],
+    }
+    try:
+        return _run_main(args, state)
+    except Exception as exc:
+        error_class = classify_failure_error(exc)
+        completed = [c for c in state["completed_sections"] if c != "preflight_canary"]
+        partial_outputs: List[str] = []
+        if state["partial_hits"]:
+            try:
+                tables_dir = out_base / "tables"
+                tables_dir.mkdir(parents=True, exist_ok=True)
+                partial_path = tables_dir / "step2_2a_partial_predictions_raw.csv"
+                tmp_path = tables_dir / f".{partial_path.name}.{os.getpid()}.tmp"
+                write_raw_predictions_csv(tmp_path, state["partial_hits"])
+                os.replace(tmp_path, partial_path)
+                partial_outputs.append(str(partial_path))
+            except Exception:
+                pass
+        try:
+            write_stage2_failure_metrics(
+                run_dir=out_base,
+                step_id="step2_2a",
+                error_message=str(exc),
+                start_time=state["start_time"],
+                error_url=IEDB_NG_PIPELINE_URL,
+                error_class=error_class,
+                phase=state["phase"],
+                extra={
+                    "step_name": "Epitope Prediction & Per-Protein Yield Breakdown",
+                    "completed_sections": completed,
+                    "partial_outputs": partial_outputs,
+                    "cache_dir": str(out_base / "cache" / "step2_2a"),
+                    "cache_keying": (
+                        "per-protein cache keyed by SHA-256(sequence + predictor/"
+                        "alleles/lengths/cutoff params); rerun skips completed "
+                        "proteins/sections and only re-queries missing work"),
+                    "input_fasta": args.input_fasta or "",
+                },
+            )
+        except Exception:
+            pass
+        print(f"ERROR [Step 2.2a] phase={state['phase']} error_class={error_class}: {exc}",
+              file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

@@ -1,8 +1,42 @@
-pandas>=2.0.0
-numpy>=1.24.0
-matplotlib>=3.7.0
-requests>=2.31.0
-pydeseq2>=0.4.11
-biopython>=1.83
-pymupdf>=1.24.0
+# mesv-bio-skill pinned dependencies (B-15).
+#
+# Pin style: EXACT pins (==) for every direct dependency and for the
+# result-affecting transitive deps (scikit-learn, anndata via pydeseq2).
+# Unpinned ">=" floors let a fresh resolve silently change numerical
+# results -- and already broke AlgPred2 (see optional note below).
+# Update pins deliberately, re-run the test suite, and record the change;
+# do not loosen back to floors.
+#
+# Verified environment: Python 3.12.3, Linux x86_64 (2026-12-21 end-to-end
+# run + fresh-venv install test). These exact pins are NOT verified on
+# Python 3.10/3.11: several of them (numpy, scipy, scikit-learn, anndata,
+# pydeseq2) declare Requires-Python >=3.12, so pip cannot even resolve
+# this file on 3.10/3.11. The earlier "Python 3.10-3.12" support claim
+# does not hold for this pinned set; use Python 3.12. Supporting older
+# Pythons would need a separate, separately tested pin set.
+#
+# Optional, NOT installed by default: algpred2==1.4 (AlgPred 2.0 CLI).
+# Its pickled RandomForest model fails to load under scikit-learn 1.10
+# (TypeError: Tree.__cinit__() takes exactly 4 positional arguments
+# (3 given)), and its package metadata does not even declare scikit-learn.
+# Downgrading scikit-learn to a version old enough for that pickle would
+# conflict with pydeseq2==0.7.0 (requires scikit-learn>=1.6, numpy>=2.2,
+# pandas>=2.3), so AlgPred2 stays an optional extra: if present and
+# working it is used in Step 2.1c; if absent or broken, Step 2.1c falls
+# back to the FAO/WHO screen and stamps that fallback (with the captured
+# stderr) in its log, warnings, and metrics -- never silently.
+#
+# Direct dependencies (imported by scripts/):
+pandas==3.1.2
+numpy==2.5.5
+scipy==1.18.1
+matplotlib==3.11.2
+requests==2.34.2
+pydeseq2==0.7.0
+biopython==1.89
+pymupdf==2.3
 pymol-open-source-whl==3.2.0.3
+pillow==13.0.0
+# Result-affecting transitive deps (via pydeseq2), pinned for reproducibility:
+scikit-learn==1.10.0
+anndata==0.13.5

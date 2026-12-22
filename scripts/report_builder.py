@@ -41,6 +41,13 @@ from stage1_utils import (
     write_json_atomic,
     write_text_atomic,
 )
+from exit_codes import (
+    EXIT_CODE_EPILOG,
+    EXIT_VALIDATION,
+    report_integrity_banner,
+    resolve_badge,
+    run_state_step_statuses,
+)
 
 
 def encode_image_b64(img_path: Path) -> str:
@@ -356,19 +363,6 @@ def render_markdown_basic(md_text: str) -> str:
     return "\n".join(out)
 
 
-def resolve_badge(qc_raw: str, warnings_list: Sequence[Any]) -> tuple[str, str]:
-    qc = str(qc_raw or "INFO").upper()
-    if qc == "FAIL":
-        return "fail", "FAIL"
-    if qc == "WARN":
-        return "warn", "WARN"
-    if qc == "PASS" and warnings_list:
-        return "warn", "PASS (WARN)"
-    if qc == "PASS":
-        return "pass", "PASS"
-    return ("warn" if warnings_list else "pass"), qc
-
-
 def format_step_title(step_raw: str, prefix: str) -> str:
     custom = {
         "0.0_fetch_geo_dataset": "0.0 Fetch GEO Dataset",
@@ -440,15 +434,25 @@ def discover_steps(run_dir: Path, max_preview_rows: int = 200) -> list[dict[str,
         key=natural_sort_key,
     )
 
+    rs_statuses = run_state_step_statuses(run_dir)
     steps: list[dict[str, Any]] = []
     for idx, mf in enumerate(metric_files, start=1):
         prefix = mf.name.replace("_metrics.json", "")
-        metrics = json.loads(mf.read_text(encoding="utf-8"))
+        try:
+            metrics = json.loads(mf.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise ValueError(f"Required metrics file is corrupt: {mf} ({exc})") from exc
+        if not isinstance(metrics, dict):
+            raise ValueError(f"Required metrics file is corrupt (not a JSON object): {mf}")
         step_raw = str(metrics.get("step", prefix))
         title = format_step_title(step_raw, prefix)
         warnings_list = metrics.get("warnings") if isinstance(metrics.get("warnings"), list) else []
         qc_raw = str(metrics.get("qc_status") or "UNKNOWN").upper()
         badge_cls, badge_text = resolve_badge(qc_raw, warnings_list)
+        # B-16: run_state STALE/FAILED/AWAITING overrides a stale PASS badge.
+        rs_status = rs_statuses.get(prefix, "")
+        if rs_status in ("STALE", "FAILED", "AWAITING_USER_GATE"):
+            badge_cls, badge_text = resolve_badge(rs_status, warnings_list)
 
         summary_path = metrics_dir / f"{prefix}_summary.md"
         summary_text = summary_path.read_text(encoding="utf-8").strip() if summary_path.exists() else ""
@@ -523,6 +527,8 @@ def discover_steps(run_dir: Path, max_preview_rows: int = 200) -> list[dict[str,
                 "metrics_filename": mf.name,
                 "title": title,
                 "qc_status": qc_raw,
+                "run_state_status": rs_status,
+                "metrics_path": str(mf),
                 "badge_cls": badge_cls,
                 "badge_text": badge_text,
                 "warnings": warnings_list,
@@ -693,7 +699,7 @@ def build_flagged_outliers_box(metrics: dict[str, Any]) -> str:
     </div>"""
 
 
-def build_executive_overview_panel(steps: list[dict[str, Any]]) -> str:
+def build_executive_overview_panel(steps: list[dict[str, Any]], banner_html: str = "") -> str:
     by_code = {s["code"]: s["metrics"] for s in steps}
 
     def _g(code: str, *keys: str, default: Any = "—") -> Any:
@@ -827,7 +833,8 @@ def build_executive_overview_panel(steps: list[dict[str, Any]]) -> str:
 
     return f"""
     <section class="tab-panel active" id="panel_0">
-      <h2>Executive Overview &amp; End-to-End Attrition Funnel <span class="badge pass">{len(steps)} Steps Compiled</span></h2>
+      <h2>Executive Overview &amp; End-to-End Attrition Funnel <span class="badge info">{len(steps)} Steps Compiled</span></h2>
+      {banner_html}
       <h3>Master Stage 1 KPI Summary</h3>
       <div class="kpi-grid">{kpi_cards_html}</div>
       <h3>End-to-End Stage 1 Attrition Funnel</h3>
@@ -858,7 +865,16 @@ def build_html(run_dir: Path, steps: list[dict[str, Any]]) -> tuple[str, dict[st
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     header_badges: list[str] = []
     tab_buttons: list[str] = ['<button class="tab-btn active" onclick="openTab(0)">Overview</button>']
-    panels_html: list[str] = [build_executive_overview_panel(steps)]
+    banner_html = report_integrity_banner(
+        run_dir, ("step0_", "step1_"),
+        metric_files=[Path(s["metrics_path"]) for s in steps],
+        step_keys=[s["prefix"] for s in steps],
+        outputs_list=[
+            [str(x) for x in ((s["metrics"].get("outputs") or {}).get("tables") or [])]
+            for s in steps
+        ],
+    )
+    panels_html: list[str] = [build_executive_overview_panel(steps, banner_html)]
 
     total_warnings = 0
     total_figures = 0
@@ -996,6 +1012,9 @@ def build_html(run_dir: Path, steps: list[dict[str, Any]]) -> tuple[str, dict[st
   .badge.warn {{ background: #fef3c7; color: #92400e; }}
   .badge.fail {{ background: #fee2e2; color: #991b1b; }}
   .badge.info {{ background: #dbeafe; color: #1e40af; }}
+  .badge.awaiting {{ background: #ede9fe; color: #5b21b6; }}
+  .badge.stale {{ background: #ffedd5; color: #9a3412; border: 1px dashed #ea580c; }}
+  .badge.unknown {{ background: #e5e7eb; color: #374151; }}
   .telemetry-bar {{ background: #f1f5f9; border: 1px solid #cbd5e1; padding: 8px 14px; border-radius: 6px; font-size: 12.5px; margin-bottom: 14px; color: #334155; }}
   .badge-btn {{ border: none; cursor: pointer; }}
   .badge-btn:hover {{ filter: brightness(0.95); }}
@@ -1246,7 +1265,7 @@ document.addEventListener('DOMContentLoaded', () => {{
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Build Stage 1 interactive HTML pipeline report from run directory.")
+    parser = argparse.ArgumentParser(description="Build Stage 1 interactive HTML pipeline report from run directory.", epilog=EXIT_CODE_EPILOG)
     parser.add_argument("--run-dir", required=True, help="Path to pipeline run directory")
     parser.add_argument("--max-preview-rows", type=int, default=200, help="Max rows per CSV table preview (default: 200)")
     args = parser.parse_args()
@@ -1254,9 +1273,15 @@ def main() -> int:
     t0 = time.monotonic()
     started_at_utc = utc_now_iso()
     run_dir = Path(args.run_dir)
-    steps = discover_steps(run_dir, max_preview_rows=args.max_preview_rows)
+    try:
+        steps = discover_steps(run_dir, max_preview_rows=args.max_preview_rows)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return EXIT_VALIDATION
     if not steps:
-        sys.exit(f"ERROR: No Stage 1 metrics files found in {run_dir / 'metrics'}")
+        print(f"ERROR: No Stage 1 metrics files found in {run_dir / 'metrics'}",
+              file=sys.stderr)
+        return EXIT_VALIDATION
 
     out_dir = run_dir / "reports"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1281,9 +1306,19 @@ def main() -> int:
         input_files=input_metric_files,
     )
     report_metrics_path = metrics_dir / "stage1_report_metrics.json"
+    # B-16: report qc is derived from compiled steps, never hardcoded PASS.
+    # The builder itself exits 0 when it compiled stale/awaiting/failed
+    # steps (bannered); only missing/corrupt required metrics exit 2.
+    badge_classes = {s["badge_cls"] for s in steps}
+    if "fail" in badge_classes:
+        report_qc = "FAIL"
+    elif badge_classes & {"warn", "awaiting", "stale", "unknown"} or stats["warnings"] > 0:
+        report_qc = "WARN"
+    else:
+        report_qc = "PASS"
     report_metrics = {
         "step": "stage1_report",
-        "qc_status": "PASS",
+        "qc_status": report_qc,
         "elapsed_seconds": elapsed_seconds,
         "steps_included": stats["steps"],
         "figures_embedded": stats["figures"],
@@ -1299,7 +1334,7 @@ def main() -> int:
     }
     write_json_atomic(report_metrics_path, report_metrics)
 
-    rep_status = "COMPLETED_WITH_WARNINGS" if stats["warnings"] > 0 else "COMPLETED"
+    rep_status = "COMPLETED_WITH_WARNINGS" if report_qc != "PASS" else "COMPLETED"
     update_step_state(
         run_dir,
         "stage1_report",

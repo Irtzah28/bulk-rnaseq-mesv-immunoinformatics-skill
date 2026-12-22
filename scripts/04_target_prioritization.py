@@ -3,8 +3,11 @@
 Stage 1, Step 1.4: Topology-Aware Surfaceome Prioritization, Composite Ranking & FASTA Export
 Peer-reviewed, multi-species, host-derived vaccine target discovery:
   - Supports host-derived vaccine contexts ONLY: --vaccine-context {cancer_taa,senolytic,host_surfaceome}
-  - Local compressed Reviewed Human Swiss-Prot proteome cache (data/cache/, TTL-aware, atomic write)
-    with automatic chunked UniProt REST fallback
+  - Run-dir-scoped compressed Reviewed Human Swiss-Prot proteome cache
+    (<run_dir>/cache/, TTL-aware, atomic write, checksummed provenance;
+    --uniprot-cache-path overrides) with automatic chunked UniProt REST
+    fallback. Cache-missing genes are always REST-queried and merged back
+    into the cache; a cache hit never suppresses lookup of missing genes.
   - Strict topology-aware tiering (BIO-01):
       * Tier 1 (Transmembrane_Surface / GPI_Surface): Plasma/Cell membrane AND (TM >= 1 with >= 1
         Extracellular topological domain OR GPI-anchor via Lipidation/KW-0336); exports max_ec_domain_len
@@ -20,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import hashlib
 import json
 import math
 import os
@@ -43,8 +47,10 @@ from stage1_utils import (
     VALID_VACCINE_CONTEXTS,
     build_execution_telemetry,
     utc_now_iso,
+    write_failure_metrics,
     write_json_atomic,
 )
+from exit_codes import EXIT_CODE_EPILOG, exit_code_for_status
 
 UNIPROT_RUN_URL = "https://rest.uniprot.org/idmapping/run"
 UNIPROT_STATUS_URL = "https://rest.uniprot.org/idmapping/status/{job_id}"
@@ -60,7 +66,11 @@ NCBI_GENE_ESUMMARY_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary
 
 CACHE_SCHEMA_VERSION = 2
 REPO_ROOT = Path(__file__).resolve().parent.parent
+# Legacy repo-tree cache location (pre-B-16 default). Kept for explicit
+# --uniprot-cache-path use; the default is now run-dir-scoped so runs never
+# silently share a stale proteome snapshot.
 DEFAULT_HUMAN_CACHE = REPO_ROOT / "data" / "cache" / "uniprot_human_reviewed_9606.json.gz"
+HUMAN_CACHE_FILENAME = "uniprot_human_reviewed_9606.json.gz"
 
 SENOLYTIC_MARKERS = {"GPNMB", "PLAUR", "DPP4", "CD44", "B2M", "NOTCH3", "ICAM1", "VCAM1"}
 
@@ -88,18 +98,75 @@ def clean_ensembl_ids(ids: list[str]) -> list[str]:
     return [re.sub(r"\.\d+$", "", str(x).strip()) for x in ids]
 
 
+ENSEMBL_PREFIX_TAXON = {
+    "ENSG": 9606, "ENSMUSG": 10090, "ENSRNOG": 10116, "ENSDARG": 7955,
+    "ENSGALG": 9031, "ENSBTAG": 9913, "ENSSSCG": 9823, "ENSMMUG": 9544,
+    "ENSCAFG": 9615,
+}
+
+
 def resolve_taxon_id(run_dir: Path, cli_taxon: int | None) -> int:
+    """Validated species taxon from CLI / Step 0.0 / Step 1.3 (all must agree).
+
+    B-08 (fail-closed species identity): the old silent fallback to human
+    (9606) mapped e.g. mouse Entrez IDs -- which overlap numerically with
+    human loci -- onto human Swiss-Prot proteins. Unknown or conflicting
+    taxon now raises; pass --taxon-id explicitly for local-count runs.
+    """
+    sources: dict[str, int] = {}
     if cli_taxon is not None:
-        return int(cli_taxon)
+        if int(cli_taxon) <= 0:
+            raise ValueError(f"Invalid --taxon-id {cli_taxon}: must be a positive NCBI Taxonomy ID.")
+        sources["--taxon-id"] = int(cli_taxon)
     m0_path = run_dir / "metrics" / "step0_0_metrics.json"
     if m0_path.exists():
         try:
             m0 = json.loads(m0_path.read_text(encoding="utf-8"))
-            if m0.get("suggested_taxon_id"):
-                return int(m0["suggested_taxon_id"])
-        except Exception:
-            pass
-    return 9606
+        except Exception as exc:
+            raise ValueError(f"Unreadable Step 0.0 metrics {m0_path} ({exc}); cannot validate species.") from exc
+        if m0.get("suggested_taxon_id"):
+            sources["step0_0_metrics"] = int(m0["suggested_taxon_id"])
+        build_taxon = {"GRCh38.p13": 9606, "GRCm39": 10090}.get(str(m0.get("genome_build") or ""))
+        if build_taxon:
+            sources["step0_0_genome_build"] = build_taxon
+    m13_path = run_dir / "metrics" / "step1_3_metrics.json"
+    if m13_path.exists():
+        try:
+            m13 = json.loads(m13_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise ValueError(f"Unreadable Step 1.3 metrics {m13_path} ({exc}); cannot validate species.") from exc
+        taxon13 = (m13.get("deg_stats") or {}).get("taxon_id_used")
+        if taxon13:
+            sources["step1_3_metrics"] = int(taxon13)
+    distinct = set(sources.values())
+    if len(distinct) > 1:
+        raise ValueError(
+            f"Species/taxon mismatch across sources {sources}; refusing to pick "
+            "one silently -- make --taxon-id / Step 0.0 / Step 1.3 agree (B-08)."
+        )
+    if not distinct:
+        raise ValueError(
+            "Species/taxon could not be validated from --taxon-id, Step 0.0 "
+            "metrics, or Step 1.3 metrics; pass --taxon-id explicitly. "
+            "Refusing to default to human (9606)."
+        )
+    return distinct.pop()
+
+
+def validate_ensembl_prefix_taxon(query_ids: Sequence[str], taxon_id: int) -> None:
+    """Ensembl gene-ID prefixes encode species; they must match the taxon."""
+    prefix_taxa = set()
+    for gid in query_ids:
+        u = str(gid).strip().upper()
+        for pref, tax in sorted(ENSEMBL_PREFIX_TAXON.items(), key=lambda kv: -len(kv[0])):
+            if u.startswith(pref):
+                prefix_taxa.add(tax)
+                break
+    if prefix_taxa and prefix_taxa != {int(taxon_id)}:
+        raise ValueError(
+            f"Ensembl ID species prefix taxon {sorted(prefix_taxa)} does not match "
+            f"validated taxon {taxon_id}; refusing cross-species annotation (B-08)."
+        )
 
 
 def parse_uniprot_entry(entry: dict) -> dict:
@@ -317,7 +384,7 @@ def _build_human_cache_payload(entries: Sequence[dict]) -> dict:
             if syn and syn.upper() not in by_gene_name:
                 by_gene_name[syn.upper()] = acc
 
-    return {
+    payload = {
         "cache_schema_version": CACHE_SCHEMA_VERSION,
         "taxon_id": 9606,
         "created_at_utc": utc_now_iso(),
@@ -327,9 +394,38 @@ def _build_human_cache_payload(entries: Sequence[dict]) -> dict:
         "by_ensembl": by_ensembl,
         "by_gene_name": by_gene_name,
     }
+    _stamp_cache_provenance(payload, source=UNIPROT_HUMAN_STREAM_URL)
+    return payload
+
+
+def _cache_entries_sha256(payload: dict) -> str:
+    """Checksum over cache entries + indexes (canonical JSON, sorted keys)."""
+    core = {
+        "entries": payload.get("entries") or {},
+        "by_gene_id": payload.get("by_gene_id") or {},
+        "by_ensembl": payload.get("by_ensembl") or {},
+        "by_gene_name": payload.get("by_gene_name") or {},
+    }
+    blob = json.dumps(core, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()
+
+
+def _stamp_cache_provenance(payload: dict, source: str) -> dict:
+    payload["entry_count"] = len(payload.get("entries") or {})
+    payload["provenance"] = {
+        "source": source,
+        "stamped_at_utc": utc_now_iso(),
+        "cache_schema_version": payload.get("cache_schema_version", CACHE_SCHEMA_VERSION),
+        "taxon_id": payload.get("taxon_id", 9606),
+        "entry_count": payload["entry_count"],
+        "entries_sha256": _cache_entries_sha256(payload),
+    }
+    return payload
 
 
 def _write_gzip_json_atomic(path: Path, payload: dict) -> None:
+    if not (payload.get("provenance") or {}).get("entries_sha256"):
+        _stamp_cache_provenance(payload, source="local_cache_write")
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     with gzip.open(tmp_path, "wt", encoding="utf-8") as gz:
@@ -342,38 +438,82 @@ def load_or_build_human_uniprot_cache(
     ttl_days: int = 30,
     refresh: bool = False,
 ) -> tuple[dict | None, dict]:
-    """Load local compressed Reviewed Human Swiss-Prot proteome cache or refresh from UniProtKB stream."""
+    """Load the Reviewed Human Swiss-Prot cache or refresh it from UniProtKB.
+
+    B-16 cache discipline: a corrupt / schema-mismatched / checksum-mismatched
+    / empty cache is a LOUD warning (telemetry ``cache_corrupt=True``), never
+    a silent empty result -- the caller then falls back to the UniProt stream
+    refresh and, failing that, to chunked REST for every gene. Provenance
+    (source, entry count, entries SHA-256) is stamped into the cache payload
+    and surfaced in telemetry for the step metrics.
+    """
     telemetry: Dict[str, Any] = {
         "cache_path": str(cache_path),
         "cache_hit": False,
         "cache_age_days": None,
         "cache_schema_version": CACHE_SCHEMA_VERSION,
         "stream_refreshed": False,
+        "cache_corrupt": False,
+        "cache_corrupt_reason": None,
+        "cache_legacy_no_provenance": False,
+        "cache_provenance": None,
+        "cache_missing_queried_via_rest": 0,
+        "cache_rest_hits_merged": 0,
     }
 
     if cache_path.exists() and not refresh:
         try:
             with gzip.open(cache_path, "rt", encoding="utf-8") as gz:
                 payload = json.load(gz)
-            if (
-                isinstance(payload, dict)
-                and payload.get("cache_schema_version") == CACHE_SCHEMA_VERSION
-                and payload.get("taxon_id") == 9606
-                and isinstance(payload.get("entries"), dict)
-            ):
-                created_str = str(payload.get("created_at_utc") or "")
-                age_days = 0.0
-                if created_str:
-                    dt = datetime.strptime(created_str, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-                    age_days = round((datetime.now(timezone.utc) - dt).total_seconds() / 86400.0, 3)
-                telemetry["cache_age_days"] = age_days
-                if age_days <= float(ttl_days):
-                    telemetry["cache_hit"] = True
-                    return payload, telemetry
-        except Exception:
-            pass
+            if not isinstance(payload, dict):
+                raise ValueError("cache payload is not a JSON object")
+            if payload.get("cache_schema_version") != CACHE_SCHEMA_VERSION:
+                raise ValueError(
+                    f"cache_schema_version={payload.get('cache_schema_version')!r} "
+                    f"!= {CACHE_SCHEMA_VERSION}")
+            if payload.get("taxon_id") != 9606:
+                raise ValueError(f"cache taxon_id={payload.get('taxon_id')!r} != 9606")
+            entries = payload.get("entries")
+            if not isinstance(entries, dict) or not entries:
+                raise ValueError("cache entries missing or empty")
+            provenance = payload.get("provenance") or {}
+            recorded_sha = str(provenance.get("entries_sha256") or "")
+            if recorded_sha:
+                actual_sha = _cache_entries_sha256(payload)
+                if actual_sha != recorded_sha:
+                    raise ValueError(
+                        "cache entries checksum mismatch "
+                        f"(recorded {recorded_sha[:12]}..., actual {actual_sha[:12]}...)")
+            else:
+                # Legacy pre-provenance cache: usable, but say so and stamp it.
+                telemetry["cache_legacy_no_provenance"] = True
+                print(
+                    "  [Step 1.4] WARNING: UniProt cache has no provenance/"
+                    "checksum stamp (legacy cache); stamping it now. "
+                    f"Cache: {cache_path}")
+                _stamp_cache_provenance(payload, source="legacy_cache_no_provenance")
+            created_str = str(payload.get("created_at_utc") or "")
+            age_days = 0.0
+            if created_str:
+                dt = datetime.strptime(created_str, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+                age_days = round((datetime.now(timezone.utc) - dt).total_seconds() / 86400.0, 3)
+            telemetry["cache_age_days"] = age_days
+            telemetry["cache_provenance"] = payload.get("provenance")
+            if age_days <= float(ttl_days):
+                telemetry["cache_hit"] = True
+                return payload, telemetry
+            print(
+                f"  [Step 1.4] UniProt cache expired (age {age_days:.1f}d > "
+                f"TTL {ttl_days}d); refreshing.")
+        except Exception as exc:
+            telemetry["cache_corrupt"] = True
+            telemetry["cache_corrupt_reason"] = str(exc)
+            print(
+                "  [Step 1.4] WARNING: UniProt human proteome cache is "
+                f"corrupt/unusable ({exc}); ignoring it and falling back to "
+                f"UniProt stream/REST. Cache: {cache_path}")
 
-    # Cache miss / expired / refresh requested -> attempt UniProtKB reviewed human stream
+    # Cache miss / expired / corrupt / refresh -> UniProtKB reviewed human stream
     try:
         print(f"[Step 1.4] Refreshing Reviewed Human Swiss-Prot cache -> {cache_path} ...")
         resp = requests.get(UNIPROT_HUMAN_STREAM_URL, timeout=180)
@@ -386,11 +526,53 @@ def load_or_build_human_uniprot_cache(
             _write_gzip_json_atomic(cache_path, payload)
             telemetry["stream_refreshed"] = True
             telemetry["cache_age_days"] = 0.0
+            telemetry["cache_provenance"] = payload.get("provenance")
             return payload, telemetry
+        print("  [Step 1.4] WARNING: UniProt human stream returned 0 entries; "
+              "will fall back to chunked REST API.")
     except Exception as exc:
         print(f"  [Step 1.4] Human proteome stream cache unavailable ({exc}); will fall back to chunked REST API.")
 
     return None, telemetry
+
+
+def merge_rest_hits_into_cache(
+    payload: dict,
+    hits: dict[str, dict],
+    from_db: str,
+    cache_path: Path,
+) -> int:
+    """Merge REST-resolved entries into the cache and rewrite it atomically.
+
+    Returns the number of entries added/replaced. Provenance is restamped
+    (source=rest_merge) so metrics always carry a current checksum.
+    """
+    entries = payload.setdefault("entries", {})
+    by_gene_id = payload.setdefault("by_gene_id", {})
+    by_ensembl = payload.setdefault("by_ensembl", {})
+    by_gene_name = payload.setdefault("by_gene_name", {})
+    merged = 0
+    for qid, entry in hits.items():
+        acc = str(entry.get("uniprot_id") or "").strip()
+        if not acc:
+            continue
+        prev = entries.get(acc)
+        if prev is None or int(entry.get("protein_length_aa") or 0) >= int(prev.get("protein_length_aa") or 0):
+            entries[acc] = dict(entry)
+            merged += 1
+        if from_db == "GeneID":
+            by_gene_id[str(qid)] = acc
+        elif from_db == "Ensembl":
+            by_ensembl[str(qid).upper()] = acc
+        else:
+            by_gene_name[str(qid).upper()] = acc
+        gene_symbol = str(entry.get("gene_symbol") or "").strip()
+        if gene_symbol:
+            by_gene_name.setdefault(gene_symbol.upper(), acc)
+    if merged:
+        _stamp_cache_provenance(payload, source="rest_merge")
+        _write_gzip_json_atomic(cache_path, payload)
+    return merged
 
 
 def lookup_in_human_cache(
@@ -415,13 +597,85 @@ def lookup_in_human_cache(
     return hits
 
 
+UNIPROT_SEARCH_URL = "https://rest.uniprot.org/uniprotkb/search"
+UNIPROT_ENTRY_FIELDS = (
+    "accession,gene_names,protein_name,organism_id,reviewed,"
+    "cc_subcellular_location,cc_disease,cc_tissue_specificity,cc_function,"
+    "ft_transmem,ft_signal,ft_lipid,ft_topo_dom,keyword,sequence,xref_geneid,xref_ensembl"
+)
+
+
+def uniprot_search_fallback(
+    ids: list[str],
+    from_db: str,
+    taxon_id: int,
+    stats_acc: dict[str, int],
+) -> list[dict]:
+    """Fallback when the ID-mapping job endpoint is degraded/unreachable.
+
+    The idmapping/run endpoint can hang (observed 2026-12-21: POST read
+    timeouts >40 s while uniprotkb/search answered in ~1 s). Query the
+    search API directly with xref clauses, reviewed + organism constrained,
+    and return the same {from, to} shape as the mapping API. Entries are
+    matched back to query IDs via their cross-references / gene names —
+    never by position.
+    """
+    def clause(qid: str) -> str:
+        if from_db == "GeneID":
+            return f"(xref:geneid-{qid})"
+        if from_db == "Ensembl":
+            return f"(xref:ensembl-{qid})"
+        return f"(gene_exact:{qid})"
+
+    wanted = {str(i) for i in ids}
+    results: list[dict] = []
+    for start in range(0, len(ids), 25):
+        chunk = ids[start : start + 25]
+        query = (
+            f"(organism_id:{taxon_id}) AND (reviewed:true) AND ("
+            + " OR ".join(clause(str(i)) for i in chunk)
+            + ")"
+        )
+        resp = requests.get(
+            UNIPROT_SEARCH_URL,
+            params={"query": query, "format": "json", "size": "500", "fields": UNIPROT_ENTRY_FIELDS},
+            timeout=60,
+        )
+        resp.raise_for_status()
+        for entry in resp.json().get("results", []):
+            matched: set[str] = set()
+            for xref in entry.get("uniProtKBCrossReferences", []) or []:
+                db = str(xref.get("database", ""))
+                xid = str(xref.get("id", ""))
+                if from_db == "GeneID" and db == "GeneID" and xid in wanted:
+                    matched.add(xid)
+                elif from_db == "Ensembl" and db == "Ensembl" and xid.split(".")[0].upper() in {w.upper() for w in wanted}:
+                    matched.add(next(w for w in wanted if w.upper() == xid.split(".")[0].upper()))
+            if from_db == "Gene_Name":
+                names = set()
+                for g in entry.get("genes", []) or []:
+                    if (g.get("geneName") or {}).get("value"):
+                        names.add(str(g["geneName"]["value"]).upper())
+                matched |= {w for w in wanted if w.upper() in names}
+            for qid in sorted(matched):
+                results.append({"from": qid, "to": entry})
+    stats_acc["search_fallback_batches"] = stats_acc.get("search_fallback_batches", 0) + 1
+    return results
+
+
 def uniprot_map_batch(
     ids: list[str],
     from_db: str,
     taxon_id: int,
     stats_acc: dict[str, int],
 ) -> list[dict]:
-    """Submit a batch of IDs to UniProt ID Mapping API and stream JSON results with retry tracking."""
+    """Submit a batch of IDs to UniProt ID Mapping API and stream JSON results with retry tracking.
+
+    If the mapping job endpoint fails after bounded retries, fall back to
+    the uniprotkb/search API (same reviewed/organism constraints) before
+    giving up — a degraded job endpoint must not block the whole step when
+    an equivalent official endpoint is healthy. Both failing is fatal.
+    """
     payload = {
         "from": from_db,
         "to": "UniProtKB",
@@ -466,8 +720,18 @@ def uniprot_map_batch(
             return res.json().get("results", [])
         except Exception as exc:
             if attempt == max_attempts - 1:
-                stats_acc["failed_batches"] += 1
-                raise RuntimeError(f"UniProt batch mapping failed after {max_attempts} attempts: {exc}") from exc
+                print(
+                    f"  [Step 1.4] UniProt ID-mapping failed after {max_attempts} attempts ({exc}); "
+                    "falling back to uniprotkb/search API..."
+                )
+                try:
+                    return uniprot_search_fallback(ids, from_db, taxon_id, stats_acc)
+                except Exception as fallback_exc:
+                    stats_acc["failed_batches"] += 1
+                    raise RuntimeError(
+                        f"UniProt batch mapping failed after {max_attempts} attempts: {exc}; "
+                        f"search fallback also failed: {fallback_exc}"
+                    ) from fallback_exc
             stats_acc["api_retries"] += 1
             wait_s = 2.5 * (attempt + 1)
             print(f"  [Step 1.4] Transient UniProt API error (attempt {attempt + 1}/{max_attempts}); retrying in {wait_s:.1f}s...")
@@ -508,6 +772,7 @@ def resolve_unmapped_biotypes(
     gene_col: str,
     from_db: str,
     cache_dir: Path,
+    taxon_id: int | None = None,
 ) -> pd.DataFrame:
     """Resolve biotype for unmapped DEGs using Step 1.3 gene_biotype first, then cached NCBI Gene esummary, then prefix heuristics."""
     if unmapped_df.empty:
@@ -547,8 +812,14 @@ def resolve_unmapped_biotypes(
                     for gid in chunk:
                         doc = res_map.get(gid)
                         if isinstance(doc, dict):
-                            btype = str(doc.get("type_of_gene") or "").strip() or "unknown_unclassified"
-                            biotype_cache[gid] = btype
+                            # B-08: an Entrez ID from another species must not
+                            # supply this locus's biotype.
+                            doc_taxid = (doc.get("organism") or {}).get("taxid")
+                            if taxon_id is not None and doc_taxid is not None and int(doc_taxid) != int(taxon_id):
+                                biotype_cache[gid] = "unknown_unclassified"
+                            else:
+                                btype = str(doc.get("type_of_gene") or "").strip() or "unknown_unclassified"
+                                biotype_cache[gid] = btype
                         else:
                             biotype_cache[gid] = "unknown_unclassified"
             except Exception:
@@ -800,7 +1071,7 @@ def format_target_records(df: pd.DataFrame, gene_col: str, k: int = 5) -> list[d
     return records
 
 
-def _write_fasta_from_df(df: pd.DataFrame, out_path: Path, gene_col: str) -> int:
+def _write_fasta_from_df(df: pd.DataFrame, out_path: Path, gene_col: str, stamp: str = "") -> int:
     fasta_records = []
     for _, row in df.iterrows():
         seq = str(row["sequence"]).strip()
@@ -811,6 +1082,7 @@ def _write_fasta_from_df(df: pd.DataFrame, out_path: Path, gene_col: str) -> int
             f">{row['uniprot_id']}|{sym}|tier={row['surface_tier']}|loc={row['surface_class']}|"
             f"TM={int(row['transmembrane_helices'])}|EC_max={int(row['max_ec_domain_len'])}|"
             f"log2FC={float(row['log2FoldChange']):.2f}|priority={float(row['priority_score']):.4f}"
+            + (f"|{stamp}" if stamp else "")
         )
         wrapped = "\n".join(seq[k : k + 60] for k in range(0, len(seq), 60))
         fasta_records.append(f"{header}\n{wrapped}")
@@ -856,12 +1128,13 @@ Because antibody-accessible vaccines and surface-targeted therapeutics require v
     out_path.write_text(md, encoding="utf-8")
 
 
-def main():
+def main(argv: Sequence[str] | None = None) -> int:
     started_at_utc = utc_now_iso()
     t0 = time.monotonic()
 
     parser = argparse.ArgumentParser(
-        description="Stage 1.4: Topology-Aware Surfaceome Prioritization & FASTA Export"
+        description="Stage 1.4: Topology-Aware Surfaceome Prioritization & FASTA Export",
+        epilog=EXIT_CODE_EPILOG,
     )
     parser.add_argument("--run-dir", required=True, help="Root run directory (5-folder standard)")
     parser.add_argument("--degs", default=None, help="Significant DEGs CSV (default: <run_dir>/tables/step1_3_significant_degs.csv)")
@@ -870,12 +1143,13 @@ def main():
     parser.add_argument("--target-class", choices=["all", "membrane_only", "secreted_only"], default="all", help="Sub-filter surfaceome targets (default: all)")
     parser.add_argument("--vaccine-context", choices=list(VALID_VACCINE_CONTEXTS), default="cancer_taa", help="Host-derived vaccine context (default: cancer_taa)")
     parser.add_argument("--tier1-only", action="store_true", help="Restrict step1_4_target_proteins.fasta to Tier 1 membrane/GPI targets only")
-    parser.add_argument("--taxon-id", type=int, default=None, help="NCBI Taxonomy ID (auto-detected from Step 0.0; fallback: 9606)")
+    parser.add_argument("--taxon-id", type=int, default=None, help="NCBI Taxonomy ID (from Step 0.0/Step 1.3 if omitted; REQUIRED if species cannot be validated -- never defaults to human 9606)")
+    parser.add_argument("--allow-intracellular-fallback", action="store_true", help="EXPLICIT OVERRIDE (non-publication): if NO Tier 1/2 surfaceome targets qualify, export all annotated DEGs incl. intracellular proteins to the Stage 2 handoff, stamped NON_PUBLICATION in metrics and FASTA headers. Default: empty handoff + FAILED status (surface accessibility is the premise of this pipeline).")
     parser.add_argument("--max-fasta", type=int, default=None, help="Optional cap on top prioritized protein sequences exported to FASTA")
     parser.add_argument("--cache-ttl-days", type=int, default=30, help="Local human Swiss-Prot cache TTL in days (default: 30)")
     parser.add_argument("--refresh-uniprot-cache", action="store_true", help="Force refresh of local human Swiss-Prot cache")
-    parser.add_argument("--uniprot-cache-path", default=str(DEFAULT_HUMAN_CACHE), help="Override path to compressed human Swiss-Prot cache")
-    args = parser.parse_args()
+    parser.add_argument("--uniprot-cache-path", default=None, help="Override path to compressed human Swiss-Prot cache (default: <run-dir>/cache/uniprot_human_reviewed_9606.json.gz, run-dir-scoped so runs never share a stale snapshot)")
+    args = parser.parse_args(argv)
 
     run_dir = Path(args.run_dir)
     tables_dir = run_dir / "tables"
@@ -889,7 +1163,21 @@ def main():
     if not degs_path.exists():
         sys.exit(f"ERROR: Significant DEGs file not found: {degs_path}")
 
-    taxon_id = resolve_taxon_id(run_dir, args.taxon_id)
+    try:
+        taxon_id = resolve_taxon_id(run_dir, args.taxon_id)
+    except ValueError as exc:
+        write_failure_metrics(
+            run_dir,
+            step_key="step1_4",
+            step_name="1.4_target_annotation_surfaceome_prioritization",
+            error_message=str(exc),
+            started_at_utc=started_at_utc,
+            elapsed_seconds=time.monotonic() - t0,
+            cli_args=vars(args),
+            extra={"species_validation": {"status": "FAILED", "reason": str(exc)},
+                   "handoff_status": "FAILED_SPECIES_UNVALIDATED"},
+        )
+        sys.exit(f"ERROR: {exc}")
     warnings_list: list[str] = []
     fallbacks_used: list[str] = []
     api_stats = {"api_retries": 0, "failed_batches": 0, "gene_name_fallback_hits": 0}
@@ -918,30 +1206,90 @@ def main():
     query_ids = clean_ensembl_ids(raw_ids) if from_db == "Ensembl" else raw_ids
     sub_df["_query_id"] = clean_ensembl_ids(sub_df[gene_col].tolist()) if from_db == "Ensembl" else sub_df[gene_col]
 
+    if from_db == "Ensembl":
+        try:
+            validate_ensembl_prefix_taxon(query_ids, taxon_id)
+        except ValueError as exc:
+            write_failure_metrics(
+                run_dir,
+                step_key="step1_4",
+                step_name="1.4_target_annotation_surfaceome_prioritization",
+                error_message=str(exc),
+                started_at_utc=started_at_utc,
+                elapsed_seconds=time.monotonic() - t0,
+                cli_args=vars(args),
+                extra={"species_validation": {"status": "FAILED", "reason": str(exc)},
+                       "handoff_status": "FAILED_SPECIES_UNVALIDATED"},
+            )
+            sys.exit(f"ERROR: {exc}")
+
     print(f"[Step 1.4] Context={args.vaccine_context} | ID={from_db} | Mapping {len(query_ids):,} {args.direction}-DEGs (Taxon {taxon_id})...")
 
     best_hits: dict[str, dict] = {}
-    cache_telemetry = {
-        "cache_path": args.uniprot_cache_path,
+    cache_path = (
+        Path(args.uniprot_cache_path) if args.uniprot_cache_path
+        else cache_dir / HUMAN_CACHE_FILENAME
+    )
+    cache_telemetry: Dict[str, Any] = {
+        "cache_path": str(cache_path),
         "cache_hit": False,
         "cache_age_days": None,
         "cache_schema_version": CACHE_SCHEMA_VERSION,
         "stream_refreshed": False,
+        "cache_corrupt": False,
+        "cache_provenance": None,
+        "cache_missing_queried_via_rest": 0,
+        "cache_rest_hits_merged": 0,
     }
     human_cache: dict | None = None
     if taxon_id == 9606:
         human_cache, cache_telemetry = load_or_build_human_uniprot_cache(
-            Path(args.uniprot_cache_path),
+            cache_path,
             ttl_days=args.cache_ttl_days,
             refresh=args.refresh_uniprot_cache,
         )
+        if cache_telemetry.get("cache_corrupt"):
+            warnings_list.append(
+                "UniProt human proteome cache was corrupt/unusable "
+                f"({cache_telemetry.get('cache_corrupt_reason')}); fell back "
+                "to UniProt stream/REST -- no genes were silently dropped "
+                "because of the cache."
+            )
+            fallbacks_used.append("uniprot_cache_corrupt_rest_fallback")
         if human_cache is not None:
             best_hits = lookup_in_human_cache(human_cache, query_ids, from_db)
 
+    # B-16: cache-missing genes are ALWAYS REST-queried. Previously a cache
+    # hit suppressed the REST lookup entirely, so any gene absent from the
+    # (possibly stale/shared) cache was silently treated as unmapped.
     missing_after_cache = [q for q in query_ids if q not in best_hits]
-    if human_cache is None and missing_after_cache:
+    if missing_after_cache:
         fallbacks_used.append("uniprot_rest_chunked_idmapping")
-        best_hits.update(query_uniprot_batches(missing_after_cache, from_db, taxon_id, api_stats))
+        cache_telemetry["cache_missing_queried_via_rest"] = len(missing_after_cache)
+        try:
+            rest_hits = query_uniprot_batches(missing_after_cache, from_db, taxon_id, api_stats)
+        except Exception as exc:
+            write_failure_metrics(
+                run_dir,
+                step_key="step1_4",
+                step_name="1.4_target_annotation_surfaceome_prioritization",
+                error_message=(
+                    f"UniProt REST lookup failed for {len(missing_after_cache)} "
+                    f"cache-missing gene(s): {exc}. Refusing to continue with "
+                    "cache-only results, which would silently undercount targets."),
+                started_at_utc=started_at_utc,
+                elapsed_seconds=time.monotonic() - t0,
+                cli_args=vars(args),
+                extra={"uniprot_cache": cache_telemetry},
+            )
+            print(f"ERROR: UniProt REST lookup failed for cache-missing genes: {exc}",
+                  file=sys.stderr)
+            return 1
+        best_hits.update(rest_hits)
+        if human_cache is not None and rest_hits:
+            cache_telemetry["cache_rest_hits_merged"] = merge_rest_hits_into_cache(
+                human_cache, rest_hits, from_db, cache_path)
+            cache_telemetry["cache_provenance"] = human_cache.get("provenance")
 
     # Secondary fallback via official Gene Symbol for unmapped GeneID/Ensembl rows
     if has_input_symbol and from_db in ("GeneID", "Ensembl"):
@@ -957,9 +1305,18 @@ def main():
             fb_hits: dict[str, dict] = {}
             if human_cache is not None:
                 fb_hits = lookup_in_human_cache(human_cache, list(sym_to_qids.keys()), "Gene_Name")
-            else:
+            # B-16: symbols missing from the cache are REST-queried too.
+            fb_missing = [s for s in sym_to_qids if s not in fb_hits]
+            if fb_missing:
                 try:
-                    fb_hits = query_uniprot_batches(list(sym_to_qids.keys()), "Gene_Name", taxon_id, api_stats)
+                    fb_rest = query_uniprot_batches(fb_missing, "Gene_Name", taxon_id, api_stats)
+                    fb_hits.update(fb_rest)
+                    if human_cache is not None and fb_rest:
+                        cache_telemetry["cache_rest_hits_merged"] = (
+                            int(cache_telemetry.get("cache_rest_hits_merged") or 0)
+                            + merge_rest_hits_into_cache(
+                                human_cache, fb_rest, "Gene_Name", cache_path))
+                        cache_telemetry["cache_provenance"] = human_cache.get("provenance")
                 except Exception as exc:
                     warnings_list.append(f"Optional secondary Gene_Name UniProt fallback skipped after retries: {exc}")
             for sym_key, parsed_entry in fb_hits.items():
@@ -979,7 +1336,7 @@ def main():
 
     # Audit unmapped DEGs + resolve biotypes
     unmapped_sub = sub_df.loc[~sub_df["_query_id"].isin(best_hits)].copy()
-    unmapped_df = resolve_unmapped_biotypes(unmapped_sub, gene_col, from_db, cache_dir)
+    unmapped_df = resolve_unmapped_biotypes(unmapped_sub, gene_col, from_db, cache_dir, taxon_id=taxon_id)
     unmapped_csv = tables_dir / "step1_4_unmapped_degs.csv"
     unmapped_df.to_csv(unmapped_csv, index=False)
     unmapped_biotype_breakdown = (
@@ -1009,6 +1366,14 @@ def main():
     tier2_df = annot_df.loc[annot_df["tier_num"] == 2].copy()
     excluded_tier3_df = annot_df.loc[annot_df["tier_num"] == 3].copy()
 
+    # B-08a/B-09 (fail-closed handoff): surface accessibility is the premise
+    # of this pipeline -- an antibody/MESV design cannot reach intracellular
+    # proteins. If no Tier 1 (membrane/GPI) or Tier 2 (secreted) target
+    # qualifies, the Stage 2 handoff is EMPTY and this step FAILS; annotated
+    # intracellular DEGs are never silently substituted. Tier 2 secreted
+    # targets are legitimate antigens (secreted TAAs / SASP) and are carried
+    # in the combined handoff with their tier labels for Step 2.1a.
+    intracellular_fallback_used = False
     if args.target_mode == "surfaceome":
         if args.target_class == "membrane_only" or args.tier1_only:
             targets_df = tier1_df.copy()
@@ -1017,14 +1382,30 @@ def main():
         else:
             targets_df = annot_df.loc[annot_df["tier_num"].isin([1, 2])].copy()
 
-        if targets_df.empty:
+        if targets_df.empty and args.allow_intracellular_fallback:
+            intracellular_fallback_used = True
             warnings_list.append(
-                f"No targets matched target_mode='surfaceome' with target_class='{args.target_class}'; falling back to all annotated DEGs."
+                "NON_PUBLICATION: --allow-intracellular-fallback override used; no Tier 1/2 "
+                "surfaceome targets qualified, so ALL annotated DEGs (incl. intracellular, "
+                "antibody-inaccessible proteins) were exported to the Stage 2 handoff. "
+                "Do not publish or advance these as surface targets."
             )
-            fallbacks_used.append("surfaceome_empty_fallback_all_annotated")
+            fallbacks_used.append("surfaceome_empty_intracellular_fallback_OVERRIDE_NON_PUBLICATION")
             targets_df = annot_df.copy()
+        elif targets_df.empty:
+            warnings_list.append(
+                f"EMPTY HANDOFF: no Tier 1/2 surfaceome targets matched "
+                f"target_class='{args.target_class}' (Tier1={len(tier1_df)}, Tier2={len(tier2_df)} "
+                f"among {len(annot_df)} annotated DEGs). Stage 2 handoff FASTA is empty and "
+                "this step is FAILED; intracellular proteins were NOT substituted. "
+                "Use --allow-intracellular-fallback only for explicit non-publication exploration."
+            )
     else:
         targets_df = annot_df.copy()
+        warnings_list.append(
+            "target_mode='all' explicitly requested: handoff includes non-surface "
+            "(incl. intracellular) annotated DEGs, labelled by tier in FASTA headers."
+        )
 
     targets_df = targets_df.sort_values(by=["priority_score", "padj"], ascending=[False, True])
 
@@ -1052,7 +1433,8 @@ def main():
     tier2_fasta_path = tables_dir / "step1_4_tier2_secreted_targets.fasta"
 
     export_df = targets_df.head(args.max_fasta) if (args.max_fasta is not None and args.max_fasta > 0) else targets_df
-    n_exported = _write_fasta_from_df(export_df, fasta_path, gene_col)
+    fasta_stamp = "NON_PUBLICATION_INTL_FALLBACK=1" if intracellular_fallback_used else ""
+    n_exported = _write_fasta_from_df(export_df, fasta_path, gene_col, stamp=fasta_stamp)
     n_tier1_fasta = _write_fasta_from_df(tier1_df, tier1_fasta_path, gene_col)
     n_tier2_fasta = _write_fasta_from_df(tier2_df, tier2_fasta_path, gene_col)
 
@@ -1082,10 +1464,28 @@ def main():
     top_5_membrane = format_target_records(tier1_df, gene_col, k=5)
     top_5_secreted = format_target_records(tier2_df, gene_col, k=5)
 
-    qc_status = "PASS" if n_exported > 0 else "WARN"
+    # Tier in/out accounting for the combined Stage 2 handoff (B-09): Tier 2
+    # secreted targets must be visible here and carried into Step 2.1a.
+    tier1_in_handoff = int((export_df["tier_num"] == 1).sum()) if not export_df.empty else 0
+    tier2_in_handoff = int((export_df["tier_num"] == 2).sum()) if not export_df.empty else 0
+    non_surface_in_handoff = int((~export_df["tier_num"].isin([1, 2])).sum()) if not export_df.empty else 0
+    if intracellular_fallback_used:
+        handoff_status = "NON_PUBLICATION_INTL_FALLBACK_OVERRIDE"
+        qc_status = "WARN"
+    elif args.target_mode == "surfaceome" and n_exported == 0:
+        handoff_status = "EMPTY_NO_QUALIFYING_SURFACEOME_TARGETS"
+        qc_status = "FAILED"
+    elif n_exported == 0:
+        handoff_status = "EMPTY_NO_TARGETS_EXPORTED"
+        qc_status = "FAILED"
+    else:
+        handoff_status = "READY"
+        qc_status = "PASS"
     metrics = {
         "step": "1.4_target_annotation_surfaceome_prioritization",
         "qc_status": qc_status,
+        "handoff_status": handoff_status,
+        "species_validation": {"status": "PASS", "taxon_id": taxon_id},
         "authenticity_note": "Deterministically computed by 04_target_prioritization.py. Do not manually edit.",
         "scientific_methods": {
             "annotation_database": "UniProtKB Reviewed (Swiss-Prot) canonical entries",
@@ -1108,6 +1508,8 @@ def main():
             "target_class": args.target_class,
             "vaccine_context": args.vaccine_context,
             "tier1_only": bool(args.tier1_only),
+            "allow_intracellular_fallback": bool(args.allow_intracellular_fallback),
+            "intracellular_fallback_used": intracellular_fallback_used,
             "taxon_id": taxon_id,
             "input_degs_count": n_input,
             "max_fasta_cap": args.max_fasta if (args.max_fasta is not None and args.max_fasta > 0) else "ALL",
@@ -1127,6 +1529,10 @@ def main():
             "fasta_sequences_exported": n_exported,
             "tier1_fasta_exported": n_tier1_fasta,
             "tier2_fasta_exported": n_tier2_fasta,
+            "handoff_tier1_count": tier1_in_handoff,
+            "handoff_tier2_secreted_count": tier2_in_handoff,
+            "handoff_non_surface_count": non_surface_in_handoff,
+            "handoff_status": handoff_status,
             "top_5_prioritized_targets": top_5_targets,
             "top_5_cell_membrane_targets": top_5_membrane,
             "top_5_secreted_targets": top_5_secreted,
@@ -1175,7 +1581,12 @@ def main():
     except Exception:
         pass
 
-    step_status = "COMPLETED_WITH_WARNINGS" if (qc_status == "WARN" or metrics["warnings"]) else "COMPLETED"
+    if qc_status == "FAILED":
+        step_status = "FAILED"
+    elif qc_status == "WARN" or metrics["warnings"]:
+        step_status = "COMPLETED_WITH_WARNINGS"
+    else:
+        step_status = "COMPLETED"
     update_step_state(
         run_dir,
         "step1_4",
@@ -1183,16 +1594,23 @@ def main():
         config_hash=metrics["execution_telemetry"]["config_hash"],
         warnings_count=len(metrics["warnings"]),
         metrics_path=str(metrics_path),
-        note=f"context={args.vaccine_context}, Tier1={n_membrane}, Tier2={n_secreted}, ExclT3={n_excluded_t3}",
+        note=f"context={args.vaccine_context}, Tier1={n_membrane}, Tier2={n_secreted}, ExclT3={n_excluded_t3}, handoff={handoff_status}",
     )
 
     print(
-        f"[Step 1.4] Status: {qc_status} | Context: {args.vaccine_context} | Mapped: {n_mapped:,}/{n_input:,} | "
-        f"Tier1={n_membrane:,} | Tier2={n_secreted:,} | ExcludedT3={n_excluded_t3:,} | Exported: {n_exported:,}"
+        f"[Step 1.4] Status: {qc_status} ({handoff_status}) | Context: {args.vaccine_context} | Mapped: {n_mapped:,}/{n_input:,} | "
+        f"Tier1={n_membrane:,} | Tier2={n_secreted:,} | ExcludedT3={n_excluded_t3:,} | Exported: {n_exported:,} "
+        f"(handoff Tier1={tier1_in_handoff}, Tier2-secreted={tier2_in_handoff})"
     )
     print(f"[Step 1.4] Exported {n_exported} sequences -> {fasta_path}")
     print(f"[Step 1.4] Metrics -> {metrics_path}")
+    if qc_status == "FAILED":
+        # Fail-closed: downstream orchestration must not proceed to Stage 2
+        # on an empty handoff (metrics + run_state already record FAILED).
+        # Existing validation-style exit 2 kept (B-16 standard).
+        sys.exit(2)
+    return exit_code_for_status(qc_status)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -27,6 +27,7 @@ import argparse
 import csv
 import json
 import math
+import os
 import re
 import sys
 import time
@@ -47,11 +48,26 @@ except Exception:  # pragma: no cover
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
-from stage2_schema import attach_stage2_telemetry
+from stage2_schema import (
+    attach_stage2_telemetry,
+    classify_failure_error,
+    write_stage2_failure_metrics,
+)
+from exit_codes import EXIT_CODE_EPILOG, exit_code_for_status
 
 
 IEDB_POP_API_URL = "https://api-nextgen-tools.iedb.org/api/v1/pipeline"
 IEDB_POP_RESULTS_URL = "https://api-nextgen-tools.iedb.org/api/v1/results/"
+
+
+class IEDBNetworkError(RuntimeError):
+    """IEDB unreachable / transient HTTP failure (retry later). B-13."""
+    error_class = "network"
+
+
+class IEDBSchemaError(RuntimeError):
+    """IEDB response/payload schema mismatch (fix parser/payload). B-13."""
+    error_class = "schema"
 
 DEFAULT_POPULATIONS: List[str] = [
     "World",
@@ -156,8 +172,10 @@ def build_iedb_sequence_text(entries: Sequence[Tuple[str, str, List[str]]]) -> s
 def _submit_iedb_population_api(
     sequence_text: str,
     populations: Sequence[str],
-    timeout: int = 120,
+    timeout: float = 120,
     retries: int = 3,
+    backoff_base: float = 2.0,
+    deadline: Optional[float] = None,
 ) -> str:
     payload = json.dumps(
         {
@@ -178,8 +196,16 @@ def _submit_iedb_population_api(
         }
     ).encode("utf-8")
 
+    retries = max(1, int(retries))
     last_err: Optional[Exception] = None
     for attempt in range(1, retries + 1):
+        eff_timeout = timeout
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise IEDBNetworkError(
+                    "IEDB Population Coverage canary budget exhausted; API unreachable or too slow")
+            eff_timeout = min(float(timeout), remaining)
         try:
             req = urllib.request.Request(
                 IEDB_POP_API_URL,
@@ -191,81 +217,117 @@ def _submit_iedb_population_api(
                 },
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
                 body = resp.read().decode("utf-8", errors="replace")
                 if resp.status == 200 and body.strip():
                     response = json.loads(body)
                     errors = response.get("errors") or []
                     if errors:
-                        raise RuntimeError(
+                        raise IEDBSchemaError(
                             "IEDB Population Coverage API rejected the request: "
                             + "; ".join(str(error) for error in errors)
                         )
                     result_id = response.get("result_id")
                     if not result_id:
-                        raise RuntimeError(
+                        raise IEDBSchemaError(
                             "IEDB Population Coverage API response did not include result_id: "
                             + body[:1000]
                         )
                     return str(result_id)
-                raise RuntimeError(f"Unexpected HTTP {resp.status} from IEDB Population Coverage API.")
-        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, RuntimeError) as exc:
+                raise IEDBSchemaError(f"Unexpected HTTP {resp.status} from IEDB Population Coverage API.")
+        except IEDBSchemaError:
+            raise
+        except urllib.error.HTTPError as exc:
+            if exc.code in {408, 429, 500, 502, 503, 504}:
+                last_err = exc
+                if attempt < retries:
+                    time.sleep(min(30.0, backoff_base * attempt))
+                    continue
+                raise IEDBNetworkError(
+                    f"HTTP {exc.code} from IEDB Population Coverage API after {retries} attempts") from exc
+            raise IEDBSchemaError(f"HTTP {exc.code} from IEDB Population Coverage API") from exc
+        except json.JSONDecodeError as exc:
+            raise IEDBSchemaError(f"Non-JSON response from IEDB Population Coverage API: {exc}") from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
             last_err = exc
             if attempt < retries:
-                time.sleep(2.0 * attempt)
-    raise RuntimeError(f"IEDB Population Coverage API submission failed after {retries} attempts: {last_err}")
+                time.sleep(min(30.0, backoff_base * attempt))
+                continue
+            raise IEDBNetworkError(
+                f"IEDB Population Coverage API submission failed after {retries} attempts: {last_err}") from exc
+    raise IEDBNetworkError(  # pragma: no cover
+        f"IEDB Population Coverage API submission failed after {retries} attempts: {last_err}")
 
 
 def _get_iedb_population_result(
     result_id: str,
-    timeout: int = 120,
-    max_wait_seconds: int = 1800,
+    timeout: float = 120,
+    max_wait_seconds: float = 1800,
+    deadline: Optional[float] = None,
 ) -> Dict[str, Any]:
     result_url = IEDB_POP_RESULTS_URL + urllib.parse.quote(result_id, safe="")
-    deadline = time.monotonic() + max_wait_seconds
-    while time.monotonic() < deadline:
+    poll_deadline = time.monotonic() + max_wait_seconds
+    if deadline is not None:
+        poll_deadline = min(poll_deadline, deadline)
+    last_poll_err: Optional[Exception] = None
+    while time.monotonic() < poll_deadline:
         req = urllib.request.Request(
             result_url,
             headers={"Accept": "application/json", "User-Agent": "mesv-bio-skill/2.2d"},
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            remaining = poll_deadline - time.monotonic()
+            with urllib.request.urlopen(req, timeout=min(float(timeout), max(1.0, remaining))) as resp:
                 body = resp.read().decode("utf-8", errors="replace")
             response = json.loads(body)
-        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, json.JSONDecodeError) as exc:
-            raise RuntimeError(f"Failed to retrieve IEDB result {result_id}: {exc}") from exc
+        except json.JSONDecodeError as exc:
+            raise IEDBSchemaError(f"Non-JSON IEDB result {result_id}: {exc}") from exc
+        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError) as exc:
+            # Transient poll failure: retry until the deadline, then fail
+            # as network -- never hang past the budget (B-13).
+            last_poll_err = exc
+            time.sleep(min(5.0, max(0.0, poll_deadline - time.monotonic())))
+            continue
 
         status = str(response.get("status") or "").lower()
         if status == "done":
             return response
         if status in {"error", "failed"}:
-            raise RuntimeError(
+            raise IEDBSchemaError(
                 f"IEDB Population Coverage job {result_id} ended with status '{status}': "
                 f"{response.get('errors') or response.get('error') or response}"
             )
         if status not in {"queued", "pending", "running", "processing"}:
-            raise RuntimeError(
+            raise IEDBSchemaError(
                 f"IEDB Population Coverage job {result_id} returned unexpected status "
                 f"'{status or 'missing'}': {response}"
             )
-        time.sleep(min(5.0, max(0.0, deadline - time.monotonic())))
+        time.sleep(min(5.0, max(0.0, poll_deadline - time.monotonic())))
 
-    raise TimeoutError(
-        f"IEDB Population Coverage job {result_id} did not finish within {max_wait_seconds} seconds."
+    raise IEDBNetworkError(
+        f"IEDB Population Coverage job {result_id} did not finish within "
+        f"{max_wait_seconds} seconds"
+        + (f" (last poll error: {last_poll_err})" if last_poll_err else "")
     )
 
 
 def _post_iedb_population_api(
     sequence_text: str,
     populations: Sequence[str],
-    timeout: int = 120,
-    max_wait_seconds: int = 1800,
+    timeout: float = 120,
+    max_wait_seconds: float = 1800,
+    retries: int = 3,
+    backoff_base: float = 2.0,
+    deadline: Optional[float] = None,
 ) -> Dict[str, Any]:
-    result_id = _submit_iedb_population_api(sequence_text, populations, timeout=timeout)
+    result_id = _submit_iedb_population_api(
+        sequence_text, populations, timeout=timeout, retries=retries,
+        backoff_base=backoff_base, deadline=deadline)
     return _get_iedb_population_result(
         result_id,
         timeout=timeout,
         max_wait_seconds=max_wait_seconds,
+        deadline=deadline,
     )
 
 
@@ -285,7 +347,7 @@ def parse_iedb_population_response(response: Dict[str, Any]) -> List[Dict[str, A
         None,
     )
     if not summary:
-        raise RuntimeError(
+        raise IEDBSchemaError(
             "IEDB Population Coverage response did not contain its summary table: "
             + json.dumps(response)[:1500]
         )
@@ -298,7 +360,7 @@ def parse_iedb_population_response(response: Dict[str, Any]) -> List[Dict[str, A
     required = {"population", "mhc_class", "coverage", "average_hit", "pc90"}
     missing = required - columns.keys()
     if missing:
-        raise RuntimeError(f"IEDB Population Coverage summary is missing columns: {sorted(missing)}")
+        raise IEDBSchemaError(f"IEDB Population Coverage summary is missing columns: {sorted(missing)}")
 
     mode_labels = {"i": "Class I", "ii": "Class II", "combined": "Combined"}
     rows: List[Dict[str, Any]] = []
@@ -311,9 +373,9 @@ def parse_iedb_population_response(response: Dict[str, Any]) -> List[Dict[str, A
             average_hit = _safe_float(data_row[columns["average_hit"]])
             pc90 = _safe_float(data_row[columns["pc90"]])
         except (IndexError, KeyError) as exc:
-            raise RuntimeError(f"Malformed IEDB Population Coverage row: {data_row}") from exc
+            raise IEDBSchemaError(f"Malformed IEDB Population Coverage row: {data_row}") from exc
         if coverage is None or average_hit is None or pc90 is None:
-            raise RuntimeError(f"IEDB Population Coverage row contains a missing metric: {data_row}")
+            raise IEDBSchemaError(f"IEDB Population Coverage row contains a missing metric: {data_row}")
         rows.append(
             {
                 "population": population,
@@ -326,17 +388,25 @@ def parse_iedb_population_response(response: Dict[str, Any]) -> List[Dict[str, A
     return rows
 
 
-def run_canary_preflight(timeout: int = 60, max_wait_seconds: int = 300) -> None:
+def run_canary_preflight(timeout: float = 10, max_wait_seconds: float = 45,
+                         retries: int = 2, budget_seconds: float = 45,
+                         backoff_base: float = 1.0) -> None:
     """
-    Lightweight 1-epitope canary check against official IEDB Population Coverage API
-    before submitting the full vaccine epitope set.
+    Fail-fast 1-epitope canary against the IEDB Population Coverage API
+    (B-13): 10 s timeout, 2 attempts, 45 s total budget by default, so an
+    unreachable API fails in well under a minute. Configurable via
+    --canary-timeout/--canary-attempts/--canary-budget-seconds.
     """
     canary_text = "GILGFVFTL\tHLA-A*02:01\n"
+    deadline = time.monotonic() + max(1.0, float(budget_seconds))
     response = _post_iedb_population_api(
         sequence_text=canary_text,
         populations=["World"],
         timeout=timeout,
-        max_wait_seconds=max_wait_seconds,
+        max_wait_seconds=min(max_wait_seconds, budget_seconds),
+        retries=retries,
+        backoff_base=backoff_base,
+        deadline=deadline,
     )
     parsed = parse_iedb_population_response(response)
     world_class_i = next(
@@ -348,7 +418,7 @@ def run_canary_preflight(timeout: int = 60, max_wait_seconds: int = 300) -> None
         None,
     )
     if not world_class_i or world_class_i["coverage_pct"] <= 0.0:
-        raise RuntimeError(
+        raise IEDBSchemaError(
             "IEDB Population Coverage API canary preflight failed to return valid World coverage. "
             f"Parsed response preview: {json.dumps(parsed)[:500]}"
         )
@@ -582,9 +652,10 @@ def write_step_summary_markdown(
     summary_path.write_text(md_text, encoding="utf-8")
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv=None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Step 2.2d: Global & Regional HLA Population Coverage via Official IEDB API."
+        description="Step 2.2d: Global & Regional HLA Population Coverage via Official IEDB API.",
+        epilog=EXIT_CODE_EPILOG,
     )
     parser.add_argument(
         "--run-dir",
@@ -619,16 +690,30 @@ def parse_args() -> argparse.Namespace:
         help="Skip lightweight 1-epitope canary check against official IEDB API.",
     )
     parser.add_argument(
+        "--canary-timeout", type=float,
+        default=float(os.environ.get("IEDB_CANARY_TIMEOUT", "20")),
+        help="Per-request timeout for the fail-fast canary (default: 20s, env IEDB_CANARY_TIMEOUT).",
+    )
+    parser.add_argument(
+        "--canary-attempts", type=int,
+        default=int(os.environ.get("IEDB_CANARY_ATTEMPTS", "2")),
+        help="Max attempts per canary request (default: 2, env IEDB_CANARY_ATTEMPTS).",
+    )
+    parser.add_argument(
+        "--canary-budget-seconds", type=float,
+        default=float(os.environ.get("IEDB_CANARY_BUDGET_SECONDS", "90")),
+        help="Total canary budget (default: 90s, env IEDB_CANARY_BUDGET_SECONDS).",
+    )
+    parser.add_argument(
         "--refresh-local-only",
         action="store_true",
         help="Reuse existing step2_2d_population_coverage_summary.csv on disk without querying remote IEDB APIs.",
     )
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
-def main() -> int:
-    start_time = time.perf_counter()
-    args = parse_args()
+def _run_main(args, state: Dict[str, Any]) -> int:
+    start_time = state["start_time"]
     run_dir = Path(args.run_dir)
     tables_dir = run_dir / "tables"
     metrics_dir = run_dir / "metrics"
@@ -666,16 +751,20 @@ def main() -> int:
     allele_contrib_rows = build_allele_contribution_rows(master_csv)
     write_csv(allele_contrib_csv, allele_contrib_rows)
 
+    state["completed_sections"].extend(["iedb_input_tsv", "allele_contribution_csv"])
     if args.refresh_local_only:
+        state["phase"] = "refresh_local_only"
         print(f"[Step 2.2d] Refreshing local tables/metrics from cached {summary_csv}...", flush=True)
         summary_rows = load_cached_summary_csv(summary_csv)
         populations = [r["population"] for r in summary_rows]
     else:
         if not args.skip_preflight:
             print("[Step 2.2d] Running canary preflight against official IEDB Population Coverage API...", flush=True)
+            state["phase"] = "preflight_canary"
             run_canary_preflight(
-                timeout=min(args.timeout, 60),
-                max_wait_seconds=min(args.max_wait_seconds, 300),
+                timeout=args.canary_timeout,
+                retries=args.canary_attempts,
+                budget_seconds=args.canary_budget_seconds,
             )
             print("[Step 2.2d] Canary preflight PASSED.", flush=True)
 
@@ -684,6 +773,7 @@ def main() -> int:
             f"for {len(tcell_entries)} T-cell epitopes across {len(populations)} populations...",
             flush=True,
         )
+        state["phase"] = "population_coverage_query"
         raw_response = _post_iedb_population_api(
             sequence_text=seq_text_all,
             populations=populations,
@@ -700,11 +790,13 @@ def main() -> int:
         if actual_rows != expected_rows:
             missing_rows = sorted(expected_rows - actual_rows)
             unexpected_rows = sorted(actual_rows - expected_rows)
-            raise RuntimeError(
+            raise IEDBSchemaError(
                 "IEDB Population Coverage returned an incomplete or unexpected population/mode set. "
                 f"Missing: {missing_rows}; unexpected: {unexpected_rows}"
             )
 
+        state["completed_sections"].append("population_coverage_query")
+        state["phase"] = "aggregation_and_outputs"
         summary_rows = pivot_population_summary(all_long_rows, populations)
         write_csv(long_csv, all_long_rows)
         write_csv(summary_csv, summary_rows)
@@ -730,6 +822,9 @@ def main() -> int:
                 "Caveat: AFND regional coverage is sensitive to population-specific alleles outside the 27-allele reference panel."
             )
 
+    # B-16: zero/missing population coverage is a WARN result (exit 0), not
+    # a progression gate -- construct assembly does not consume coverage.
+    # It is never labelled PASS.
     run_status = "PASS" if len(summary_rows) > 0 and float(world_cov["combined_coverage_pct"] or 0.0) > 0.0 else "WARN"
     if run_status != "PASS":
         warnings_list.append("World combined population coverage is missing or <= 0%.")
@@ -793,7 +888,44 @@ def main() -> int:
         f"Summary -> {summary_csv}",
         flush=True,
     )
-    return 0
+    return exit_code_for_status(run_status)
+
+
+
+def main(argv=None) -> int:
+    """Failure-disciplined entry point (B-13): structured step2_2d failure
+    metrics (error_class + phase), run_state FAILED, completed local
+    artifacts preserved, one-line error, non-zero exit, no traceback."""
+    args = parse_args(argv)
+    run_dir = Path(args.run_dir)
+    state: Dict[str, Any] = {
+        "start_time": time.perf_counter(),
+        "phase": "input_validation",
+        "completed_sections": [],
+    }
+    try:
+        return _run_main(args, state)
+    except Exception as exc:
+        error_class = classify_failure_error(exc)
+        try:
+            write_stage2_failure_metrics(
+                run_dir=run_dir,
+                step_id="step2_2d",
+                error_message=str(exc),
+                start_time=state["start_time"],
+                error_url=IEDB_POP_API_URL,
+                error_class=error_class,
+                phase=state["phase"],
+                extra={
+                    "step_name": "Global & Regional HLA Population Coverage",
+                    "completed_sections": list(state["completed_sections"]),
+                },
+            )
+        except Exception:
+            pass
+        print(f"ERROR [Step 2.2d] phase={state['phase']} error_class={error_class}: {exc}",
+              file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

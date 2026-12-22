@@ -10,6 +10,13 @@ Single Responsibility:
      Topological domain (Extracellular), and N-linked Glycosylation coordinates.
   4. Extract exposed extracellular ectodomains/loops (>= min_ectodomain_len).
   5. Never fabricate missing topology coordinates (marks unverified and excludes by default).
+  6. Tier 2 secreted targets (B-09) are carried through BY DEFAULT: secreted
+     TAAs / SASP factors are legitimate vaccine antigens, so silently dropping
+     them (the old membrane-only default) changed the biology downstream.
+     Their mature secreted sequence (signal peptide removed) is extracted as
+     the ectodomain-equivalent segment, labelled tier2_secreted; downstream
+     safety screening decides their fate. --exclude-secreted is the explicit,
+     counted opt-out (--include-secreted remains accepted for compatibility).
 """
 
 import argparse
@@ -31,6 +38,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 from stage2_schema import attach_stage2_telemetry
+from exit_codes import EXIT_CODE_EPILOG
 
 STANDARD_AA = set("ACDEFGHIKLMNPQRSTVWY")
 UNIPROT_ACC_RE = re.compile(
@@ -44,6 +52,12 @@ def extract_uniprot_id(header: str) -> str | None:
         return parts[1].strip()
     m = UNIPROT_ACC_RE.search(header)
     return m.group(1) if m else None
+
+
+def parse_header_tier(header: str) -> str:
+    """Stage 1 tier label from a handoff FASTA header (tier=Tier_2_Secreted)."""
+    m = re.search(r"(?:^|\|)tier=([^|\s]+)", header or "")
+    return m.group(1).strip() if m else ""
 
 
 def fetch_uniprot_entry(accession: str, retries: int = 3) -> dict[str, Any] | None:
@@ -172,13 +186,30 @@ def parse_uniprot_topology(
                 extracted_segments.append((s, e, sub))
     elif is_secreted_comment or (len(signal_regions) > 0 and tm_count == 0):
         topo_class = "Secreted / SASP"
-        mature_start = max((e for _, e in signal_regions + propeptide_regions), default=0) + 1
-        if mature_start <= seq_len:
-            sub = full_seq[mature_start - 1 :]
-            if len(sub) >= min_ecto_len:
-                extracted_segments.append((mature_start, seq_len, sub))
+        # B-09: mature secreted sequence = signal peptide removed (plus a
+        # contiguous N-terminal propeptide). Without a verified signal
+        # peptide the mature N-terminus is unknown, so no segment is
+        # fabricated; the caller counts/logs it as unprocessable.
+        if signal_regions:
+            mature_start = max(e for _, e in signal_regions) + 1
+            for ps, pe in sorted(propeptide_regions):
+                if ps <= mature_start + 5 and pe >= mature_start:
+                    mature_start = max(mature_start, pe + 1)
+            if mature_start <= seq_len:
+                sub = full_seq[mature_start - 1 :]
+                if len(sub) >= min_ecto_len:
+                    extracted_segments.append((mature_start, seq_len, sub))
     else:
         topo_class = "Intracellular / Non-TM"
+
+    if topo_class == "Secreted / SASP":
+        segment_type = "tier2_secreted_mature"
+    elif topo_class == "GPI_Surface_Ectodomain":
+        segment_type = "gpi_ectodomain"
+    elif "membrane" in topo_class:
+        segment_type = "ectodomain"
+    else:
+        segment_type = "none"
 
     uniprot_glyc_in_ecto = sum(
         1 for pos in uniprot_glyc_positions
@@ -204,6 +235,10 @@ def parse_uniprot_topology(
         "excluded_positions": excluded_positions,
         "uniprot_glyc_in_ecto": uniprot_glyc_in_ecto,
         "tm_sp_overlap_aa": tm_sp_overlap_aa,
+        "segment_type": segment_type,
+        "is_secreted": topo_class == "Secreted / SASP",
+        "has_signal_peptide": bool(signal_regions),
+        "signal_regions": signal_regions,
     }
 
 
@@ -278,18 +313,24 @@ def plot_ectodomain_overview(df: pd.DataFrame, out_path: Path) -> bool:
     return True
 
 
-def main():
+def main() -> int:
     start_time = time.perf_counter()
     parser = argparse.ArgumentParser(
-        description="Step 2.1a: Sequence QC, UniProt Topology & Extracellular Ectodomain Extraction."
+        description="Step 2.1a: Sequence QC, UniProt Topology & Extracellular Ectodomain Extraction.",
+        epilog=EXIT_CODE_EPILOG,
     )
     parser.add_argument("--run-dir", required=True, help="Root run directory (5-folder standard)")
     parser.add_argument("--fasta", default=None, help="Input FASTA (auto-detects tables/step1_4_target_proteins.fasta if omitted)")
     parser.add_argument("--uniprot-ids", default=None, help="Comma-separated UniProt IDs for direct Mode B runs")
     parser.add_argument("--min-ectodomain-len", type=int, default=20, help="Minimum ectodomain/loop length in aa (default: 20)")
-    parser.add_argument("--include-secreted", action="store_true", help="Include Secreted / SASP proteins (default: membrane-only)")
+    parser.add_argument("--include-secreted", action="store_true", help="Include Tier 2 Secreted / SASP proteins as mature secreted segments (DEFAULT since B-09 fix; kept for backward compatibility)")
+    parser.add_argument("--exclude-secreted", action="store_true", help="Explicit opt-out: exclude Tier 2 Secreted / SASP proteins (counted in metrics tier_counts; default is to include them for downstream safety screening)")
     parser.add_argument("--allow-unverified-topology", action="store_true", help="Allow custom FASTA without UniProt topology verification")
     args = parser.parse_args()
+    if args.include_secreted and args.exclude_secreted:
+        parser.error("--include-secreted and --exclude-secreted are mutually exclusive")
+    # B-09: secreted Tier 2 targets are included unless explicitly excluded.
+    include_secreted = not args.exclude_secreted
 
     run_dir = Path(args.run_dir)
     tables_dir = run_dir / "tables"
@@ -302,6 +343,49 @@ def main():
     info_notes: list[str] = []
     input_records: list[dict[str, Any]] = []
     selected_fasta_str = ""
+
+    def _fail_with_metrics(message: str, handoff_status: str) -> None:
+        """Write FAILED metrics/run-state + empty outputs, then exit non-zero.
+
+        An empty Stage 1 handoff (B-08) must be detectable downstream from
+        metrics/run-state alone, not only from a missing file or traceback.
+        """
+        empty_csv = tables_dir / "step2_1a_ectodomains.csv"
+        empty_fasta = tables_dir / "step2_1a_ectodomains.fasta"
+        pd.DataFrame(columns=[
+            "segment_id", "parent_gene", "gene", "uniprot_id", "surface_tier",
+            "segment_type", "topology_class", "status", "reason",
+        ]).to_csv(empty_csv, index=False)
+        empty_fasta.write_text("", encoding="utf-8")
+        metrics = {
+            "step": "2.1a_ectodomain_extraction",
+            "qc_status": "FAILED",
+            "handoff_status": handoff_status,
+            "error_message": message,
+            "parameters": {
+                "input_fasta": selected_fasta_str,
+                "min_ectodomain_len": args.min_ectodomain_len,
+                "include_secreted": include_secreted,
+                "exclude_secreted": bool(args.exclude_secreted),
+                "allow_unverified_topology": args.allow_unverified_topology,
+            },
+            "counts": {"input_unique_proteins": 0, "ectodomain_segments_extracted": 0},
+            "tier_counts": {
+                "tier1_input_parents": 0, "tier2_secreted_input_parents": 0,
+                "tier1_passed_parents": 0, "tier2_secreted_passed_parents": 0,
+                "tier2_secreted_excluded_by_flag_parents": 0,
+                "tier2_secreted_unprocessable_parents": 0,
+            },
+            "outputs": {"ectodomains_csv": str(empty_csv), "ectodomains_fasta": str(empty_fasta),
+                        "tables": [str(empty_csv)], "figures": []},
+            "warnings": sorted(set(warnings_list + [message])),
+            "info_notes": [],
+        }
+        attach_stage2_telemetry(metrics, start_time, fallbacks_used=[], step_id="step2_1a",
+                                run_dir=run_dir, summary=message, status="FAILED")
+        with open(metrics_dir / "step2_1a_metrics.json", "w", encoding="utf-8") as f:
+            json.dump(metrics, f, indent=2)
+        sys.exit(f"ERROR: {message}")
 
     if args.uniprot_ids:
         raw_ids = [x.strip() for x in args.uniprot_ids.split(",") if x.strip()]
@@ -335,7 +419,11 @@ def main():
                 except Exception:
                     pass
         if not fasta_path.exists():
-            sys.exit(f"ERROR: Input FASTA not found at '{fasta_path}'. Provide --fasta or --uniprot-ids.")
+            selected_fasta_str = str(fasta_path)
+            _fail_with_metrics(
+                f"Input FASTA not found at '{fasta_path}'. Provide --fasta or --uniprot-ids.",
+                "FAILED_INPUT_FASTA_MISSING",
+            )
         selected_fasta_str = str(fasta_path)
         print(f"[Step 2.1a] Loading sequences from {fasta_path}...")
         for rec in SeqIO.parse(str(fasta_path), "fasta"):
@@ -343,12 +431,17 @@ def main():
             input_records.append({"header": rec.description, "uniprot_id": uid, "seq": str(rec.seq), "entry": None})
 
     if not input_records:
-        sys.exit("ERROR: No valid input protein sequences found.")
+        _fail_with_metrics(
+            "No valid input protein sequences found (empty Stage 1 handoff? "
+            "see Step 1.4 handoff_status). Refusing to fabricate segments.",
+            "FAILED_EMPTY_INPUT",
+        )
 
     seen_seqs: set[str] = set()
     rows: list[dict[str, Any]] = []
     passed_fasta: list[tuple[str, str]] = []
     input_proteins_count = 0
+    duplicate_sequences_skipped = 0
 
     for rec in input_records:
         raw_seq = rec["seq"].strip().upper().rstrip("*")
@@ -356,6 +449,7 @@ def main():
         header = rec["header"]
 
         if raw_seq in seen_seqs:
+            duplicate_sequences_skipped += 1
             continue
         seen_seqs.add(raw_seq)
         input_proteins_count += 1
@@ -379,6 +473,8 @@ def main():
             "ensembl_gene_id": "",
             "full_len": len(raw_seq),
             "qc_pass": qc_pass,
+            "surface_tier": parse_header_tier(header),
+            "segment_type": "none",
             "topology_class": "Unknown",
             "topology_type": "Unknown",
             "tm_count": 0,
@@ -408,6 +504,7 @@ def main():
 
         uniprot_glyc_positions: list[int] = []
         excluded_positions: set[int] = set()
+        topo: dict[str, Any] = {}
         if entry:
             topo = parse_uniprot_topology(entry, raw_seq, args.min_ectodomain_len, header_hint=header)
             parent_gene = topo["gene"] or fallback_gene or uid or "CUSTOM"
@@ -417,6 +514,23 @@ def main():
             base_row["topology_class"] = topo["topology_class"]
             base_row["topology_type"] = topo["topology_type"]
             base_row["tm_count"] = topo["tm_count"]
+            base_row["segment_type"] = topo.get("segment_type", "none")
+            # Preserve the Stage 1 tier label; infer it only for direct
+            # FASTA/UniProt-ID inputs that carry no tier= header (B-09).
+            if not base_row["surface_tier"]:
+                if topo.get("is_secreted"):
+                    base_row["surface_tier"] = "Tier_2_Secreted"
+                elif topo["topology_class"] in ("GPI_Surface_Ectodomain",) or "membrane" in topo["topology_class"]:
+                    base_row["surface_tier"] = "Tier_1_Surface"
+                else:
+                    base_row["surface_tier"] = "Unknown"
+            elif (base_row["surface_tier"] == "Tier_2_Secreted") != bool(topo.get("is_secreted")):
+                warnings_list.append(
+                    f"{parent_gene} ({base_row['uniprot_id']}): Stage 1 tier "
+                    f"'{base_row['surface_tier']}' vs UniProt topology "
+                    f"'{topo['topology_class']}' mismatch; tier label preserved, "
+                    "topology decides segment extraction."
+                )
             segments = list(topo["segments"])
             uniprot_glyc_positions = list(topo.get("uniprot_glyc_positions", []))
             excluded_positions = set(topo.get("excluded_positions", set()))
@@ -425,12 +539,26 @@ def main():
             base_row["gene"] = fallback_gene
             base_row["parent_gene"] = parent_gene
             base_row["topology_class"] = "topology_unverified"
+            base_row["segment_type"] = "unverified_full_length" if args.allow_unverified_topology else "none"
+            if not base_row["surface_tier"]:
+                base_row["surface_tier"] = "Unknown"
             warnings_list.append(f"{header[:40]}: UniProt topology unavailable.")
             segments = [(1, len(raw_seq), raw_seq)] if args.allow_unverified_topology else []
 
         if not segments:
             base_row["segment_id"] = f"{parent_gene}_EC0"
-            base_row["reason"] = f"No verified exposed ectodomain >= {args.min_ectodomain_len} aa ({base_row['topology_class']})"
+            if topo.get("is_secreted") and not topo.get("has_signal_peptide"):
+                base_row["reason"] = (
+                    "Tier 2 secreted unprocessable: no verified UniProt signal peptide, "
+                    "so the mature secreted N-terminus cannot be determined (counted, not dropped)"
+                )
+            elif topo.get("is_secreted"):
+                base_row["reason"] = (
+                    f"Tier 2 secreted unprocessable: mature secreted sequence "
+                    f"(signal peptide removed) < {args.min_ectodomain_len} aa (counted, not dropped)"
+                )
+            else:
+                base_row["reason"] = f"No verified exposed ectodomain >= {args.min_ectodomain_len} aa ({base_row['topology_class']})"
             rows.append(base_row)
             continue
 
@@ -443,8 +571,8 @@ def main():
             )
 
         reasons: list[str] = []
-        if base_row["topology_class"] == "Secreted / SASP" and not args.include_secreted:
-            reasons.append("Secreted/SASP excluded (use --include-secreted to include)")
+        if base_row["topology_class"] == "Secreted / SASP" and not include_secreted:
+            reasons.append("Tier 2 secreted excluded by explicit --exclude-secreted opt-out (counted in tier_counts)")
         if base_row["topology_class"] == "Intracellular / Non-TM":
             reasons.append("Intracellular / non-surface protein")
         if base_row["topology_class"] == "topology_unverified" and not args.allow_unverified_topology:
@@ -484,11 +612,18 @@ def main():
 
             if not reasons:
                 seg_row["status"] = "PASS"
-                seg_row["reason"] = f"Verified independent extracellular segment {seg_idx}/{seg_total} ({coords_str})"
+                if seg_row["segment_type"] == "tier2_secreted_mature":
+                    seg_row["reason"] = (
+                        f"Tier 2 secreted mature segment {seg_idx}/{seg_total} ({coords_str}; "
+                        "signal peptide removed) carried for downstream safety screening"
+                    )
+                else:
+                    seg_row["reason"] = f"Verified independent extracellular segment {seg_idx}/{seg_total} ({coords_str})"
                 fasta_hdr = (
                     f"{seg_id}|{seg_row['uniprot_id']}|parent_gene={parent_gene}|"
                     f"ensg={seg_row['ensembl_gene_id'] or 'NA'}|ecto={coords_str}|"
-                    f"len={len(seg_seq)}|glyc_shield={seg_row['glyc_shield_flag']}"
+                    f"len={len(seg_seq)}|glyc_shield={seg_row['glyc_shield_flag']}|"
+                    f"tier={seg_row['surface_tier']}|segment_type={seg_row['segment_type']}"
                 )
                 passed_fasta.append((fasta_hdr, seg_seq))
             else:
@@ -543,18 +678,72 @@ def main():
     prot_df = df.drop_duplicates(subset=["uniprot_id", "parent_gene"]) if not df.empty else df
     qc_pass_prots = int(prot_df["qc_pass"].sum()) if not prot_df.empty else 0
 
-    qc_status = "PASS" if n_passed >= 1 else "WARN"
+    # B-09 tier in/out accounting: every Tier 1/Tier 2 parent entering 2.1a
+    # is accounted as passed, explicitly excluded, or unprocessable -- the
+    # old default silently FAILed all 128 Tier 2 secreted parents.
+    def _parents(mask) -> int:
+        if df.empty:
+            return 0
+        sub = df.loc[mask]
+        return int(sub.drop_duplicates(subset=["uniprot_id", "parent_gene"]).shape[0]) if not sub.empty else 0
+
+    if not df.empty:
+        is_tier1 = df["surface_tier"] == "Tier_1_Surface"
+        is_tier2 = (df["surface_tier"] == "Tier_2_Secreted") | (df["topology_class"] == "Secreted / SASP")
+        passed_mask = df["status"] == "PASS"
+        excluded_flag_mask = df["reason"].str.contains("--exclude-secreted", na=False)
+        tier2_unproc_mask = is_tier2 & ~passed_mask & ~excluded_flag_mask
+        tier_counts = {
+            "tier1_input_parents": _parents(is_tier1),
+            "tier2_secreted_input_parents": _parents(is_tier2),
+            "other_or_unknown_tier_input_parents": _parents(~is_tier1 & ~is_tier2),
+            "tier1_passed_parents": _parents(is_tier1 & passed_mask),
+            "tier2_secreted_passed_parents": _parents(is_tier2 & passed_mask),
+            "tier1_passed_segments": int((is_tier1 & passed_mask).sum()),
+            "tier2_secreted_passed_segments": int((is_tier2 & passed_mask).sum()),
+            "tier2_secreted_excluded_by_flag_parents": _parents(is_tier2 & excluded_flag_mask),
+            "tier2_secreted_unprocessable_parents": _parents(tier2_unproc_mask),
+            "tier2_secreted_unprocessable": [
+                {"parent_gene": str(r["parent_gene"]), "uniprot_id": str(r["uniprot_id"]),
+                 "reason": str(r["reason"])}
+                for _, r in df.loc[tier2_unproc_mask].drop_duplicates(
+                    subset=["uniprot_id", "parent_gene"]).iterrows()
+            ],
+            "duplicate_sequences_skipped": duplicate_sequences_skipped,
+        }
+        if tier_counts["tier2_secreted_unprocessable_parents"]:
+            warnings_list.append(
+                f"{tier_counts['tier2_secreted_unprocessable_parents']} Tier 2 secreted parent(s) "
+                "could not be processed (see tier_counts.tier2_secreted_unprocessable); counted, not silently dropped."
+            )
+        if tier_counts["tier2_secreted_excluded_by_flag_parents"]:
+            warnings_list.append(
+                f"{tier_counts['tier2_secreted_excluded_by_flag_parents']} Tier 2 secreted parent(s) "
+                "excluded by explicit --exclude-secreted opt-out."
+            )
+    else:
+        tier_counts = {"duplicate_sequences_skipped": duplicate_sequences_skipped}
+
+    qc_status = "PASS" if n_passed >= 1 else "FAILED"
+    handoff_status = "READY" if n_passed >= 1 else "FAILED_NO_SEGMENTS_PASSED"
     if n_passed == 0:
-        warnings_list.append("0 ectodomain segments passed Step 2.1a. Check input FASTA or flags.")
+        warnings_list.append(
+            "0 segments passed Step 2.1a (FAILED). Check input FASTA, tier_counts, and flags; "
+            "downstream Stage 2 must not proceed on an empty segment set."
+        )
 
     metrics = {
         "step": "2.1a_ectodomain_extraction",
         "qc_status": qc_status,
-        "authenticity_note": "Deterministically computed by 06_ectodomain_extraction.py. Multi-pass loops are exported independently without concatenation.",
+        "handoff_status": handoff_status,
+        "authenticity_note": "Deterministically computed by 06_ectodomain_extraction.py. Multi-pass loops are exported independently without concatenation. Tier 2 secreted mature segments are included by default (B-09).",
         "parameters": {
             "input_fasta": selected_fasta_str,
             "min_ectodomain_len": args.min_ectodomain_len,
-            "include_secreted": args.include_secreted,
+            "include_secreted": include_secreted,
+            "include_secreted_flag_passed": bool(args.include_secreted),
+            "exclude_secreted": bool(args.exclude_secreted),
+            "secreted_included_by_default": True,
             "allow_unverified_topology": args.allow_unverified_topology,
             "concatenate_multipass_loops": False,
         },
@@ -567,6 +756,7 @@ def main():
             "ectodomains_extracted": n_passed,
             "tm_sp_overlap_count": int((df["tm_sp_overlap_aa"] > 0).sum()) if not df.empty else 0,
         },
+        "tier_counts": tier_counts,
         "topology_breakdown": prot_df["topology_class"].value_counts().to_dict() if not prot_df.empty else {},
         "outputs": {
             "ectodomains_csv": str(csv_path),
@@ -592,12 +782,20 @@ def main():
 
     print(
         f"[Step 2.1a] COMPLETE ({qc_status}): {n_passed} independent segments "
-        f"from {passed_parents}/{input_proteins_count} proteins."
+        f"from {passed_parents}/{input_proteins_count} proteins "
+        f"(Tier1 passed parents={tier_counts.get('tier1_passed_parents', 0)}, "
+        f"Tier2-secreted passed parents={tier_counts.get('tier2_secreted_passed_parents', 0)}, "
+        f"Tier2 excluded-by-flag={tier_counts.get('tier2_secreted_excluded_by_flag_parents', 0)}, "
+        f"Tier2 unprocessable={tier_counts.get('tier2_secreted_unprocessable_parents', 0)})."
     )
     print(f"  - Table:   {csv_path}")
     print(f"  - FASTA:   {fasta_out}")
     print(f"  - Metrics: {metrics_path}")
+    if qc_status == "FAILED":
+        # Zero passed segments: existing validation-style exit 2 kept (B-16).
+        sys.exit(2)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -42,6 +42,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from stage1_utils import build_execution_telemetry, utc_now_iso, write_json_atomic
 from stage2_schema import attach_stage2_telemetry
+from exit_codes import EXIT_CODE_EPILOG, exit_code_for_status
 
 try:
     import matplotlib
@@ -1215,7 +1216,8 @@ def write_step_summary_markdown(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Step 2.2c: Adaptive antigen-balanced final epitope shortlisting & Master Table generation."
+        description="Step 2.2c: Adaptive antigen-balanced final epitope shortlisting & Master Table generation.",
+        epilog=EXIT_CODE_EPILOG,
     )
     parser.add_argument(
         "--run-dir",
@@ -1312,7 +1314,7 @@ def parse_args() -> argparse.Namespace:
         "--external-scores-csv",
         dest="external_scores",
         default=None,
-        help="Optional CSV of live external server verification scores (VaxiGen/VaxiJen, AlgPred 2.0, ToxinPred 3.0) to attach to the Step 2.2c Master Table.",
+        help="Optional CSV of live external server verification scores (VaxiJen tumour manual-only / ANTIGENpro, AllerCatPro 2.0, ToxinPred v1 peptides) to attach to the Step 2.2c Master Table.",
     )
     parser.add_argument(
         "--external-warning",
@@ -1472,10 +1474,11 @@ def main() -> int:
         "selected_nglyc_overlap_pct": round((n_nglyc / len(selected_entries)) * 100.0, 2) if selected_entries else 0.0,
     }
 
-    run_status = "PASS" if len(selected_entries) > 0 else "WARN"
+    # B-16: zero epitopes selected = progression FAIL (exit 1).
+    run_status = "PASS" if len(selected_entries) > 0 else "FAIL"
     warnings_list: List[str] = handoff_warns + [str(w).strip() for w in (args.external_warning or []) if str(w).strip()]
     if len(selected_entries) == 0:
-        warnings_list.append("0 epitopes selected in Step 2.2c.")
+        warnings_list.append("FAIL: 0 epitopes selected in Step 2.2c; construct assembly has no input.")
     for m_acc, b_note in unmet_balance_notes.items():
         warnings_list.append(f"Membrane B-cell balancing ({m_acc}): {b_note}")
     bcell_nglyc = [
@@ -1568,7 +1571,7 @@ def main() -> int:
         f"Master table -> {master_csv}",
         flush=True,
     )
-    return 0
+    return exit_code_for_status(run_status)
 
 
 if __name__ == "__main__":

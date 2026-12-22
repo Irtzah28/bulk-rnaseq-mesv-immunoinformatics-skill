@@ -46,6 +46,7 @@ if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
 from stage2_schema import STAGE2_FILES, attach_stage2_telemetry
+from exit_codes import EXIT_CODE_EPILOG, exit_code_for_status
 
 try:
     import matplotlib
@@ -726,7 +727,8 @@ def write_csv(path: Path, rows: Sequence[Dict[str, Any]]) -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Step 2.8: Dynamic In-Silico Cloning & Recombinant Plasmid Map Generation."
+        description="Step 2.8: Dynamic In-Silico Cloning & Recombinant Plasmid Map Generation.",
+        epilog=EXIT_CODE_EPILOG,
     )
     parser.add_argument("--run-dir", required=True, help="Active run directory (e.g. results/GSE52778_run).")
     parser.add_argument(
@@ -938,7 +940,10 @@ def main() -> int:
         and promoter_strand_matched
         and ((cds_dna in full_plasmid_dna) or (reverse_complement(cds_dna) in full_plasmid_dna))
     )
-    run_status = "PASS" if qc_pass else "WARN"
+    # B-16: cloning QC here is hard validity (in-frame ORF, zero internal
+    # cuts, promoter strand, insert present in plasmid) -- failure is FAIL
+    # (exit 1), not WARN. The plasmid files are still written for inspection.
+    run_status = "PASS" if qc_pass else "FAIL"
 
     # Write GenBank (.gb) and FASTA
     gb_path = cloning_dir / f"step2_8_recombinant_{safe_vec}.gb"
@@ -1172,7 +1177,7 @@ def main() -> int:
         f"(Insert = {len(cds_dna):,} bp between {enz_5p} & {enz_3p}) -> {gb_path}",
         flush=True,
     )
-    return 0
+    return exit_code_for_status(run_status)
 
 
 if __name__ == "__main__":

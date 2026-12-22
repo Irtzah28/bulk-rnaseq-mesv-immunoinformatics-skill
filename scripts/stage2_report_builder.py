@@ -2,7 +2,9 @@
 """
 Stage 2 Dedicated Interactive Dashboard Builder
 Compiles all completed Stage 2 (step2_*_metrics.json) immunoinformatics & MESV steps
-into a single, 100% offline, self-contained interactive HTML report:
+into a single self-contained interactive HTML report (no network access
+at build or view time; the 3Dmol.js viewer is the vendored, checksummed
+assets/3Dmol-min.js inlined into the HTML, never a CDN download):
   <run_dir>/reports/stage2_mesv_report.html
 
 Features:
@@ -12,7 +14,7 @@ Features:
   - Deterministic metrics cards directly from step2_*_metrics.json
   - Explicit QC badges (PASS / WARN / FAIL) & warning callouts
   - Embedded 300 DPI PNG figures (base64) with captions from figures/captions.json
-  - Interactive searchable, filterable, column-toggleable CSV tables (zero CDN)
+  - Interactive searchable, filterable, column-toggleable CSV tables (no CDN)
 """
 
 import argparse
@@ -22,42 +24,57 @@ import html
 import json
 import mimetypes
 import re
+import hashlib
 import sys
-import urllib.request
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Sequence
 
 import pandas as pd
+from exit_codes import (
+    EXIT_CODE_EPILOG,
+    EXIT_VALIDATION,
+    report_integrity_banner,
+    resolve_badge,
+    run_state_step_statuses,
+)
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 THREEDMOL_ASSET = REPO_ROOT / "assets" / "3Dmol-min.js"
-THREEDMOL_CDN = "https://cdn.jsdelivr.net/npm/3dmol@2.4.2/build/3Dmol-min.js"
+# Vendored 3Dmol.js 2.4.2 (assets/3Dmol-min.js, tracked in git). The report
+# builder NEVER downloads it: a missing/corrupt asset yields an honest
+# "viewer unavailable offline" placeholder instead of a silent CDN fetch
+# that would break the offline claim (B-16).
+THREEDMOL_SHA256 = "06b6d2fc7d418e8bef62a32cca44373ff21b2b787bd377613dd4039394a4e9ff"
 
 
 def ensure_3dmol_script_tag() -> str:
-    """Cache 3Dmol-min.js under repo assets/ and return an inline <script> tag (CDN fallback only if offline)."""
-    if not THREEDMOL_ASSET.exists() or THREEDMOL_ASSET.stat().st_size < 10_000:
-        THREEDMOL_ASSET.parent.mkdir(parents=True, exist_ok=True)
-        for url in (
-            THREEDMOL_CDN,
-            "https://unpkg.com/3dmol@2.4.2/build/3Dmol-min.js",
-        ):
-            try:
-                req = urllib.request.Request(url, headers={"User-Agent": "mesv-bio-skill/dashboard"})
-                with urllib.request.urlopen(req, timeout=25) as resp:
-                    js_bytes = resp.read()
-                if len(js_bytes) > 50_000:
-                    THREEDMOL_ASSET.write_bytes(js_bytes)
-                    break
-            except Exception:
-                continue
+    """Inline the vendored, checksum-verified 3Dmol.js; placeholder if absent.
 
-    if THREEDMOL_ASSET.exists() and THREEDMOL_ASSET.stat().st_size > 50_000:
-        js_txt = THREEDMOL_ASSET.read_text(encoding="utf-8", errors="replace").replace("</script", "<\\/script")
-        return f"<script>{js_txt}</script>"
-    return f'<script src="{THREEDMOL_CDN}"></script>'
+    No network access, no CDN <script src>, no writes into the repo tree.
+    Provenance (asset path + SHA-256) is stamped as an HTML comment.
+    """
+    try:
+        js_bytes = THREEDMOL_ASSET.read_bytes()
+    except OSError:
+        js_bytes = b""
+    digest = hashlib.sha256(js_bytes).hexdigest() if js_bytes else ""
+    if len(js_bytes) > 50_000 and digest == THREEDMOL_SHA256:
+        js_txt = js_bytes.decode("utf-8", errors="replace").replace("</script", r"<\/script")
+        return (f"<!-- 3Dmol.js vendored asset: assets/3Dmol-min.js "
+                f"sha256={digest} -->\n<script>{js_txt}</script>")
+    print(
+        "[Stage 2 Dashboard] WARNING: vendored assets/3Dmol-min.js missing "
+        f"or checksum mismatch (sha256={digest or 'absent'}); embedding "
+        "offline placeholder instead of downloading from a CDN.",
+        file=sys.stderr)
+    return (
+        "<script>window.__3DMOL_UNAVAILABLE_OFFLINE__ = true;</script>"
+        '<div class="warn-box">3Dmol.js viewer unavailable offline '
+        "(vendored assets/3Dmol-min.js missing or checksum mismatch; no CDN "
+        "download attempted). View the 300 DPI PyMOL ray-traced figures "
+        "in each step tab.</div>")
 
 
 STEP_TITLE_OVERRIDES: dict[str, str] = {
@@ -355,20 +372,6 @@ def build_table_block(csv_path: Path, tbl_id: str, max_rows: int) -> str:
       <script>window.TABLE_DATA = window.TABLE_DATA || {{}}; window.TABLE_DATA["{tbl_id}"] = {payload};</script>
     </div>
     """
-
-
-def resolve_badge(qc_raw: str, warnings_list: Sequence[Any]) -> tuple[str, str]:
-    """Return (badge_css_class, badge_text) reflecting both qc_status and non-empty warnings."""
-    qc = qc_raw.upper()
-    if qc == "FAIL":
-        return "fail", "FAIL"
-    if qc == "WARN":
-        return "warn", "WARN"
-    if qc == "PASS" and warnings_list:
-        return "warn", "PASS (WARN)"
-    if qc == "PASS":
-        return "pass", "PASS"
-    return ("warn" if warnings_list else "pass"), qc
 
 
 def _step_headline(step_raw: str, data: dict[str, Any]) -> str:
@@ -851,7 +854,7 @@ def build_executive_overview_panel(step_records: list[dict[str, Any]], run_state
 
     return f"""
     <section class="tab-panel active" id="panel_0">
-      <h2>Executive Overview &amp; End-to-End Attrition Funnel <span class="badge pass">{len(step_records)} Steps Compiled</span></h2>
+      <h2>Executive Overview &amp; End-to-End Attrition Funnel <span class="badge info">{len(step_records)} Steps Compiled</span></h2>
       {run_state_banner}
       <h3>Master Stage 2 KPI Summary</h3>
       <div class="kpi-grid">{kpi_cards_html}</div>
@@ -889,8 +892,8 @@ def build_stage2_dashboard(run_dir: Path, max_preview_rows: int = 200) -> Path:
 
     metric_files = sorted(metrics_dir.glob("step2_*_metrics.json"), key=natural_sort_key)
     if not metric_files:
-        sys.exit(
-            f"ERROR: No Stage 2 metrics files (step2_*_metrics.json) found in '{metrics_dir}'. "
+        raise ValueError(
+            f"No Stage 2 metrics files (step2_*_metrics.json) found in '{metrics_dir}'. "
             f"Run at least one Stage 2 step (e.g., Step 2.1a) before building the Stage 2 dashboard."
         )
 
@@ -909,13 +912,24 @@ def build_stage2_dashboard(run_dir: Path, max_preview_rows: int = 200) -> Path:
     total_figures = 0
     total_tables = 0
 
+    rs_statuses = run_state_step_statuses(run_dir)
     for idx, mf in enumerate(metric_files, start=1):
-        data = json.loads(mf.read_text(encoding="utf-8"))
+        try:
+            data = json.loads(mf.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise ValueError(f"Required metrics file is corrupt: {mf} ({exc})") from exc
+        if not isinstance(data, dict):
+            raise ValueError(f"Required metrics file is corrupt (not a JSON object): {mf}")
         step_raw = str(data.get("step", mf.stem.replace("_metrics", "")))
         title = format_step_title(step_raw)
-        qc = str(data.get("qc_status") or data.get("status") or "INFO").upper()
+        qc = str(data.get("qc_status") or data.get("status") or "UNKNOWN").upper()
         warnings_list = data.get("warnings") or []
         badge_cls, badge_text = resolve_badge(qc, warnings_list)
+        # B-16: run_state STALE/FAILED/AWAITING overrides a stale PASS badge.
+        step_key = mf.name.replace("_metrics.json", "")
+        rs_status = rs_statuses.get(step_key, "")
+        if rs_status in ("STALE", "FAILED", "AWAITING_USER_GATE"):
+            badge_cls, badge_text = resolve_badge(rs_status, warnings_list)
 
         step_records.append(
             {
@@ -923,6 +937,9 @@ def build_stage2_dashboard(run_dir: Path, max_preview_rows: int = 200) -> Path:
                 "step_raw": step_raw,
                 "title": title,
                 "qc": qc,
+                "step_key": step_key,
+                "metrics_path": str(mf),
+                "run_state_status": rs_status,
                 "badge_cls": badge_cls,
                 "badge_text": badge_text,
                 "warnings": warnings_list,
@@ -1074,28 +1091,18 @@ def build_stage2_dashboard(run_dir: Path, max_preview_rows: int = 200) -> Path:
         """
         tab_panels.append(panel)
 
-    run_state_banner = ""
-    run_state_path = run_dir / "run_state.json"
-    if run_state_path.exists():
-        try:
-            rs_data = json.loads(run_state_path.read_text(encoding="utf-8"))
-            rs_steps = rs_data.get("steps") or {}
-            decisions_txt = " ".join(str(d.get("decision") or "") for d in (rs_data.get("decisions") or [])).lower()
-            bad_steps = [
-                f"{sk} ({(rs_steps.get(sk) or {}).get('status')})"
-                for sk, sv in rs_steps.items()
-                if sk.startswith("step2_") and (sv or {}).get("status") in {"STALE", "FAILED"}
-                and f"waive {sk}".lower() not in decisions_txt
-            ]
-            if bad_steps:
-                run_state_banner = (
-                    '<div class="warn-box"><strong>Run-State Integrity Warning:</strong> '
-                    'The following required Stage 2 step(s) are <code>STALE</code> or <code>FAILED</code> in '
-                    f'<code>run_state.json</code>: <code>{html.escape(", ".join(bad_steps))}</code>. '
-                    'Re-run stale/failed steps or record an explicit waiver in <code>run_state.py</code>.</div>'
-                )
-        except Exception:
-            pass
+    # B-16: stale/failed/awaiting/corrupt-state banner (shared with Stage 1).
+    # Compiling such steps still exits 0; only missing/corrupt required
+    # metrics exit 2 (see main()).
+    run_state_banner = report_integrity_banner(
+        run_dir, ("step2_",),
+        metric_files=[Path(r["metrics_path"]) for r in step_records],
+        step_keys=[r["step_key"] for r in step_records],
+        outputs_list=[
+            [str(x) for x in ((r["data"].get("outputs") or {}).get("tables") or [])]
+            for r in step_records
+        ],
+    )
 
     overview_panel = build_executive_overview_panel(step_records, run_state_banner=run_state_banner)
     tab_panels.insert(0, overview_panel)
@@ -1122,6 +1129,10 @@ def build_stage2_dashboard(run_dir: Path, max_preview_rows: int = 200) -> Path:
   .badge.pass {{ background: #dcfce7; color: #166534; }}
   .badge.warn {{ background: #fef3c7; color: #92400e; }}
   .badge.fail {{ background: #fee2e2; color: #991b1b; }}
+  .badge.info {{ background: #dbeafe; color: #1e40af; }}
+  .badge.awaiting {{ background: #ede9fe; color: #5b21b6; }}
+  .badge.stale {{ background: #ffedd5; color: #9a3412; border: 1px dashed #ea580c; }}
+  .badge.unknown {{ background: #e5e7eb; color: #374151; }}
   .badge-btn {{ border: none; cursor: pointer; }}
   .badge-btn:hover {{ filter: brightness(0.95); }}
   .tabs {{ background: #e2e8f0; padding: 8px 32px 0; display: flex; gap: 6px; flex-wrap: wrap; }}
@@ -1630,15 +1641,23 @@ document.addEventListener('DOMContentLoaded', initTables);
     return out_path
 
 
-def main():
+def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Build dedicated offline interactive HTML dashboard for Stage 2 (MESV) steps."
+        description="Build dedicated offline interactive HTML dashboard for Stage 2 (MESV) steps.",
+        epilog=EXIT_CODE_EPILOG + " Report builder: exit 2 if required "
+        "metrics are missing/corrupt; exit 0 with a banner when steps are "
+        "merely stale/awaiting/failed.",
     )
     parser.add_argument("--run-dir", required=True, help="Root run directory (5-folder standard)")
     parser.add_argument("--max-preview-rows", type=int, default=200, help="Max rows per CSV table preview (default: 200)")
     args = parser.parse_args()
-    build_stage2_dashboard(Path(args.run_dir), args.max_preview_rows)
+    try:
+        build_stage2_dashboard(Path(args.run_dir), args.max_preview_rows)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return EXIT_VALIDATION
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

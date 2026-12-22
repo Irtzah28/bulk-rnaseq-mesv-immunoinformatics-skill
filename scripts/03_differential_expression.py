@@ -34,10 +34,14 @@ import requests
 
 from run_state import update_step_state
 from stage1_utils import (
+    CountValidationError,
     build_execution_telemetry,
     utc_now_iso,
+    validate_raw_count_matrix,
+    write_failure_metrics,
     write_json_atomic,
 )
+from exit_codes import EXIT_CODE_EPILOG, exit_code_for_status
 
 try:
     from pydeseq2.dds import DeseqDataSet
@@ -94,23 +98,53 @@ def strip_ensembl_version(gid: str) -> str:
 
 
 def resolve_taxon_id(run_dir: Path, cli_taxon: int | None, sample_ids: list[str]) -> int | None:
-    """Resolve species NCBI Taxonomy ID from CLI flag, Step 0.0 metrics, or Ensembl ID prefix."""
+    """Resolve species NCBI Taxonomy ID from CLI, Step 0.0 metrics, Ensembl prefix.
+
+    B-08 (fail-closed species identity): every available source must AGREE.
+    Entrez GeneIDs overlap numerically across species, so a silent human (or
+    any-species) fallback attaches the wrong organism's symbols/proteins to
+    these loci. Returns None only when no source identifies the species --
+    the caller must then fail and ask for an explicit --taxon-id, never
+    query MyGene with species="all".
+    """
+    sources: dict[str, int] = {}
     if cli_taxon is not None:
-        return int(cli_taxon)
+        if int(cli_taxon) <= 0:
+            raise ValueError(f"Invalid --taxon-id {cli_taxon}: must be a positive NCBI Taxonomy ID.")
+        sources["--taxon-id"] = int(cli_taxon)
     m0_path = run_dir / "metrics" / "step0_0_metrics.json"
     if m0_path.exists():
         try:
             m0 = json.loads(m0_path.read_text(encoding="utf-8"))
-            if m0.get("suggested_taxon_id"):
-                return int(m0["suggested_taxon_id"])
-        except Exception:
-            pass
-    for gid in sample_ids[:50]:
+        except Exception as exc:
+            raise ValueError(f"Unreadable Step 0.0 metrics {m0_path} ({exc}); cannot validate species.") from exc
+        if m0.get("suggested_taxon_id"):
+            sources["step0_0_metrics"] = int(m0["suggested_taxon_id"])
+        build_taxon = {"GRCh38.p13": 9606, "GRCm39": 10090}.get(str(m0.get("genome_build") or ""))
+        if build_taxon:
+            sources["step0_0_genome_build"] = build_taxon
+    prefix_taxa = set()
+    for gid in sample_ids:
         u = str(gid).strip().upper()
-        for pref, tax in ENSEMBL_PREFIX_TAXON.items():
+        # Longest prefix first so ENSMUSG is not shadowed by a shorter match.
+        for pref, tax in sorted(ENSEMBL_PREFIX_TAXON.items(), key=lambda kv: -len(kv[0])):
             if u.startswith(pref):
-                return tax
-    return None
+                prefix_taxa.add(tax)
+                break
+    if len(prefix_taxa) > 1:
+        raise ValueError(
+            f"Mixed Ensembl species prefixes in gene IDs (taxa {sorted(prefix_taxa)}); "
+            "refusing to annotate a mixed-species matrix as one organism (B-08)."
+        )
+    if prefix_taxa:
+        sources["ensembl_id_prefix"] = prefix_taxa.pop()
+    distinct = set(sources.values())
+    if len(distinct) > 1:
+        raise ValueError(
+            f"Species/taxon mismatch across sources {sources}; refusing to pick "
+            "one silently -- fix --taxon-id / Step 0.0 metrics so they agree (B-08)."
+        )
+    return distinct.pop() if distinct else None
 
 
 def map_ids_to_gene_symbols(
@@ -130,6 +164,13 @@ def map_ids_to_gene_symbols(
     if total == 0:
         return {}, {}, 0, 0.0, "Empty gene list"
 
+    if taxon_id is None or int(taxon_id) <= 0:
+        # Never species="all": an Entrez ID valid in mouse is a different
+        # gene in human, so unscoped mapping corrupts annotation (B-08).
+        raise ValueError(
+            "A validated NCBI taxon ID is required for MyGene symbol mapping; "
+            "pass --taxon-id or run Step 0.0 first (refusing species='all')."
+        )
     if id_format == "gene_symbol":
         direct = {g: g for g in gene_ids}
         unknown_bt = {g: "" for g in gene_ids}
@@ -144,7 +185,7 @@ def map_ids_to_gene_symbols(
         except Exception:
             cache_data = {}
 
-    tax_key = str(taxon_id) if taxon_id is not None else "all"
+    tax_key = str(int(taxon_id))
     clean_map = {g: strip_ensembl_version(g) for g in gene_ids}
     unique_clean = list(dict.fromkeys(clean_map.values()))
 
@@ -153,8 +194,13 @@ def map_ids_to_gene_symbols(
         if key not in cache_data:
             return True
         val = cache_data.get(key)
-        # Upgrade legacy string-only cache entries lazily when absent type_of_gene
-        return isinstance(val, str)
+        if isinstance(val, str):
+            return True  # legacy string-only entry: no taxid provenance
+        if isinstance(val, dict) and val.get("taxid") is None:
+            return True  # pre-B-08 entry: species of the hit was never verified
+        if isinstance(val, dict) and int(val["taxid"]) != int(taxon_id):
+            return True  # cached hit from another species: re-query scoped
+        return False
 
     to_query = [cid for cid in unique_clean if _cache_needs_query(cid)]
 
@@ -169,7 +215,8 @@ def map_ids_to_gene_symbols(
             chunk = to_query[i : i + batch_size]
             payload = {
                 "q": chunk,
-                "scopes": "entrezgene,ensembl.gene",
+                # Single namespace per ID format: no cross-namespace collisions.
+                "scopes": "entrezgene" if id_format == "entrez_id" else "ensembl.gene",
                 "fields": "symbol,type_of_gene,taxid",
                 "species": tax_key,
             }
@@ -192,8 +239,20 @@ def map_ids_to_gene_symbols(
 
             if isinstance(resp_json, list):
                 best_for_q: dict[str, tuple[float, str, str]] = {}
+                rejected_taxid = 0
                 for hit in resp_json:
                     if not isinstance(hit, dict) or hit.get("notfound"):
+                        continue
+                    # B-08: validate the RETURNED taxid, not just the query
+                    # scope. A hit from another species (or with no taxid to
+                    # verify) must never supply this locus's symbol.
+                    hit_taxid = hit.get("taxid")
+                    try:
+                        hit_taxid_ok = hit_taxid is not None and int(hit_taxid) == int(taxon_id)
+                    except (TypeError, ValueError):
+                        hit_taxid_ok = False
+                    if not hit_taxid_ok:
+                        rejected_taxid += 1
                         continue
                     q_str = str(hit.get("query", "")).strip()
                     sym = str(hit.get("symbol", "")).strip()
@@ -202,10 +261,17 @@ def map_ids_to_gene_symbols(
                     if q_str and (sym or btype):
                         if q_str not in best_for_q or sc > best_for_q[q_str][0]:
                             best_for_q[q_str] = (sc, sym, btype)
+                if rejected_taxid:
+                    warnings_list.append(
+                        f"MyGene.info returned {rejected_taxid} hit(s) whose taxid did not "
+                        f"match validated taxon {taxon_id}; those hits were rejected (B-08)."
+                    )
                 for cid in chunk:
                     if cid in best_for_q:
                         _, sym_v, bt_v = best_for_q[cid]
-                        cache_data[f"{tax_key}:{cid}"] = {"symbol": sym_v or None, "type_of_gene": bt_v}
+                        cache_data[f"{tax_key}:{cid}"] = {
+                            "symbol": sym_v or None, "type_of_gene": bt_v, "taxid": int(taxon_id),
+                        }
                     else:
                         cache_data[f"{tax_key}:{cid}"] = None
             elif not api_ok:
@@ -223,8 +289,12 @@ def map_ids_to_gene_symbols(
         cid = clean_map[orig_id]
         entry = cache_data.get(f"{tax_key}:{cid}")
         if isinstance(entry, dict):
-            sym = entry.get("symbol")
-            btype = str(entry.get("type_of_gene") or "").strip()
+            if entry.get("taxid") is not None and int(entry["taxid"]) != int(taxon_id):
+                entry = None  # cached hit from another species: never use it
+                sym, btype = None, ""
+            else:
+                sym = entry.get("symbol")
+                btype = str(entry.get("type_of_gene") or "").strip()
         else:
             sym = entry
             btype = ""
@@ -703,12 +773,13 @@ Differential gene expression for **`{des['contrast']}`** (`n = {des['case_sample
     out_path.write_text(md, encoding="utf-8")
 
 
-def main():
+def main() -> int:
     started_at_utc = utc_now_iso()
     t0 = time.monotonic()
 
     parser = argparse.ArgumentParser(
-        description="Stage 1.3: Peer-Reviewed Differential Expression Analysis (PyDESeq2) with Official Symbol Mapping"
+        description="Stage 1.3: Peer-Reviewed Differential Expression Analysis (PyDESeq2) with Official Symbol Mapping",
+        epilog=EXIT_CODE_EPILOG,
     )
     parser.add_argument("--run-dir", required=True, help="Root run directory (5-folder standard)")
     parser.add_argument("--counts", default=None, help="Cleaned counts CSV (default: <run_dir>/tables/step1_1_cleaned_counts.csv)")
@@ -721,10 +792,11 @@ def main():
     parser.add_argument("--covariate-cols", default=None, help="Comma-separated additional adjustment covariate columns")
     parser.add_argument("--drop-unpaired", action="store_true", help="Drop singleton donors lacking paired conditions when --paired-col/--batch-col is set")
     parser.add_argument("--no-lfc-shrink", action="store_true", help="Disable apeGLM LFC shrinkage and retain raw MLE log2FoldChange")
-    parser.add_argument("--taxon-id", type=int, default=None, help="Optional NCBI Taxonomy ID for Gene Symbol lookup (auto-detected if omitted)")
+    parser.add_argument("--taxon-id", type=int, default=None, help="NCBI Taxonomy ID for Gene Symbol lookup (from Step 0.0/Ensembl prefix if omitted; REQUIRED if species cannot be validated -- never defaults to human or species=all)")
     parser.add_argument("--padj", type=float, default=0.05, help="BH-adjusted p-value threshold (default: 0.05)")
     parser.add_argument("--lfc", type=float, default=1.0, help="Absolute log2FoldChange threshold (default: 1.0)")
     parser.add_argument("--n-cpus", default="auto", help="CPU cores for PyDESeq2: 'auto' (min(4, os.cpu_count()) on Windows) or integer (default: auto)")
+    parser.add_argument("--allow-non-integer-counts", action="store_true", help="Explicit override: round fractional estimated counts instead of failing; outputs stamped NON-PUBLICATION (DESeq2 assumes raw integer counts)")
     args = parser.parse_args()
 
     run_dir = Path(args.run_dir)
@@ -757,8 +829,80 @@ def main():
     if len(common_samples) < 4:
         warnings_list.append(f"Small total sample size ({len(common_samples)} samples); dispersion estimates may have higher variance.")
 
-    counts_mat = counts_raw[common_samples].T.round().astype(int)
+    # Fail-closed raw-count validation (B-01), repeated here so bypassing
+    # Step 1.1 with a direct --counts FPKM/TPM table cannot reach PyDESeq2.
+    try:
+        counts_validated, data_integrity = validate_raw_count_matrix(
+            counts_raw[common_samples],
+            allow_non_integer=args.allow_non_integer_counts,
+            context="count matrix (Step 1.3 differential expression)",
+        )
+    except CountValidationError as exc:
+        write_failure_metrics(
+            run_dir,
+            step_key="step1_3",
+            step_name="1.3_differential_expression_pydeseq2",
+            error_message=str(exc),
+            started_at_utc=started_at_utc,
+            elapsed_seconds=time.monotonic() - t0,
+            cli_args=vars(args),
+            extra={"data_integrity": exc.stats},
+        )
+        sys.exit(f"ERROR: {exc}")
+    counts_mat = counts_validated.T
+    if data_integrity["counts_rounded"]:
+        warnings_list.append(
+            "NON_PUBLICATION: --allow-non-integer-counts override used; "
+            f"{data_integrity['non_integer_cells']} fractional cell(s) rounded. "
+            "DESeq2 assumes raw integer counts -- do not publish these results."
+        )
+    if data_integrity["suspected_tpm"]:
+        warnings_list.append(
+            "Column sums are ~1e6, consistent with TPM rather than raw counts; "
+            "verify the input is genuine raw counts."
+        )
+    # Provenance: counts already rounded by a Step 1.1 override are integers
+    # here and undetectable, so inherit its non-publication stamp.
+    step1_1_metrics_path = metrics_dir / "step1_1_metrics.json"
+    if step1_1_metrics_path.exists():
+        try:
+            upstream_di = json.loads(
+                step1_1_metrics_path.read_text(encoding="utf-8")
+            ).get("data_integrity", {})
+        except Exception:
+            upstream_di = {}
+        if upstream_di.get("non_publication"):
+            data_integrity["non_publication"] = True
+            data_integrity["inherited_non_publication_from_step1_1"] = True
+            warnings_list.append(
+                "NON_PUBLICATION: Step 1.1 used --allow-non-integer-counts; "
+                "stamp inherited -- do not publish these results."
+            )
     meta_df = meta_raw.set_index(sample_col).loc[common_samples].copy()
+
+    # B-08: validate species identity up front (before the DE fit). Unknown
+    # or conflicting taxon fails here instead of annotating loci with
+    # another species' symbols via MyGene species="all".
+    try:
+        taxon_used = resolve_taxon_id(run_dir, args.taxon_id, list(counts_raw.index))
+        if taxon_used is None:
+            raise ValueError(
+                "Species/taxon could not be validated from --taxon-id, Step 0.0 "
+                "metrics, or Ensembl ID prefixes; pass --taxon-id explicitly. "
+                "Refusing to default to human (9606) or MyGene species='all'."
+            )
+    except ValueError as exc:
+        write_failure_metrics(
+            run_dir,
+            step_key="step1_3",
+            step_name="1.3_differential_expression_pydeseq2",
+            error_message=str(exc),
+            started_at_utc=started_at_utc,
+            elapsed_seconds=time.monotonic() - t0,
+            cli_args=vars(args),
+            extra={"species_validation": {"status": "FAILED", "reason": str(exc)}},
+        )
+        sys.exit(f"ERROR: {exc}")
 
     # 2. Resolve condition, contrast, pairing, and adjustment covariates
     cond_col = auto_detect_condition_col(meta_df.reset_index(), sample_col, args.condition_col)
@@ -1031,10 +1175,22 @@ def main():
     # 5. Deterministic Gene ID -> Official Gene Symbol & Biotype Mapping
     all_gene_ids = list(res_df.index)
     id_format = detect_gene_id_format(all_gene_ids)
-    taxon_used = resolve_taxon_id(run_dir, args.taxon_id, all_gene_ids)
-    id_to_sym, id_to_biotype, mapped_sym_count, sym_rate_pct, sym_source = map_ids_to_gene_symbols(
-        all_gene_ids, id_format, taxon_used, cache_dir, warnings_list
-    )
+    try:
+        id_to_sym, id_to_biotype, mapped_sym_count, sym_rate_pct, sym_source = map_ids_to_gene_symbols(
+            all_gene_ids, id_format, taxon_used, cache_dir, warnings_list
+        )
+    except ValueError as exc:
+        write_failure_metrics(
+            run_dir,
+            step_key="step1_3",
+            step_name="1.3_differential_expression_pydeseq2",
+            error_message=str(exc),
+            started_at_utc=started_at_utc,
+            elapsed_seconds=time.monotonic() - t0,
+            cli_args=vars(args),
+            extra={"species_validation": {"status": "FAILED", "reason": str(exc)}},
+        )
+        sys.exit(f"ERROR: {exc}")
     res_df.insert(0, "gene_symbol", [id_to_sym.get(g, g) for g in all_gene_ids])
     res_df.insert(1, "gene_biotype", [id_to_biotype.get(g, "") for g in all_gene_ids])
 
@@ -1090,9 +1246,22 @@ def main():
     min_down_lfc = round(float(res_df.loc[down_mask, "log2FoldChange"].min()), 4) if n_down > 0 else 0.0
 
     qc_status = "PASS" if n_sig > 0 else "WARN"
+    if data_integrity.get("non_publication"):
+        qc_status = "WARN"
     if n_sig == 0:
+        # B-16 judgement call: a valid model with zero DEGs is a legitimate
+        # biological result, but for THIS pipeline it is a progression
+        # FAIL -- Steps 1.4/1.5/2.x have no input. Exit 1 (metrics and the
+        # full results table are written first) so set -e orchestration
+        # stops instead of failing obscurely downstream; relax
+        # --padj/--lfc explicitly to continue.
+        qc_status = "FAIL"
         warnings_list.append(
-            f"No significant DEGs found at padj < {args.padj} and |log2FC| >= {args.lfc}."
+            f"FAIL: No significant DEGs found at padj < {args.padj} and "
+            f"|log2FC| >= {args.lfc}. The model itself is valid; the "
+            "pipeline cannot progress to target prioritization on zero "
+            "DEGs. Relax thresholds explicitly if this contrast is "
+            "expected to be weak."
         )
 
     # 8. Export deterministic metrics.json & manuscript-ready step1_3_summary.md
@@ -1122,6 +1291,7 @@ def main():
             "total_samples_in_model": len(common_samples),
         },
         "pairing_audit": pairing_audit,
+        "data_integrity": data_integrity,
         "lfc_shrinkage": lfc_shrinkage_info,
         "shrinkage_diagnostics": shrinkage_diagnostics,
         "thresholds": {
@@ -1131,6 +1301,7 @@ def main():
         "deg_stats": {
             "detected_gene_id_format": id_format,
             "taxon_id_used": taxon_used,
+            "species_validation": {"status": "PASS", "taxon_id": taxon_used, "mygene_species_scope": str(taxon_used)},
             "symbol_mapping_source": sym_source,
             "genes_mapped_to_official_symbol": mapped_sym_count,
             "genes_unmapped_retained_original_id": n_tested - mapped_sym_count,
@@ -1190,7 +1361,12 @@ def main():
     except Exception:
         pass
 
-    step_status = "COMPLETED_WITH_WARNINGS" if (qc_status == "WARN" or metrics["warnings"]) else "COMPLETED"
+    if qc_status == "FAIL":
+        step_status = "FAILED"
+    elif qc_status == "WARN" or metrics["warnings"]:
+        step_status = "COMPLETED_WITH_WARNINGS"
+    else:
+        step_status = "COMPLETED"
     update_step_state(
         run_dir,
         "step1_3",
@@ -1208,7 +1384,8 @@ def main():
     print(f"[Step 1.3] Tables  -> {tables_dir}")
     print(f"[Step 1.3] Figures -> {figures_dir}")
     print(f"[Step 1.3] Metrics -> {metrics_path}")
+    return exit_code_for_status(qc_status)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
