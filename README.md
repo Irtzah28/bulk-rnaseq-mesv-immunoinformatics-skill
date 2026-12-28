@@ -1,6 +1,6 @@
 # `bulk-rnaseq-mesv-immunoinformatics-skill` (v2)
 
-A **100% pure-Python, zero-R** modular immunoinformatics agent skill and end-to-end discovery pipeline covering:
+A **100% pure-Python, modular immunoinformatics agent skill and end-to-end discovery pipeline covering:
 
 1. **Module 1: Transcriptomic Target Discovery** — bulk RNA-seq differential expression, surfaceome/secretome prioritisation (`Steps 0.0 – 1.5`): NCBI GEO fetch -> cleaning & `edgeR::filterByExpr` -> PCA/outlier QC -> `PyDESeq2` + apeGLM shrinkage -> UniProtKB Swiss-Prot topology-aware surfaceome -> GO/KEGG/Reactome ORA.
 2. **Module 2: Multi-Epitope Subunit Vaccine Design** — MESV design with structural and immune validation (`Steps 2.1a – 2.9` + optional `2.5b`, 17 tracked entries in `run_state.json`): ectodomain extraction -> 9-organ vital + pan-somatic HPA safety -> external-server antigen/allergen/toxin screening -> `TITLE/ABSTRACT` literature curation -> IEDB epitope prediction & 4-gate screening -> locus-separated HLA shortlisting & AFND population coverage -> compact `<= 400 aa` construct assembly & evaluation -> external-server 3D folding/validation -> TLR4/MD-2 docking -> CPU ANM NMA & Colab MD -> harmonized *E. coli* codon optimization -> `pET-28a(+)` in-silico cloning -> C-ImmSim immune simulation.
